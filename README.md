@@ -39,6 +39,7 @@ Một Senior không bị đánh giá ở việc *thuộc định nghĩa*, mà �
 | 11 | [11-design-and-architecture/](11-design-and-architecture/) | SOLID, design patterns, Clean/Hexagonal, System Design | ⭐⭐⭐ |
 | 12 | [12-build-devops/](12-build-devops/) | Maven/Gradle, Docker, Kubernetes, CI/CD | ⭐⭐ |
 | 13 | [13-senior-soft-skills/](13-senior-soft-skills/) | Behavioral, kể dự án theo STAR, câu hỏi ngược | ⭐⭐⭐ |
+| 15 | [15-advanced-microservice-patterns/](15-advanced-microservice-patterns/) | **Bài toán microservice kinh điển ở công ty lớn**: idempotency key, outbox/inbox/CDC, Kafka khi vận hành thật, work queue & head-of-line blocking, partitioning/lease/fencing, resilience & chịu tải, cache/read model/đối soát. Mỗi phần đi từ *bài toán → giải pháp → lý thuyết → công ty nào đang dùng* | ⭐⭐⭐ |
 
 ### Danh sách file chi tiết
 
@@ -82,8 +83,16 @@ JavaTutorial/
 │   └── 02-system-design.md
 ├── 12-build-devops/
 │   └── 01-maven-gradle-docker-k8s-cicd.md
-└── 13-senior-soft-skills/
-    └── 01-behavioral-va-kinh-nghiem-du-an.md
+├── 13-senior-soft-skills/
+│   └── 01-behavioral-va-kinh-nghiem-du-an.md
+└── 15-advanced-microservice-patterns/          ← bài toán kinh điển cho hệ thống lớn, phức tạp
+    ├── 01-idempotency-va-retry-an-toan.md       (idempotency key, trạng thái UNKNOWN, đối soát, retry storm)
+    ├── 02-outbox-inbox-cdc-nang-cao.md          (dual-write, outbox SKIP LOCKED, Debezium, inbox, effectively-once)
+    ├── 03-kafka-nang-cao-van-hanh.md            (consumer lag, rebalance storm, hot partition, EOS, schema evolution)
+    ├── 04-work-queue-va-head-of-line-blocking.md (Kafka làm work queue, Parallel Consumer, share groups, RabbitMQ/SQS, Temporal)
+    ├── 05-dong-thoi-phan-tan-partitioning-lease.md (sticky routing, single-writer, lease, fencing token, Snowflake ID)
+    ├── 06-resilience-va-chiu-tai.md             (timeout budget, bulkhead sizing, load shedding, rate limit phân tán)
+    └── 07-du-lieu-phan-tan-cache-cqrs.md        (read model, cache stampede, hot key, sharding, reconciliation)
 ```
 
 Mỗi file đều theo cùng một khung:
@@ -128,16 +137,22 @@ Mỗi file đều theo cùng một khung:
 | | 25–26 | 11/02 System design | Tự giải 2 đề trong 45 phút, nói thành tiếng |
 | | 27 | 12/01 DevOps + 13/01 Soft skills | Chuẩn bị 5 câu chuyện STAR, tập pitch dự án 3 phút |
 | | 28 | **Mock interview**: lấy ngẫu nhiên 30 câu ⭐⭐⭐ trong các file | Ghi lại câu trả lời còn yếu → ôn lại |
+| **5 (nâng cao, nên có nếu ứng tuyển công ty lớn)** | 29 | 15/01 Idempotency + 15/02 Outbox/Inbox | Thiết kế được API thanh toán chống trừ tiền 2 lần |
+| | 30 | 15/03 Kafka vận hành + 15/04 Work queue | Giải thích vì sao Kafka làm work queue bị lag và 3 cách xử lý |
+| | 31 | 15/05 Partitioning, lease, fencing | Vẽ được kịch bản split-brain và cách fencing token chặn nó |
+| | 32 | 15/06 Resilience + 15/07 Cache, read model | Tính được size thread pool/connection pool bằng Little's Law |
 
 ### Phương án B: 1 tuần (gấp)
 Chỉ đọc mục **Checklist** + phần **câu hỏi Senior** + **Bẫy thường gặp** của các file ⭐⭐⭐, theo thứ tự:
-`00 → 04 → 07/01 → 03 → 01/02 → 02/01 → 05 → 06/01 → 09 → 11/02 → 13`
+`00 → 04 → 07/01 → 03 → 01/02 → 02/01 → 05 → 06/01 → 09 → 15/01 → 15/04 → 11/02 → 13`
 
 ---
 
 ## 4. Top 40 câu hỏi "chắc chắn gặp" (tự kiểm tra nhanh)
 
 Trả lời được trơn tru ≥ 35/40 câu là đã sẵn sàng. Câu nào bí thì mở file tương ứng.
+
+> Ký hiệu `→ 03/04` nghĩa là đáp án nằm ở **thư mục 03, file số 04**, tức `03-concurrency/04-concurrent-collections-virtual-threads.md`.
 
 #### Java Core & JVM
 
@@ -193,6 +208,17 @@ Trả lời được trơn tru ≥ 35/40 câu là đã sẵn sàng. Câu nào b�
 38. Kafka đảm bảo thứ tự message thế nào, exactly-once là gì? → 09/02
 39. Thiết kế hệ thống chịu 10k TPS. → 11/02
 40. Kể về quyết định kỹ thuật khó nhất bạn từng đưa ra. → 13/01
+
+#### Bonus: microservice nâng cao (công ty lớn hay hỏi)
+
+41. Client gọi API thanh toán bị timeout rồi retry, làm sao không trừ tiền 2 lần? Request trùng nên trả về gì? → 15/01
+42. Vì sao không được "ghi DB xong rồi gửi Kafka"? Outbox làm relay chạy nhiều instance thế nào mà không gửi trùng hay sai thứ tự? → 15/02
+43. Consumer lag tăng liên tục, bạn điều tra theo những bước nào? → 15/03
+44. Dùng Kafka làm work queue, một job chạy 30 giây thì chuyện gì xảy ra? Giải quyết thế nào, khi nào nên đổi sang RabbitMQ/SQS/Temporal? → 15/04
+45. Hai instance cùng nghĩ mình là chủ của một tài khoản (split-brain). Lease và fencing token giải quyết ra sao? → 15/05
+46. Một dependency bị chậm (không chết) kéo sập cả hệ thống như thế nào? Timeout, bulkhead, load shedding đặt ra sao? → 15/06
+47. Cache stampede và hot key là gì, xử lý thế nào? → 15/07
+48. Read model dựng từ event bị lệch so với dữ liệu gốc, phát hiện và sửa thế nào? → 15/07
 
 ---
 
