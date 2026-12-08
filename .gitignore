@@ -1,0 +1,17 @@
+# Du an OMS (khong push)
+14-du-an-oms/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Build output
+target/
+build/
+out/
+*.class
+
+# OS
+.DS_Store
+Thumbs.db
