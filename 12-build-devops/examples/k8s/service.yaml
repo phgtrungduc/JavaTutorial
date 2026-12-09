@@ -1,0 +1,17 @@
+# Service: DNS ổn định "order-service" (order-service.<namespace>.svc.cluster.local) + cân bằng tải tới các pod
+# có label app=order-service VÀ đang Ready (readiness probe pass). Đây là service discovery phía server của K8s
+# (09-microservices/01-...md, Phần 5.4) – trên K8s thường không cần Eureka.
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service
+  labels:
+    app: order-service
+spec:
+  type: ClusterIP
+  selector:
+    app: order-service
+  ports:
+    - name: http
+      port: 80            # client trong cluster gọi http://order-service
+      targetPort: http    # = containerPort 8080 đặt tên "http" trong Deployment

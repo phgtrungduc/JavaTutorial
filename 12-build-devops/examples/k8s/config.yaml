@@ -1,0 +1,27 @@
+# ConfigMap + Secret cho order-service (12-build-devops/01-...md, Phần 5.3).
+# Deployment nạp ConfigMap bằng envFrom (mỗi key thành một biến môi trường) và lấy từng key Secret bằng secretKeyRef.
+# Spring Boot hiểu biến môi trường nhờ relaxed binding: APP_EXCHANGE_BASE_URL -> app.exchange.base-url.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-service-config
+  labels:
+    app: order-service
+data:
+  APP_EXCHANGE_BASE_URL: "http://exchange-gateway.oms.svc.cluster.local:9090"
+  APP_EXCHANGE_TIMEOUT: "2s"
+  SPRING_DATASOURCE_USERNAME: "oms"
+  # Bỏ comment khi đã có PostgreSQL trong cluster. Để trống thì app dùng H2 in-memory (chỉ để demo chạy được ngay).
+  # SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres.oms.svc.cluster.local:5432/oms"
+---
+# Secret chỉ được ENCODE base64 (stringData để viết dạng thường), KHÔNG được mã hoá. Đây là GIÁ TRỊ DEMO.
+# Thực tế không commit Secret vào Git: dùng External Secrets Operator / Sealed Secrets / Vault, bật encryption at rest cho etcd.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: order-service-db
+  labels:
+    app: order-service
+type: Opaque
+stringData:
+  password: "oms-demo-password"

@@ -1,0 +1,15 @@
+# Cấu hình app demo 06-spring-web. Chạy: mvn -f 06-spring-web/examples/pom.xml spring-boot:run
+server:
+  port: 8080
+spring:
+  application:
+    name: spring-web-examples
+  main:
+    # Có cả starter-web và starter-webflux: Boot tự chọn SERVLET (MVC). Ghi rõ ra đây cho dễ thấy.
+    # Đổi thành "reactive" thì Boot khởi động Netty + WebFlux: @RestController vẫn được WebFlux phục vụ,
+    # nhưng Servlet Filter và HandlerInterceptor không còn chạy (WebFlux dùng WebFilter) -> đừng trộn hai stack.
+    web-application-type: servlet
+logging:
+  level:
+    # Log của filter/interceptor để quan sát thứ tự chạy (Phần 2 của 01-spring-mvc-rest-api.md)
+    com.tutorial.web: INFO

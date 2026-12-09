@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1
+# =============================================================================================
+# Biến thể "đóng gói jar có sẵn": CI build + test bằng Maven trên runner (có cache ~/.m2 của runner),
+# Docker chỉ việc đóng gói. Context là thư mục examples; .dockerignore chỉ cho target/order-service.jar đi vào.
+#
+#     mvn -q -f 12-build-devops/examples/pom.xml package
+#     docker build -f 12-build-devops/examples/Dockerfile.jar -t oms/order-service:dev 12-build-devops/examples
+# =============================================================================================
+FROM eclipse-temurin:21-jre AS extract
+WORKDIR /extract
+COPY target/order-service.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --layers --launcher --destination extracted
+
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+RUN groupadd --system spring && useradd --system --gid spring --no-create-home spring
+COPY --from=extract /extract/extracted/dependencies/ ./
+COPY --from=extract /extract/extracted/spring-boot-loader/ ./
+COPY --from=extract /extract/extracted/snapshot-dependencies/ ./
+COPY --from=extract /extract/extracted/application/ ./
+USER spring:spring
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "org.springframework.boot.loader.launch.JarLauncher"]

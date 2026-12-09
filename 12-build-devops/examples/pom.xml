@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Module 12: một Spring Boot app nhỏ ("order-service") để thực hành đóng gói và vận hành:
+  Actuator probes, graceful shutdown, layered jar, Dockerfile, docker-compose, Kubernetes manifest, CI.
+  Lệnh Maven hay dùng với module này: xem README.md, mục "Maven".
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.tutorial</groupId>
+        <artifactId>java-tutorial-examples</artifactId>
+        <version>1.0.0</version>
+        <relativePath>../../pom.xml</relativePath>
+    </parent>
+    <artifactId>build-devops-examples</artifactId>
+    <name>12-build-devops - code mau</name>
+
+    <dependencies>
+        <!-- Không ghi version: spring-boot-starter-parent (qua pom gốc) kế thừa BOM spring-boot-dependencies -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <!-- JDBC để có DataSource + health indicator "db" (đưa vào readiness, KHÔNG đưa vào liveness) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+        </dependency>
+        <!-- scope runtime: code không import được class của driver, chỉ cần lúc chạy (Phần 1.3) -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <!-- scope test: không nằm trong jar production -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <!-- Tên jar cố định → Dockerfile COPY target/order-service.jar, không phải đoán version -->
+        <finalName>order-service</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <executions>
+                    <!-- repackage (fat jar, layered mặc định) đã được parent cấu hình sẵn;
+                         thêm build-info để /actuator/info hiện version, thời điểm build -->
+                    <execution>
+                        <goals>
+                            <goal>build-info</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

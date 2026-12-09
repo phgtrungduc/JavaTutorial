@@ -1,0 +1,4 @@
+# .dockerignore cho build context = thư mục examples (dùng với Dockerfile.jar).
+# Chỉ jar đã build mới cần vào context; source, .idea, k8s/, ci/ ... đều bị loại → context nhỏ, không lọt secret.
+*
+!target/order-service.jar

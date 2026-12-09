@@ -1,0 +1,9 @@
+# Chỉ được nạp khi profile "prod" active (--spring.profiles.active=prod hoặc SPRING_PROFILES_ACTIVE=prod).
+# File theo profile THẮNG application.yml cho cùng một key; key nào không khai báo ở đây thì giữ giá trị chung.
+oms:
+  max-order-qty: 100000
+  order-timeout: 1s
+
+tutorial:
+  audit:
+    endpoint: https://audit.prod.internal/api

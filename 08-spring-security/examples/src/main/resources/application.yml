@@ -1,0 +1,18 @@
+# Cấu hình app demo 08-spring-security. Chạy: mvn -f 08-spring-security/examples/pom.xml spring-boot:run
+server:
+  port: 8081
+spring:
+  application:
+    name: spring-security-examples
+demo:
+  jwt:
+    # !!! KHÓA DEMO, CÔNG KHAI TRÊN GIT - KHÔNG BAO GIỜ DÙNG CHO MÔI TRƯỜNG THẬT !!!
+    # HS256 cần secret >= 256 bit (32 byte). Production: lấy từ Vault/KMS/biến môi trường, hoặc dùng RS256
+    # với Authorization Server (Keycloak...) để resource server chỉ cần public key (08 Phần 7.3).
+    secret: "DEMO-ONLY-hs256-secret-0123456789-do-not-use-in-prod"
+    issuer: "http://localhost:8081"
+    ttl: 15m
+logging:
+  level:
+    # Đổi thành TRACE để xem từng filter của Spring Security xử lý request (rất đáng xem một lần)
+    org.springframework.security: INFO

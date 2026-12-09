@@ -23,6 +23,8 @@ Một Senior không bị đánh giá ở việc *thuộc định nghĩa*, mà �
 
 ## 2. Cấu trúc thư mục
 
+> ⏱️ **Ít thời gian?** Đọc [short-version/](short-version/): bản rút gọn chỉ gồm các chủ đề cốt lõi Java và Spring (01–08), mỗi khái niệm có link nhảy về đúng Phần trong bản đầy đủ khi cần đào sâu.
+
 | # | Thư mục / File | Nội dung | Ưu tiên |
 |---|---|---|---|
 | 00 | [00-dotnet-to-java-cheatsheet.md](00-dotnet-to-java-cheatsheet.md) | Bảng ánh xạ .NET ↔ Java: đọc **đầu tiên** | ⭐⭐⭐ |
@@ -46,7 +48,8 @@ Một Senior không bị đánh giá ở việc *thuộc định nghĩa*, mà �
 ```
 JavaTutorial/
 ├── README.md                                   ← bạn đang ở đây
-├── 00-dotnet-to-java-cheatsheet.md
+├── pom.xml                                     ← project Maven gốc gom code mẫu của mọi thư mục
+├── 00-dotnet-to-java-cheatsheet.md             (mỗi thư mục chủ đề còn có examples/ chứa code mẫu chạy được)
 ├── 01-java-core/
 │   ├── 01-oop-va-ngon-ngu-co-ban.md
 │   ├── 02-collections-framework.md
@@ -105,6 +108,19 @@ Mỗi file đều theo cùng một khung:
 7. **Tài liệu tham khảo**
 
 > 💡 Mở bằng VS Code (Ctrl+Shift+V để preview) hoặc IntelliJ để thấy các khối `<details>` thu gọn được.
+
+### Code mẫu để chạy thử và "chọc ngoáy"
+
+Đọc lý thuyết xong thì nên chạy code để thấy tận mắt. Mỗi thư mục chủ đề (trừ 13) có thư mục con **`examples/`**. Đó là một module Maven gồm các ví dụ nhỏ, mỗi ví dụ minh họa một khái niệm trong file `.md` cùng thư mục, ví dụ race condition, `volatile`, self-invocation `@Transactional`, N+1, circuit breaker... Đầu mỗi file có comment ghi rõ: ví dụ minh họa điều gì, liên kết tới Phần nào trong file `.md`, cách chạy, kết quả mong đợi, và mục **"Thử chọc ngoáy"** gợi ý những chỗ nên sửa để xem kết quả thay đổi ra sao. File `examples/README.md` của từng thư mục liệt kê các ví dụ và thứ tự nên chạy.
+
+Yêu cầu: JDK 21 trở lên và Maven 3.9 trở lên. Các ví dụ dùng **Spring Boot 3.5** và H2 in-memory, nên không cần cài database, Kafka hay Redis.
+
+- **Trong IntelliJ**: chọn *File → Open*, chọn file `pom.xml` ở thư mục gốc rồi *Open as Project*. Sau đó bấm nút ▶ cạnh hàm `main` hoặc cạnh test.
+- **Bằng dòng lệnh**:
+  ```bash
+  mvn -q test                                    # build và chạy test của tất cả module
+  mvn -q -f 07-data-access/examples/pom.xml test # chỉ một module
+  ```
 
 ---
 

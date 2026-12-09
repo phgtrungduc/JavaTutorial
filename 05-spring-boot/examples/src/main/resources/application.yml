@@ -1,0 +1,38 @@
+# Cấu hình mặc định (nằm TRONG jar). Mức ưu tiên thấp nhất trong nhóm file cấu hình:
+# file theo profile (application-prod.yml) và mọi nguồn "gần lúc chạy" hơn (biến môi trường, -D, --tham-số) đều thắng.
+# Xem 05-spring-boot/01-spring-boot-auto-config.md, Phần 5 (thứ tự ưu tiên) và Phần 6 (profiles).
+spring:
+  application:
+    name: oms-boot-demo
+  main:
+    banner-mode: off
+  datasource:
+    url: jdbc:h2:mem:bootdemo;DB_CLOSE_DELAY=-1   # H2 nhúng: schema.sql tự chạy khi khởi động
+
+oms:
+  exchange: HOSE
+  max-order-qty: 500000        # relaxed binding: max-order-qty -> maxOrderQty, OMS_MAX_ORDER_QTY cũng khớp
+  order-timeout: 3s
+  symbols: [VNM, FPT, HPG]
+
+tutorial:
+  audit:
+    endpoint: http://audit.local/api
+    timeout: 800ms
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,conditions,configprops,env   # demo thôi; production KHÔNG mở env/configprops ra ngoài
+  endpoint:
+    health:
+      show-details: always
+    env:
+      show-values: always   # Boot 3 mặc định che giá trị thành "******"; chỉ bật để học, KHÔNG bật trên production
+    configprops:
+      show-values: always
+
+logging:
+  pattern:
+    console: "%clr(%-5level) %clr([%thread]){faint} %clr(%logger{0}){cyan} : %msg%n"

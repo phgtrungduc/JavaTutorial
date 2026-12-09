@@ -1,0 +1,43 @@
+# Cấu hình của order-service. Mọi giá trị đều ghi đè được bằng biến môi trường nhờ relaxed binding,
+# ví dụ APP_EXCHANGE_BASE_URL -> app.exchange.base-url (12-build-devops/01-...md, Phần 5.3) – đó là cách
+# ConfigMap/Secret của Kubernetes và docker-compose "bơm" cấu hình vào app.
+spring:
+  application:
+    name: order-service
+  # Không khai báo datasource: chạy local dùng H2 in-memory; docker-compose/K8s đặt SPRING_DATASOURCE_URL trỏ PostgreSQL.
+  lifecycle:
+    # Thời gian tối đa chờ request đang chạy khi tắt. preStop + giá trị này phải < terminationGracePeriodSeconds.
+    timeout-per-shutdown-phase: 20s
+
+server:
+  port: 8080
+  # Nhận SIGTERM: ngừng nhận request mới, chờ request đang xử lý xong rồi mới tắt (Phần 5.5)
+  shutdown: graceful
+
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true          # bật /actuator/health/liveness và /readiness cả khi không chạy trên K8s
+      show-details: always     # demo cho dễ xem; production nên để when-authorized
+      group:
+        liveness:
+          include: livenessState          # TUYỆT ĐỐI không thêm db: DB chập chờn sẽ làm K8s restart mọi pod
+        readiness:
+          include: readinessState,db      # chưa kết nối được DB thì đừng nhận traffic
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  info:
+    env:
+      enabled: true
+
+info:
+  app:
+    description: "OMS order-service - demo build & devops"
+
+app:
+  exchange:
+    base-url: http://localhost:9090
+    timeout: 2s

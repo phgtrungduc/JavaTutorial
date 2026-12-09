@@ -1,0 +1,6 @@
+# Ignore-file riêng cho "Dockerfile" (BuildKit đọc <tên Dockerfile>.dockerignore nằm cạnh Dockerfile).
+# Context là thư mục gốc repo → loại TẤT CẢ, rồi chỉ mở lại đúng những gì stage build cần.
+*
+!pom.xml
+!12-build-devops/examples/pom.xml
+!12-build-devops/examples/src

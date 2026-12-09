@@ -1,0 +1,84 @@
+# Deployment "chuẩn production" cho order-service (12-build-devops/01-...md, Phần 5.2, 5.4, 5.5, 5.6).
+# Thử trên máy với kind/minikube:
+#   docker build -f 12-build-devops/examples/Dockerfile -t oms/order-service:1.0.0 .     (từ gốc repo)
+#   kind load docker-image oms/order-service:1.0.0                                      (hoặc: minikube image load ...)
+#   kubectl apply -f 12-build-devops/examples/k8s/
+#   kubectl rollout status deployment/order-service
+#   kubectl port-forward svc/order-service 8080:80
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  labels:
+    app: order-service
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1           # thêm tối đa 1 pod mới vượt replicas trong lúc update
+      maxUnavailable: 0     # không bao giờ giảm số pod Ready → zero-downtime (khi readiness đúng)
+  selector:
+    matchLabels:
+      app: order-service
+  template:
+    metadata:
+      labels:
+        app: order-service
+    spec:
+      # preStop 10s + Spring timeout-per-shutdown-phase 20s = 30s < 45s → không bị SIGKILL giữa chừng
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true                 # khớp với USER spring trong Dockerfile; image chạy root sẽ bị từ chối
+      containers:
+        - name: app
+          image: oms/order-service:1.0.0   # tag bất biến, không dùng :latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: order-service-db
+                  key: password
+          envFrom:
+            - configMapRef:
+                name: order-service-config
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              memory: "512Mi"              # memory limit = request; không đặt CPU limit để tránh throttling (Phần 4.4)
+          # Startup: cho tối đa 30 x 5s = 150s để khởi động; liveness/readiness chỉ chạy sau khi startup pass.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          # Liveness fail → RESTART container. Chỉ phản ánh trạng thái nội bộ (không có db).
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Readiness fail → gỡ pod khỏi Service (KHÔNG restart). Có db: chưa nối được DB thì không nhận traffic.
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                # Chờ việc gỡ endpoint lan tới kube-proxy/ingress trước khi SIGTERM tới app.
+                # K8s 1.30+ còn có dạng gốc: preStop: { sleep: { seconds: 10 } } – không cần binary sleep trong image.
+                command: ["sh", "-c", "sleep 10"]

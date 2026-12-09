@@ -1,0 +1,89 @@
+# =============================================================================================
+# VÍ DỤ GitHub Actions workflow cho order-service (12-build-devops/01-...md, Phần 6.1–6.4).
+# File này cố ý nằm trong examples/ci/ nên GitHub KHÔNG chạy nó. Muốn chạy thật, copy vào
+# .github/workflows/ci.yml của một repo; mọi đường dẫn bên dưới tính từ thư mục gốc repo.
+#
+# Luồng: build + test (mvn verify) → upload jar + báo cáo test → build image (không push) → quét CVE bằng Trivy.
+# Push image và cập nhật manifest (GitOps với Argo CD/Flux) thường là job riêng, chỉ chạy trên nhánh main.
+# =============================================================================================
+name: order-service-ci
+
+on:
+  pull_request:
+    paths:
+      - "12-build-devops/examples/**"
+      - "pom.xml"
+  push:
+    branches: [main]
+    paths:
+      - "12-build-devops/examples/**"
+      - "pom.xml"
+
+# Hủy lần chạy cũ của cùng nhánh/PR khi có commit mới – tiết kiệm phút chạy
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MODULE_POM: 12-build-devops/examples/pom.xml
+  IMAGE: oms/order-service
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven                    # cache ~/.m2 theo hash của các pom.xml
+
+      # verify = compile + test (Surefire) + package + integration-test/verify (Failsafe nếu có)
+      - name: Build & test
+        run: mvn -B -ntp -f "$MODULE_POM" verify
+
+      - name: Upload test reports
+        if: always()                      # vẫn upload khi test fail, để xem lỗi
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: 12-build-devops/examples/target/surefire-reports/
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: order-service-jar
+          path: 12-build-devops/examples/target/order-service.jar
+
+  image:
+    needs: build-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Context là gốc repo vì Dockerfile cần pom.xml cha (xem comment đầu Dockerfile).
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: 12-build-devops/examples/Dockerfile
+          tags: ${{ env.IMAGE }}:${{ github.sha }}   # tag bất biến theo commit, không dùng :latest
+          load: true                                 # nạp vào docker local để bước sau quét được
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan image (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0       # ghim version; tốt hơn nữa là ghim commit SHA
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true                       # bỏ qua CVE chưa có bản vá
+          exit-code: "1"                             # có CVE nghiêm trọng đã có bản vá → fail job, PR không merge được

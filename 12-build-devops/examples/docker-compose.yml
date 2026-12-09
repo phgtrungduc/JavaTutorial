@@ -1,0 +1,46 @@
+# Chạy order-service + PostgreSQL trên máy dev (12-build-devops/01-...md, Phần 3 và Phần 7 – config qua environment).
+#   cd 12-build-devops/examples
+#   docker compose up --build        # lần đầu build image (context = thư mục gốc repo, xem Dockerfile)
+#   curl http://localhost:8080/actuator/health/readiness   # thấy "db": PostgreSQL
+#   docker compose down -v
+# Mọi mật khẩu dưới đây là GIÁ TRỊ DEMO. Thực tế đặt trong file .env (không commit) hoặc secret manager.
+name: oms-devops-demo
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: oms
+      POSTGRES_USER: oms
+      POSTGRES_PASSWORD: oms-demo-password
+    ports:
+      - "15432:5432"          # tránh đụng PostgreSQL cài sẵn trên máy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oms -d oms"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  order-service:
+    build:
+      context: ../..                                   # gốc repo: cần pom.xml cha
+      dockerfile: 12-build-devops/examples/Dockerfile
+    image: oms/order-service:dev
+    depends_on:
+      postgres:
+        condition: service_healthy                     # chờ DB sẵn sàng rồi mới khởi động app
+    environment:
+      # Relaxed binding: SPRING_DATASOURCE_URL -> spring.datasource.url
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/oms   # "postgres" = tên service, DNS nội bộ của compose
+      SPRING_DATASOURCE_USERNAME: oms
+      SPRING_DATASOURCE_PASSWORD: oms-demo-password
+      APP_EXCHANGE_BASE_URL: http://exchange-gw:9090
+      JAVA_TOOL_OPTIONS: "-XX:+ExitOnOutOfMemoryError"
+    ports:
+      - "8080:8080"
+    # docker compose stop gửi SIGTERM rồi chờ tối đa chừng này trước khi SIGKILL – phải > timeout-per-shutdown-phase (20s)
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512M        # JVM thấy giới hạn này (container awareness) → heap tối đa ~75% = ~384MB

@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Project Maven GỐC (aggregator) cho toàn bộ code mẫu.
+  - Mở file này bằng IntelliJ (File > Open > chọn pom.xml > Open as Project) là thấy hết các module.
+  - Build tất cả:            mvn -q test
+  - Build/test một module:  mvn -q -pl 07-data-access/examples -am test
+  Mỗi thư mục chủ đề có thư mục con examples/ là một module riêng, có README.md hướng dẫn chạy.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.5.16</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.tutorial</groupId>
+    <artifactId>java-tutorial-examples</artifactId>
+    <version>1.0.0</version>
+    <packaging>pom</packaging>
+    <name>Java/Spring interview - code mau</name>
+
+    <properties>
+        <!-- Code viết cho Java 21 (LTS, đúng mục tiêu phỏng vấn); JDK mới hơn vẫn build được. -->
+        <java.version>21</java.version>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <modules>
+        <module>01-java-core/examples</module>
+        <module>02-jvm/examples</module>
+        <module>03-concurrency/examples</module>
+        <module>04-spring-core/examples</module>
+        <module>05-spring-boot/examples</module>
+        <module>06-spring-web/examples</module>
+        <module>07-data-access/examples</module>
+        <module>08-spring-security/examples</module>
+        <module>09-microservices/examples</module>
+        <module>10-testing/examples</module>
+        <module>11-design-and-architecture/examples</module>
+        <module>12-build-devops/examples</module>
+        <module>15-advanced-microservice-patterns/examples</module>
+    </modules>
+
+    <profiles>
+        <!-- 14-du-an-oms/ bị .gitignore (không push lên git), nên chỉ thêm module khi thư mục có trên máy. -->
+        <profile>
+            <id>oms</id>
+            <activation>
+                <file><exists>${basedir}/14-du-an-oms/examples/pom.xml</exists></file>
+            </activation>
+            <modules>
+                <module>14-du-an-oms/examples</module>
+            </modules>
+        </profile>
+    </profiles>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <configuration>
+                        <!-- Tắt cảnh báo "Java agent loaded dynamically" của Mockito trên JDK 21+ -->
+                        <argLine>-XX:+EnableDynamicAgentLoading -Xshare:off -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8</argLine>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+    </build>
+</project>
