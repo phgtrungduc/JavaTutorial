@@ -32,7 +32,7 @@ Sau khi học xong file này, bạn nên tự kiểm tra xem mình đã làm đ�
 - [ ] Biết `@Component`, `@Service`, `@Repository`, `@Controller` khác nhau ở đâu, đặc biệt là `@Repository` có thêm exception translation.
 - [ ] Giải thích được `@Configuration` ở full mode khác lite mode thế nào, vì sao full mode cần CGLIB, và khi nào dùng `proxyBeanMethods = false`.
 - [ ] Trình bày được vì sao nên dùng constructor injection thay vì field injection.
-- [ ] Mô tả được từng bước cách `@Autowired` chọn bean: theo type, rồi `@Qualifier`, `@Primary`, `@Priority`, cuối cùng là tên tham số.
+- [ ] Mô tả được từng bước cách `@Autowired` chọn bean: theo type, rồi `@Qualifier`, `@Primary`, tên tham số, rồi `@Priority` (thứ tự của Spring 6.2).
 - [ ] Biết inject `List<T>`, `Map<String, T>`, `Optional<T>`, `ObjectProvider<T>` và dùng chúng cho pattern Strategy.
 - [ ] Giải thích được vì sao circular dependency qua constructor không giải được, three-level cache giải vòng lặp qua field thế nào, và vì sao Boot 2.6+ cấm vòng lặp mặc định.
 - [ ] Kể được các scope: singleton, prototype, request, session, application, websocket, và biết singleton bean phải stateless.
@@ -445,11 +445,13 @@ Khi cần inject một dependency kiểu `T`, Spring đi qua các bước sau:
 2. **Nếu đúng một bean**: dùng luôn.
 3. **Nếu injection point có `@Qualifier`**: chỉ giữ lại các bean khớp qualifier đó.
 4. **Nếu vẫn còn nhiều**: chọn bean có `@Primary`.
-5. **Nếu không có primary**: chọn bean có `@Priority` (của `jakarta.annotation`) cao nhất.
-6. **Cuối cùng**: so khớp **tên bean** với **tên tham số hoặc tên field**. Ví dụ tham số tên `sms` sẽ khớp bean tên `sms`.
+5. **Nếu không có primary**: so khớp **tên bean** với **tên tham số hoặc tên field**. Ví dụ tham số tên `sms` sẽ khớp bean tên `sms`.
+6. **Nếu tên không khớp bean nào**: chọn bean có `@Priority` (của `jakarta.annotation`) cao nhất.
 7. **Không quyết định được**: ném `NoUniqueBeanDefinitionException`. **Không có bean nào**: ném `NoSuchBeanDefinitionException`, trừ khi dependency được đánh dấu tùy chọn (`required = false`, `Optional<T>`, `ObjectProvider<T>`, `@Nullable`).
 
-> ⚠️ Bước 6 cần tên tham số có trong bytecode, tức code phải được compile với cờ `-parameters`. Spring Boot cấu hình sẵn cờ này qua plugin Maven/Gradle. Từ **Spring 6.1**, Spring đã bỏ cách dự phòng là đọc tên tham số từ debug info (`LocalVariableTableParameterNameDiscoverer`), nên nếu bạn build không qua cấu hình của Boot mà thiếu `-parameters` thì bước này sẽ không hoạt động.
+> ⚠️ **Thứ tự bước 5 và 6 phụ thuộc phiên bản.** Từ **Spring 6.2** (Boot 3.4+), so tên được xét **trước** `@Priority`; mã nguồn `DefaultListableBeanFactory.determineAutowireCandidate` ghi rõ: primary → khớp tên → priority. Ở Spring 6.1 trở về trước thì ngược lại: `@Priority` được xét trước tên.
+
+> ⚠️ Bước so tên cần tên tham số có trong bytecode, tức code phải được compile với cờ `-parameters`. Spring Boot cấu hình sẵn cờ này qua plugin Maven/Gradle. Từ **Spring 6.1**, Spring đã bỏ cách dự phòng là đọc tên tham số từ debug info (`LocalVariableTableParameterNameDiscoverer`), nên nếu bạn build không qua cấu hình của Boot mà thiếu `-parameters` thì bước này sẽ không hoạt động.
 
 **Ví dụ:**
 
@@ -560,7 +562,7 @@ Ngoài `@Autowired` của Spring, còn hai annotation chuẩn Java mà Spring c�
 - **`@Inject`** (`jakarta.inject`, chuẩn JSR-330): tương đương `@Autowired`, nhưng không có thuộc tính `required`.
 - **`@Resource`** (`jakarta.annotation`): chọn bean **theo tên trước**, rồi mới theo kiểu. Ngược với `@Autowired` (kiểu trước, tên là bước cuối).
 
-**Khi phỏng vấn, trả lời gọn như sau:** *"`@Autowired` tìm bean theo kiểu trước. Nếu có nhiều ứng viên, nó lọc theo `@Qualifier` nếu có, rồi chọn `@Primary`, rồi `@Priority`, cuối cùng so tên bean với tên tham số; không quyết định được thì ném `NoUniqueBeanDefinitionException`. `@Qualifier` luôn thắng `@Primary`. Khi cần tất cả implementation, tôi inject `List<T>` hoặc `Map<String, T>` để làm Strategy, thêm implementation mới chỉ cần thêm một `@Component`. Dependency tùy chọn thì dùng `Optional` hoặc `ObjectProvider`."*
+**Khi phỏng vấn, trả lời gọn như sau:** *"`@Autowired` tìm bean theo kiểu trước. Nếu có nhiều ứng viên, nó lọc theo `@Qualifier` nếu có, rồi chọn `@Primary`, rồi so tên bean với tên tham số, rồi `@Priority` (thứ tự này là của Spring 6.2; bản cũ hơn xét `@Priority` trước tên); không quyết định được thì ném `NoUniqueBeanDefinitionException`. `@Qualifier` luôn thắng `@Primary`. Khi cần tất cả implementation, tôi inject `List<T>` hoặc `Map<String, T>` để làm Strategy, thêm implementation mới chỉ cần thêm một `@Component`. Dependency tùy chọn thì dùng `Optional` hoặc `ObjectProvider`."*
 
 ---
 

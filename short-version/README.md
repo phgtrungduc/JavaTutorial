@@ -1,8 +1,18 @@
 # Bản rút gọn: Java & Spring cốt lõi
 
-Thư mục này dành cho lúc **không còn nhiều thời gian**. Nó chỉ gồm các chủ đề cốt lõi về **Java** và **Spring**, tức những phần gần như buổi phỏng vấn Senior Java nào cũng hỏi. Mỗi file được chắt lọc từ bản đầy đủ: giữ lại khái niệm hay bị hỏi nhất, cơ chế cốt lõi, bẫy kinh điển và câu trả lời mẫu. Phần lịch sử, chi tiết hiếm gặp, bài tập và các biến thể phụ đã được bỏ đi.
+Thư mục này dành cho lúc **không còn nhiều thời gian**. Nó chỉ gồm các chủ đề cốt lõi về **Java** và **Spring**, tức những phần gần như buổi phỏng vấn Senior Java nào cũng hỏi.
 
-Bản rút gọn ngắn vì **chọn lọc**, chứ không viết cụt. Mỗi khái niệm vẫn được giải thích bằng câu đầy đủ, theo mạch: vấn đề → cơ chế → bẫy → câu trả lời phỏng vấn. Khi muốn đào sâu một mục, bấm link **📖 Chi tiết** để nhảy tới đúng Phần đó trong bản đầy đủ. Muốn xem tận mắt thì chạy ví dụ ở dòng **▶ Chạy thử** (xem cách chạy trong [README gốc](../README.md#code-mẫu-để-chạy-thử-và-chọc-ngoáy)).
+"Rút gọn" ở đây nghĩa là **ít chủ đề hơn**, không phải viết nông hơn. Mỗi chủ đề được giữ lại đều phân tích tới tận gốc, để bạn đọc xong là trả lời được cả những câu interviewer hỏi đào sâu, không cần đi tra thêm. Mỗi chủ đề đi theo cùng một khung:
+
+1. **Interviewer muốn kiểm tra gì**: câu hỏi mở thường gặp, và họ đang dò bạn hiểu tới tầng nào.
+2. **Bài toán cụ thể**: một tình huống thật cho thấy vì sao khái niệm này quan trọng.
+3. **Bên trong hoạt động thế nào**: đi từng bước qua một ví dụ có giá trị thật, có bảng trace hoặc sơ đồ, và trích mã nguồn JDK/Spring/Hibernate khi cần.
+4. **Vì sao thiết kế như vậy**: lý do, cái giá phải trả, và phương án thay thế.
+5. **Khi chạy thật**: lỗi production hay gặp, triệu chứng, cách chẩn đoán từng bước, cách sửa.
+6. **Chuỗi follow-up**: những câu interviewer hay hỏi tiếp, có sẵn câu trả lời đầy đủ.
+7. **Trả lời mẫu**: bản 30 giây và bản 2 phút.
+
+Muốn xem tận mắt thì chạy ví dụ ở dòng **▶ Chạy thử** (xem cách chạy trong [README gốc](../README.md#code-mẫu-để-chạy-thử-và-chọc-ngoáy)). Link **📖 Bản full** dẫn tới phần tương ứng trong bản đầy đủ, khi bạn có thời gian.
 
 ## Có gì trong bản rút gọn
 
@@ -29,12 +39,13 @@ Những chủ đề sau **vẫn rất quan trọng với vị trí senior**, nh�
 - [13-senior-soft-skills/](../13-senior-soft-skills/): kể chuyện theo STAR, câu hỏi behavioral.
 - `14-du-an-oms/`: trình bày dự án. **Phần này bắt buộc phải ôn**, vì interviewer sẽ đào sâu dự án của bạn.
 
-## Lịch ôn gợi ý (khoảng 3 ngày)
+## Lịch ôn gợi ý (khoảng 4 ngày)
 
 | Ngày | Đọc | Ghi chú |
 |---|---|---|
-| 1 | 04 Spring Core → 07 Data Access → 05 Spring Boot | Ba file hay bị hỏi sâu nhất ở vòng Spring. Chạy thử ví dụ self-invocation và N+1. |
-| 2 | 03 Concurrency → 01 Java Core → 02 JVM | Concurrency là chỗ phân biệt senior với mid. Chạy thử race condition và thread pool. |
-| 3 | 06 Spring Web → 08 Security → tự trả lời phần "Câu hỏi phỏng vấn" của cả 8 file | Câu nào trả lời vấp thì bấm 📖 để đọc lại bản đầy đủ. |
+| 1 | 04 Spring Core → 07 Data Access | Hai file hay bị hỏi sâu nhất. Chạy thử ví dụ self-invocation và N+1. |
+| 2 | 03 Concurrency → 05 Spring Boot | Concurrency là chỗ phân biệt senior với mid. Chạy thử race condition và thread pool. |
+| 3 | 01 Java Core → 02 JVM | Tập trung HashMap, Stream, GC, cách đọc thread dump và heap dump. |
+| 4 | 06 Spring Web → 08 Security → làm mục "Tự kiểm tra" ở cuối cả 8 file | Câu nào trả lời vấp thì bấm link để đọc lại đúng mục đó. |
 
-Cách dùng hiệu quả nhất: với mỗi câu hỏi, **tự nói câu trả lời thành tiếng trước** rồi mới mở `Đáp án`. Đọc một câu trả lời thấy "à hiểu rồi" khác rất xa với nói trôi chảy được trước mặt interviewer.
+Cách dùng hiệu quả nhất: với mỗi câu hỏi, **tự nói câu trả lời thành tiếng trước** rồi mới đọc phần trả lời. Đọc một câu trả lời thấy "à hiểu rồi" khác rất xa với nói trôi chảy được trước mặt interviewer.

@@ -922,7 +922,7 @@ Nếu thay NESTED bằng REQUIRED, bước 3 sẽ đánh dấu T1 rollback-only,
 | Inner lỗi ảnh hưởng outer thế nào? | Chỉ rollback về savepoint, outer chạy tiếp được | Outer không bị ảnh hưởng gì |
 | Hỗ trợ bởi | `DataSourceTransactionManager` / `JdbcTransactionManager` (JDBC savepoint) | Mọi transaction manager hỗ trợ suspend |
 
-> ⚠️ **NESTED với JPA**: `JpaTransactionManager` mặc định có `nestedTransactionAllowed = false`, nên dùng NESTED sẽ ném `NestedTransactionNotSupportedException`. Lý do: savepoint chỉ rollback dữ liệu ở **JDBC connection**, không rollback được trạng thái của **persistence context** của Hibernate (các entity đang được quản lý trong bộ nhớ). Sau khi rollback về savepoint, persistence context có thể vẫn giữ entity "ma" của dòng lỗi và cố flush nó lần nữa. Vì vậy NESTED thực tế chủ yếu dùng với JDBC (`JdbcTemplate`, MyBatis).
+> ⚠️ **NESTED với JPA**: Trong Spring 6.x, `JpaTransactionManager` có cờ `nestedTransactionAllowed` mặc định là `true` (Spring 7.0 sẽ đổi thành `false`), nhưng với Hibernate thì NESTED vẫn thất bại: `HibernateJpaDialect` không cung cấp savepoint, nên Spring ném `NestedTransactionNotSupportedException` với thông báo "JpaDialect does not support savepoints". Kể cả khi tạo được savepoint thì cũng không nên dùng. Lý do: savepoint chỉ rollback dữ liệu ở **JDBC connection**, không rollback được trạng thái của **persistence context** của Hibernate (các entity đang được quản lý trong bộ nhớ). Sau khi rollback về savepoint, persistence context có thể vẫn giữ entity "ma" của dòng lỗi và cố flush nó lần nữa. Vì vậy NESTED thực tế chủ yếu dùng với JDBC (`JdbcTemplate`, MyBatis).
 
 ### 6.6. Bốn propagation còn lại
 
@@ -1666,7 +1666,7 @@ Nguyên nhân: proxy chuyển lời gọi sang object target, và bên trong tar
 
 REQUIRES_NEW tạm dừng transaction ngoài và mở một transaction vật lý mới trên connection mới, commit độc lập. NESTED tạo savepoint trong cùng transaction, inner lỗi chỉ rollback về savepoint, nhưng outer rollback thì phần của inner cũng mất.
 
-Với REQUIRES_NEW, khi outer rollback thì những gì inner đã commit vẫn còn. Với NESTED, inner chưa bao giờ commit riêng. NESTED cần transaction manager hỗ trợ savepoint (JDBC); `JpaTransactionManager` mặc định không cho phép vì savepoint không rollback được persistence context. Xem Phần 6.4 và 6.5.
+Với REQUIRES_NEW, khi outer rollback thì những gì inner đã commit vẫn còn. Với NESTED, inner chưa bao giờ commit riêng. NESTED cần transaction manager hỗ trợ savepoint (JDBC); với Hibernate, `JpaTransactionManager` ném `NestedTransactionNotSupportedException` ("JpaDialect does not support savepoints"), và về nguyên tắc savepoint cũng không rollback được persistence context. Xem Phần 6.4 và 6.5.
 
 **Điểm cộng**: chỉ ra rủi ro REQUIRES_NEW cần hai connection cùng lúc cho mỗi request, có thể gây cạn pool hoặc deadlock pool khi tải cao.
 
@@ -1892,7 +1892,7 @@ Các tình huống khác: chia batch lớn thành nhiều transaction, code khô
 
 **5. NESTED với JPA.**
 - *Sai*: "Dùng NESTED với Spring Data JPA để rollback từng phần."
-- *Vì sao sai*: `JpaTransactionManager` mặc định `nestedTransactionAllowed = false`, ném `NestedTransactionNotSupportedException`, vì savepoint không rollback được persistence context.
+- *Vì sao sai*: với Hibernate, `JpaTransactionManager` ném `NestedTransactionNotSupportedException` ("JpaDialect does not support savepoints"; cờ `nestedTransactionAllowed` ở Spring 6.x mặc định là `true` nên lỗi không đến từ cờ này). Về nguyên tắc, savepoint cũng không rollback được persistence context.
 - *Đúng*: NESTED dùng với JDBC transaction manager; với JPA thì dùng transaction riêng cho từng phần hoặc kiểm tra dữ liệu trước.
 
 **6. Đặt isolation hoặc readOnly ở inner method.**

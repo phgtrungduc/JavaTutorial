@@ -1123,7 +1123,7 @@ http.csrf(csrf -> csrf
 
 Spring ghi CSRF token vào cookie `XSRF-TOKEN` **không** HttpOnly (để JavaScript của SPA đọc được), SPA đọc cookie đó và gửi lại trong header `X-XSRF-TOKEN`. `evil.com` không đọc được cookie của domain khác nên không giả mạo được.
 
-> ⚠️ Spring Security 6 mặc định dùng `XorCsrfTokenRequestAttributeHandler` (mỗi lần trả token, nó được "trộn" với giá trị ngẫu nhiên để chống tấn công BREACH) và **trì hoãn** việc nạp token. Hệ quả: SPA (Angular, React với axios) gửi token thô đọc từ cookie sẽ bị **403** nếu không cấu hình handler phù hợp. Tài liệu Spring Security có mục "Single-Page Applications" hướng dẫn cụ thể (các bản mới hơn có cấu hình rút gọn `csrf.spa()`, hãy kiểm tra tài liệu đúng phiên bản bạn dùng).
+> ⚠️ Spring Security 6 mặc định dùng `XorCsrfTokenRequestAttributeHandler` (mỗi lần trả token, nó được "trộn" với giá trị ngẫu nhiên để chống tấn công BREACH) và **trì hoãn** việc nạp token. Hệ quả: SPA (Angular, React với axios) gửi token thô đọc từ cookie sẽ bị **403** nếu không cấu hình handler phù hợp. Tài liệu Spring Security có mục "Single-Page Applications" hướng dẫn cụ thể (lưu ý: `CsrfConfigurer` của Spring Security 6.5.x, bản đi kèm Boot 3.5, **không** có phương thức `csrf.spa()`; nếu thấy cấu hình rút gọn này trên mạng thì đó là của bản mới hơn, hãy kiểm tra tài liệu đúng phiên bản bạn dùng).
 
 ### 9.2. CORS (Cross-Origin Resource Sharing)
 

@@ -1,242 +1,885 @@
-# Concurrency (đa luồng) — bản rút gọn
+# Concurrency (đa luồng) — bản phân tích sâu
 
-> Đọc trong khoảng 60–75 phút. Bản đầy đủ gồm 4 file: [3.1 Thread cơ bản và đồng bộ](../03-concurrency/01-thread-co-ban-va-dong-bo.md), [3.2 JMM, Lock và Atomic](../03-concurrency/02-java-memory-model-locks-atomic.md), [3.3 Executor và CompletableFuture](../03-concurrency/03-executor-completablefuture.md), [3.4 Concurrent collections và Virtual threads](../03-concurrency/04-concurrent-collections-virtual-threads.md). Code chạy thử: [03-concurrency/examples](../03-concurrency/examples/README.md).
+> Bản này chỉ giữ những chủ đề gần như chắc chắn bị hỏi ở vòng Senior, nhưng mỗi chủ đề được phân tích tới tận gốc: đi qua ví dụ với giá trị thật, trích mã nguồn JDK, giải thích vì sao thiết kế như vậy, sự cố production và chuỗi câu hỏi đào sâu kèm đáp án. Mục tiêu: đọc xong không cần mở thêm tài liệu nào khác.
+>
+> Bản đầy đủ gồm 4 file: [3.1 Thread cơ bản và đồng bộ](../03-concurrency/01-thread-co-ban-va-dong-bo.md), [3.2 JMM, Lock và Atomic](../03-concurrency/02-java-memory-model-locks-atomic.md), [3.3 Executor và CompletableFuture](../03-concurrency/03-executor-completablefuture.md), [3.4 Concurrent collections và Virtual threads](../03-concurrency/04-concurrent-collections-virtual-threads.md). Code chạy thử: [03-concurrency/examples](../03-concurrency/examples/README.md).
 >
 > Cách chạy nhanh một ví dụ (Java 21, không cần Maven): `java 03-concurrency/examples/src/main/java/com/tutorial/concurrency/race/RaceConditionDemo.java` từ thư mục gốc repo. Trên Windows nếu lỗi font tiếng Việt thì chạy `chcp 65001` trước.
+>
+> ⚠️ Về mã nguồn trích dẫn: các đoạn mã JDK được chép từ `src.zip` của JDK 26 đang cài trên máy. Với những method được trích, logic giống JDK 21 (phiên bản mục tiêu); chỗ nào khác giữa các phiên bản đều được ghi rõ tại chỗ.
 
 ## Mục lục
 
-- [1. Thread, Runnable, Callable và vòng đời thread](#1-thread-runnable-callable-và-vòng-đời-thread)
-- [2. Interrupt: cách dừng thread đúng](#2-interrupt-cách-dừng-thread-đúng)
-- [3. Race condition và synchronized](#3-race-condition-và-synchronized)
-- [4. wait và notify](#4-wait-và-notify)
-- [5. Java Memory Model, happens-before và volatile](#5-java-memory-model-happens-before-và-volatile)
-- [6. CAS, Atomic và LongAdder](#6-cas-atomic-và-longadder)
-- [7. ReentrantLock so với synchronized](#7-reentrantlock-so-với-synchronized)
-- [8. Deadlock](#8-deadlock)
-- [9. ThreadPoolExecutor](#9-threadpoolexecutor)
-- [10. CompletableFuture](#10-completablefuture)
-- [11. ConcurrentHashMap](#11-concurrenthashmap)
-- [12. CountDownLatch và Semaphore](#12-countdownlatch-và-semaphore)
-- [13. Virtual threads](#13-virtual-threads)
-- [14. ThreadLocal và memory leak trong thread pool](#14-threadlocal-và-memory-leak-trong-thread-pool)
-- [Câu hỏi phỏng vấn hay gặp nhất](#câu-hỏi-phỏng-vấn-hay-gặp-nhất)
-- [Bẫy kinh điển (tóm tắt)](#bẫy-kinh-điển-tóm-tắt)
-- [Checklist trước buổi phỏng vấn](#checklist-trước-buổi-phỏng-vấn)
+- [1. Race condition, synchronized và monitor](#1-race-condition-synchronized-và-monitor)
+- [2. Java Memory Model: visibility, reordering, happens-before, volatile](#2-java-memory-model-visibility-reordering-happens-before-volatile)
+- [3. CAS, Atomic và LongAdder](#3-cas-atomic-và-longadder)
+- [4. ReentrantLock, AQS và so sánh với synchronized](#4-reentrantlock-aqs-và-so-sánh-với-synchronized)
+- [5. Deadlock](#5-deadlock)
+- [6. ThreadPoolExecutor](#6-threadpoolexecutor)
+- [7. CompletableFuture](#7-completablefuture)
+- [8. ConcurrentHashMap](#8-concurrenthashmap)
+- [9. Virtual threads](#9-virtual-threads)
+- [10. ThreadLocal và memory leak trong thread pool](#10-threadlocal-và-memory-leak-trong-thread-pool)
+- [Các câu hỏi nhanh](#các-câu-hỏi-nhanh)
+- [Tự kiểm tra](#tự-kiểm-tra)
 
 ---
 
-## 1. Thread, Runnable, Callable và vòng đời thread
+## 1. Race condition, synchronized và monitor
 
-**Thread** (luồng) là một dòng chạy lệnh độc lập: có call stack riêng nhưng **dùng chung heap** với mọi thread khác trong JVM. Dùng chung bộ nhớ giúp trao đổi dữ liệu dễ dàng, nhưng cũng là nguồn gốc của mọi rắc rối ở các phần sau: hai thread cùng sửa một biến thì ai thắng?
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"`count++` có thread-safe không? Vì sao? Sửa thế nào?"*, rồi tiếp *"`synchronized` hoạt động ra sao bên trong?"*. Câu trả lời của bạn sẽ được xếp vào một trong ba tầng:
 
-Java tách hai khái niệm: **công việc** và **người làm việc**. `Thread` là người làm (ánh xạ 1-1 tới một thread của hệ điều hành). `Runnable` (`void run()`) là công việc không trả kết quả. `Callable<V>` (`V call() throws Exception`) là công việc có kết quả và được phép ném checked exception. Nên viết task dạng `Runnable`/`Callable` rồi giao cho `ExecutorService`, thay vì `extends Thread`, vì ba lý do: tách công việc khỏi chính sách thực thi (hôm nay chạy trên pool, mai chuyển sang virtual thread mà không sửa logic), không chiếm mất suất kế thừa duy nhất của class, và tạo platform thread rất tốn (mỗi thread có stack riêng cỡ 1 MB) nên cần tái sử dụng qua thread pool.
+- Tầng "dùng được": bạn biết là cần khóa.
+- Tầng "hiểu cơ chế": bạn chỉ ra `count++` thật ra là ba lệnh bytecode, biết `synchronized` đảm bảo **cả** loại trừ lẫn visibility, biết khóa nằm trên object nào và vì sao nó cho phép vào lại (reentrant).
+- Tầng "từng debug production": bạn đọc được trạng thái `BLOCKED` trong thread dump, và biết `synchronized` vô dụng khi service chạy nhiều instance.
 
-**`start()` và `run()`**: `start()` yêu cầu tạo thread mới, thread mới gọi `run()`, còn thread hiện tại đi tiếp ngay. Gọi `run()` trực tiếp chỉ là gọi method bình thường trên thread hiện tại, không có song song gì cả. Gọi `start()` lần hai trên cùng object ném `IllegalThreadStateException`.
+### 1.1. Bài toán cụ thể
 
-**Exception trong thread đi đâu?** Exception không bắt trong `run()` làm thread đó chết và được chuyển cho `UncaughtExceptionHandler` (mặc định in stack trace); thread cha không hề nhận được. Riêng với `executor.submit(...)`, exception bị **giữ trong `Future`**: không ai gọi `get()` thì lỗi biến mất không một dòng log.
-
-**Sáu trạng thái** của `Thread.State`:
-
-1. `NEW`: đã `new` nhưng chưa `start()`.
-2. `RUNNABLE`: đang chạy **hoặc** sẵn sàng chờ CPU. Java không có trạng thái "RUNNING" riêng. Thread đang chờ I/O socket cũng là `RUNNABLE`, vì từ góc nhìn JVM nó đang ở trong một lời gọi native.
-3. `BLOCKED`: chờ để **vào** một khối `synchronized` mà thread khác đang giữ. Chỉ dành cho monitor của `synchronized`.
-4. `WAITING`: chờ vô thời hạn tín hiệu từ thread khác (`wait()`, `join()`, `LockSupport.park()`).
-5. `TIMED_WAITING`: chờ có hẹn giờ (`sleep(ms)`, `wait(ms)`, `join(ms)`).
-6. `TERMINATED`: `run()` đã kết thúc, không khởi động lại được.
-
-> ⚠️ Bẫy: thread chờ `ReentrantLock.lock()` có trạng thái **`WAITING`**, không phải `BLOCKED`, vì bên trong `ReentrantLock` dùng `LockSupport.park()`. Khi đọc thread dump, 200 thread `RUNNABLE` dừng ở `socketRead0` nghĩa là đang chờ mạng, không phải CPU đang bận.
-
-Ngoài ra cần nhớ: **daemon thread** không giữ JVM sống (JVM thoát khi mọi thread non-daemon kết thúc) và bị dừng đột ngột, `finally` không được đảm bảo chạy, nên đừng dùng daemon để ghi dữ liệu. Ngược lại, thread của `Executors.newFixedThreadPool` là non-daemon, quên `shutdown()` thì chương trình không thoát.
-
-**Trả lời phỏng vấn:** *"`Thread` là luồng thực thi, còn `Runnable` và `Callable` là mô tả công việc; `Callable` trả kết quả và được ném checked exception. Tôi giao task cho `ExecutorService` để tách công việc khỏi cách chạy và tái sử dụng thread. Thread có 6 trạng thái; `BLOCKED` chỉ dành cho chờ vào `synchronized`, còn chờ `ReentrantLock` là `WAITING`, chờ I/O socket là `RUNNABLE`. Một lỗi production hay gặp: exception của task `submit` bị giữ trong `Future`, không ai `get()` là mất im lặng."*
-
-📖 Chi tiết: [Phần 1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-1-tạo-thread--thread-vs-runnable-vs-callable) và [Phần 2 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-2-vòng-đời-thread--6-trạng-thái)
-
----
-
-## 2. Interrupt: cách dừng thread đúng
-
-Không có cách an toàn nào để giết một thread từ bên ngoài, vì người bên ngoài không biết thread đang làm dở việc gì. `Thread.stop()` từng làm vậy và có thể để lại dữ liệu hỏng (đã trừ tiền tài khoản A nhưng chưa cộng vào B thì bị dừng, lock được nhả, thread khác thấy trạng thái sai). Nó bị deprecated từ Java 1.2 và từ Java 20 thì ném `UnsupportedOperationException`.
-
-Java dùng cơ chế **hủy hợp tác** gọi là **interrupt**. Mỗi thread có một cờ boolean:
-
-- `t.interrupt()` bật cờ của `t`. Nếu `t` đang chặn ở `sleep`, `wait`, `join`, `BlockingQueue.take`... thì `t` bị đánh thức ngay bằng `InterruptedException`, **và cờ bị xóa về `false`** lúc ném exception.
-- `t.isInterrupted()` chỉ đọc cờ. `Thread.interrupted()` (static) đọc cờ của thread hiện tại **rồi xóa** nó.
-
-Vì cờ đã bị xóa, exception là dấu vết duy nhất còn lại của yêu cầu dừng. Bắt rồi `printStackTrace()` là xóa luôn dấu vết đó, và `executor.shutdownNow()` sẽ không tắt được task của bạn. Quy tắc: **hoặc ném tiếp, hoặc bật lại cờ, không bao giờ nuốt im lặng**.
+Hệ thống khớp lệnh chứng khoán có một bộ đếm số lệnh đã khớp trong ngày. Nhiều thread khớp lệnh cùng tăng bộ đếm này:
 
 ```java
-try {
-    Thread.sleep(1000);
-} catch (InterruptedException e) {
-    Thread.currentThread().interrupt(); // khôi phục cờ để code phía trên vẫn thấy
-    return;                              // và thoát sớm
+public class MatchCounter {
+    private int count = 0;
+    public void increment() { count++; }
+    public int get() { return count; }
+}
+// 2 thread, mỗi thread gọi increment() 100_000 lần, rồi join
+// Kỳ vọng: 200000. Thực tế: 137512, 161004, ... mỗi lần chạy một số khác, hầu như luôn nhỏ hơn.
+```
+
+Hậu quả nghiệp vụ là báo cáo cuối ngày lệch với số lệnh thật, nên đối soát với sở giao dịch thất bại. Điều khó chịu nhất là lỗi **không tái hiện được** trên máy dev: chạy một thread thì lúc nào cũng đúng. Đây là đặc điểm chung của lỗi concurrency: nó phụ thuộc vào thời điểm các thread chen nhau, nên hiếm khi xuất hiện đúng lúc bạn đang debug.
+
+### 1.2. Bên trong hoạt động thế nào — đi từng bước
+
+Để hiểu vì sao số bị thiếu, ta cần nhìn xem JVM thực sự chạy `count++` thế nào, rồi xem `synchronized` chặn khoảng hở đó bằng cách nào và nó cất "ổ khóa" ở đâu.
+
+**Bước 1: `count++` trông như một lệnh, nhưng thật ra là ba lệnh.** Biên dịch class trên rồi chạy `javap -c MatchCounter.class` để xem bytecode (đã chạy thật):
+
+```
+public void increment();
+  Code:
+     0: aload_0
+     1: dup
+     2: getfield      #7     // Field count:I     ← ĐỌC count lên operand stack
+     5: iconst_1
+     6: iadd                                    ← CỘNG 1 (trên stack, riêng của thread)
+     7: putfield      #7     // Field count:I     ← GHI lại vào field
+    10: return
+```
+
+Bạn chỉ cần nhìn ba dòng có chú thích. `getfield` đọc giá trị `count` từ object lên **operand stack**, tức vùng làm việc tạm riêng của từng thread. `iadd` cộng 1 trên vùng tạm đó. `putfield` ghi kết quả ngược lại vào object. Như vậy giữa lúc đọc và lúc ghi có một khoảng hở. Thread có thể bị hệ điều hành tạm dừng ở bất kỳ đâu trong khoảng hở đó, hoặc hai thread chạy song song thật trên hai core.
+
+Bảng dưới đây đi qua từng thời điểm khi `count` đang là 5 và hai thread cùng tăng:
+
+| Thời điểm | Thread 1 | Thread 2 | `count` trong bộ nhớ | Giải thích |
+|---|---|---|---|---|
+| t1 | `getfield` → 5 | | 5 | T1 đọc 5 lên stack riêng của nó. |
+| t2 | | `getfield` → 5 | 5 | T2 cũng đọc 5, vì T1 chưa ghi gì. |
+| t3 | `iadd` → 6 | | 5 | T1 tính ra 6 trên stack của mình. |
+| t4 | | `iadd` → 6 | 5 | T2 cũng tính ra 6. |
+| t5 | `putfield` 6 | | 6 | T1 ghi 6. |
+| t6 | | `putfield` 6 | 6 | T2 ghi đè 6: **một lần tăng bị mất**, lẽ ra phải là 7. |
+
+Tình huống mà kết quả phụ thuộc vào thứ tự xen kẽ giữa các thread như vậy gọi là **race condition** (điều kiện tranh chấp). Đoạn code đọc, sửa rồi ghi dữ liệu chung, và vì thế phải chạy trọn vẹn không bị chen ngang, gọi là **critical section** (vùng găng).
+
+Race còn một dạng phổ biến thứ hai gọi là **check-then-act** (kiểm tra rồi hành động). Ví dụ `if (!map.containsKey(k)) map.put(k, v)` hay `if (balance >= amount) balance -= amount`. Lỗi nằm ở chỗ giữa lúc "kiểm tra" và lúc "hành động", một thread khác đã kịp đổi trạng thái, nên điều bạn vừa kiểm tra không còn đúng nữa.
+
+> 💡 Hình dung đời thường: hai thủ quỹ cùng nhìn sổ thấy "5 triệu", mỗi người nhận 1 triệu tiền nộp, tự tính "6 triệu" và ghi đè lên sổ. Két có 7 triệu, sổ ghi 6.
+
+**Bước 2: `synchronized` biến khoảng hở thành vùng độc quyền.** Trong Java, mọi object đều có thể dùng làm ổ khóa. Ổ khóa gắn với object này gọi là **monitor** (hay **intrinsic lock**, khóa nội tại, vì nó có sẵn trong mọi object chứ không phải một class riêng). Khi bạn viết `synchronized (this) { count++; }`, thread phải giành được monitor của `this` rồi mới được vào khối lệnh, và chỉ một thread giữ monitor tại một thời điểm.
+
+Để thấy compiler dịch `synchronized` thành gì, hãy `javap -c` lần nữa (đã chạy thật, rút gọn phần comment):
+
+```
+ 3: monitorenter              ← lấy monitor của object (this)
+ 4: aload_0
+ 5: dup
+ 6: getfield      #7
+ 9: iconst_1
+10: iadd
+11: putfield      #7
+14: aload_1
+15: monitorexit               ← nhả monitor ở đường bình thường
+16: goto          24
+19: astore_2                  ← exception handler
+20: aload_1
+21: monitorexit               ← nhả monitor ở đường có exception
+22: aload_2
+23: athrow
+Exception table:  from 4 to 16 target 19 type any
+                  from 19 to 22 target 19 type any
+```
+
+Ba lệnh đọc, cộng, ghi giờ nằm gọn giữa `monitorenter` và `monitorexit`. Điều đáng chú ý là compiler sinh ra **hai** lệnh `monitorexit`:
+
+- Lệnh ở vị trí 15 chạy khi khối lệnh kết thúc bình thường.
+- Lệnh ở vị trí 21 nằm trong một exception handler. Bảng `Exception table` ở cuối nói rằng nếu có bất kỳ exception nào (`type any`) xảy ra từ lệnh 4 tới 16, JVM nhảy tới lệnh 19, nhả monitor rồi ném exception tiếp (`athrow`).
+
+Nhờ vậy lock **luôn được nhả**, kể cả khi có exception. Đó là lý do bạn không bao giờ "quên unlock" với `synchronized`, còn với `ReentrantLock` thì bạn có thể quên (Phần 4).
+
+Nếu bạn khai báo cả method là `synchronized` thì bytecode trong thân method không có `monitorenter` nào. Thay vào đó method được đánh một cờ tên `ACC_SYNCHRONIZED`, và JVM tự lấy monitor khi vào method, tự nhả khi ra.
+
+**Bước 3: monitor được cất ở đâu?** Câu hỏi tiếp theo của interviewer thường là "vậy cái khóa đó nằm ở đâu trong object?". Để trả lời, cần biết mỗi object trên heap có một phần đầu gọi là **object header**, nơi JVM ghi thông tin quản lý của riêng nó, tách biệt với các field bạn khai báo. Word (ô nhớ) đầu tiên của header gọi là **mark word**. Trên JVM 64-bit nó dài 8 byte, và JVM dùng nó để ghi nhiều thứ: hashCode của object, tuổi của object dùng cho GC, và **trạng thái khóa**.
+
+Một ô 8 byte không đủ chỗ chứa tất cả cùng lúc, nên HotSpot dùng **2 bit cuối** của mark word làm "nhãn" cho biết phần còn lại đang mang ý nghĩa gì. Đọc bảng dưới theo trình tự một object đi qua khi bị khóa ngày càng nặng:
+
+| 2 bit cuối | Trạng thái | Khi nào | Chi phí |
+|---|---|---|---|
+| `01` | Không khóa | Bình thường | 0 |
+| `00` | **Thin lock** (khóa nhẹ, lightweight) | Một thread lấy lock mà không ai tranh: chỉ cần một lệnh CAS lên mark word | Một CAS, vài chục nano giây, không cần hệ điều hành |
+| `10` | **Inflated** (khóa nặng, heavyweight) | Có tranh chấp thật, hoặc có thread gọi `wait()`: mark word trỏ tới một cấu trúc C++ `ObjectMonitor` | Thread thua phải spin rồi park ở mức hệ điều hành, tốn micro giây |
+| `11` | Dành cho GC đánh dấu | | |
+
+Hãy đi theo một object cụ thể để thấy các trạng thái này nối với nhau:
+
+1. Object vừa tạo, chưa ai khóa: 2 bit cuối là `01`.
+2. Thread T1 vào `synchronized(obj)` và không ai tranh. T1 chỉ cần thực hiện một lệnh **CAS** (compare-and-swap, "so sánh rồi đổi" một ô nhớ trong một bước nguyên tử, Phần 3 sẽ giải thích kỹ) để đổi mark word sang trạng thái thin lock, đánh dấu "T1 đang giữ". Không cần hỏi hệ điều hành gì cả, nên rất rẻ.
+3. Trong lúc T1 còn giữ, T2 cũng muốn vào. CAS của T2 thất bại vì mark word không còn ở trạng thái "trống". Lúc này một ô 8 byte không đủ để ghi "ai đang giữ, ai đang chờ", nên JVM **inflate** (phồng) khóa: nó tạo một object C++ tên `ObjectMonitor` ở bên ngoài, rồi ghi con trỏ tới `ObjectMonitor` đó vào mark word, kèm nhãn `10`.
+4. Từ đây mọi thông tin về khóa nằm trong `ObjectMonitor`. T2 thử quay vòng (**spin**) một lúc xem T1 có nhả sớm không; nếu không, T2 **park**, tức nhờ hệ điều hành cho ngủ hẳn cho tới khi được đánh thức. Việc ngủ và đánh thức qua hệ điều hành tốn cỡ micro giây, đắt hơn một CAS cả trăm lần.
+
+Bên trong `ObjectMonitor` có ba thứ đáng nhớ: **owner** (thread đang giữ khóa), **recursions** (số lần owner đã vào lại, dùng cho reentrant ở bước 4), và hai tập thread đang chờ:
+
+```
+  ObjectMonitor của object X
+  ├── owner      = T1        (thread đang giữ lock, recursions = 0)
+  ├── entry set  = [T2, T3]  (_cxq/_EntryList: chờ GIÀNH lock → trạng thái BLOCKED)
+  └── wait set   = [T4]      (_WaitSet: đã giữ lock, gọi X.wait() để nhả lock và chờ ĐIỀU KIỆN → WAITING)
+
+  X.wait()   : owner nhả lock, tự chuyển mình vào wait set
+  X.notify() : chuyển MỘT thread từ wait set sang hàng giành lock (chưa chạy ngay,
+               phải chờ owner nhả lock rồi giành lại monitor như mọi thread khác)
+```
+
+Hai tập chờ này khác nhau ở chỗ thread đang chờ **cái gì**:
+
+- **Entry set** là nơi thread đứng chờ để **vào** khối `synchronized`. Nó chưa có khóa và đang muốn giành khóa. Trong thread dump, thread ở đây có trạng thái `BLOCKED`.
+- **Wait set** là nơi thread đã **từng** giữ khóa, rồi gọi `wait()` để tự nhả khóa và ngủ chờ một điều kiện (ví dụ "hàng đợi có phần tử"). Trạng thái của nó là `WAITING`. Nó chỉ quay lại tranh khóa khi được `notify`/`notifyAll` đánh thức (hoặc bị interrupt, hết timeout, hay thức dậy ngẫu nhiên, gọi là spurious wakeup).
+
+Sơ đồ này cũng trả lời một câu hỏi phỏng vấn kinh điển: vì sao `wait()`/`notify()` là method của `Object` chứ không phải của `Thread`? Vì chúng thao tác trên wait set của monitor, mà monitor gắn với object. Cũng vì thế bạn phải gọi chúng khi đang giữ monitor của object đó; gọi khi không giữ sẽ nhận `IllegalMonitorStateException`.
+
+> ⚠️ Phụ thuộc phiên bản: **biased locking** đã bị tắt mặc định từ JDK 15 (JEP 374) và bị gỡ hẳn sau đó, đừng nhắc như kiến thức hiện hành. Từ JDK 23, HotSpot mặc định dùng cơ chế "lightweight locking" mới (mỗi thread có một lock stack nhỏ thay vì chép mark word ra stack frame), nhưng ý tưởng "không tranh chấp thì chỉ một CAS, tranh chấp mới inflate thành `ObjectMonitor`" vẫn giữ nguyên. Khi phỏng vấn, nói ở mức ý tưởng này là đủ.
+
+**Bước 4: vì sao một thread vào lại được khóa mình đang giữ?** Tính chất này gọi là **reentrant** (vào lại được). Monitor làm được điều đó vì nó nhớ owner là ai và đếm số lần owner đã vào. Lấy ví dụ `Child.doSomething()` (có `synchronized`) gọi `super.doSomething()` (cũng `synchronized` trên cùng `this`):
+
+| Bước | Hành động | Owner | Đếm | Giải thích |
+|---|---|---|---|---|
+| 1 | T1 vào `Child.doSomething()` | T1 | 1 | Lock trống, T1 lấy. |
+| 2 | T1 gọi `super.doSomething()` | T1 | 2 | Lock đang bị giữ, nhưng owner chính là T1 nên được vào luôn. |
+| 3 | Ra khỏi method cha | T1 | 1 | Chưa nhả thật. |
+| 4 | Ra khỏi method con | không | 0 | Về 0 mới nhả, thread khác mới vào được. |
+
+Nếu lock không reentrant, ở bước 2 T1 sẽ đứng chờ một cái khóa mà chính nó đang giữ, tức tự deadlock với chính mình.
+
+**Bước 5: lock nằm trên object nào?** Đây là chỗ nhiều người viết `synchronized` ở hai nơi rồi tưởng chúng chặn nhau. Quy tắc là: hai đoạn code chỉ loại trừ nhau khi khóa trên **cùng một object**.
+
+| Cách viết | Khóa trên |
+|---|---|
+| Method `synchronized` thường, `synchronized (this)` | Instance hiện tại |
+| Method `static synchronized`, `synchronized (Counter.class)` | Object `Class` (mỗi ClassLoader một object) |
+| `synchronized (lock)` với `private final Object lock` | Object `lock` |
+
+Hệ quả là một instance method `synchronized` và một static method `synchronized` **không chặn nhau**, vì chúng khóa trên hai object khác nhau. Nếu cả hai cùng sửa một field static thì vẫn có race.
+
+**Bước 6: phần thứ hai mà nhiều người quên — visibility.** `synchronized` đảm bảo hai điều chứ không chỉ một:
+
+- **Mutual exclusion** (loại trừ lẫn nhau): tại một thời điểm chỉ một thread ở trong vùng găng.
+- **Visibility** (nhìn thấy được): mọi thay đổi mà thread A làm trước khi nhả monitor M đều được thread B thấy sau khi B lấy M.
+
+Chính vì vế thứ hai, **getter cũng phải `synchronized`**. Mục đích không phải chặn hai thread cùng đọc (đọc cùng lúc thì không hỏng gì), mà để thread đọc chắc chắn thấy giá trị mới nhất. Nếu getter không lấy monitor, nó không được hưởng đảm bảo visibility và có thể đọc mãi một giá trị cũ. Vì sao lại có chuyện "đọc mãi giá trị cũ" thì Phần 2 (happens-before) sẽ giải thích.
+
+### 1.3. Vì sao thiết kế như vậy — trade-off
+
+- **Vì sao mọi object đều có thể làm lock?** Java 1.0 chọn mô hình monitor của Hoare/Brinch Hansen và gắn khóa vào object, để viết một class thread-safe chỉ cần thêm `synchronized` vào method. Cái giá thứ nhất là mark word phải dành chỗ cho trạng thái lock. Cái giá thứ hai là vì ai cũng `synchronized` được trên object của bạn, code bên ngoài có thể vô tình tranh lock với bạn. Phương án an toàn hơn là khóa trên một `private final Object lock` mà không ai bên ngoài chạm tới được.
+- **Vì sao có thin lock rồi mới inflate?** Đo đạc thực tế cho thấy phần lớn lock không bao giờ bị tranh chấp. Vì vậy JVM tối ưu cho trường hợp phổ biến (chỉ một CAS) và chỉ trả giá đắt (cho thread ngủ và đánh thức qua hệ điều hành) khi thật sự có tranh chấp. Mặt trái là lock bị tranh chấp nặng thì rất đắt; khi đó nên thu hẹp vùng khóa hoặc chuyển sang cấu trúc lock-free.
+- **Vì sao `synchronized` không có timeout, không interrupt được, không fair?** Thiết kế từ Java 1.0 ưu tiên sự đơn giản và không thể dùng sai (luôn nhả lock). Khi cần những tính năng đó, Java 5 thêm `ReentrantLock` (Phần 4) thay vì làm phức tạp từ khóa có sẵn.
+- **Vì sao không khóa trên String literal hay `Integer`?** Vì đó là object dùng chung toàn JVM: String literal được intern (mọi chỗ viết `"LOCK"` đều trỏ tới cùng một object), còn `Integer` từ -128 tới 127 được cache. `synchronized ("LOCK")` của bạn có thể trùng với một thư viện khác, gây tranh chấp hoặc deadlock không ai hiểu nổi.
+
+### 1.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: request chậm hàng loạt vì một lock "nóng".** Triệu chứng là latency p99 tăng vọt khi tải cao, trong khi CPU lại không cao. CPU thấp mà chậm là dấu hiệu các thread đang **đứng chờ** chứ không phải đang làm việc.
+
+Cách chẩn đoán là chụp thread dump vài lần, cách nhau vài giây (`jcmd <pid> Thread.print > dump1.txt`). Trong dump bạn sẽ thấy hàng chục thread `http-nio-8080-exec-*` ở trạng thái `BLOCKED (on object monitor)` kèm dòng `- waiting to lock <0x...> (a com.x.PriceCache)`. Đồng thời có đúng một thread mang dòng `- locked <0x...>` với cùng địa chỉ đó, và stack của nó đang gọi HTTP hoặc DB. Nguyên nhân: có I/O nằm bên trong vùng `synchronized`, nên mọi thread khác phải chờ cả lời gọi mạng.
+
+Cách sửa là đưa I/O ra ngoài lock (đọc dữ liệu trước, chỉ khóa lúc cập nhật state), hoặc dùng `ConcurrentHashMap.computeIfAbsent` với hàm ngắn, hoặc dùng cache lock-free.
+
+**Sự cố 2: `synchronized` trong service Spring chạy nhiều instance.** Triệu chứng: team đã thêm `synchronized` vào `OrderService.reserveStock()` nhưng thỉnh thoảng vẫn bán vượt tồn kho. Nguyên nhân là monitor chỉ có nghĩa **trong một JVM**. Ba pod là ba JVM, tức ba monitor độc lập không biết gì về nhau. Cách sửa là khóa ở tầng mà các pod dùng chung:
+
+- Câu lệnh có điều kiện ngay trong DB: `UPDATE stock SET qty = qty - ? WHERE sku = ? AND qty >= ?`, rồi kiểm tra số dòng bị ảnh hưởng (0 dòng nghĩa là không đủ hàng).
+- Optimistic locking bằng `@Version`, hoặc `SELECT ... FOR UPDATE`.
+- Distributed lock (Redis, ZooKeeper) khi thật sự cần.
+
+**Sự cố 3: chỉ đồng bộ phần ghi.** Triệu chứng: dashboard trên một số node thỉnh thoảng hiển thị một con số cũ "mãi không đổi". Nguyên nhân: setter có `synchronized` nhưng getter thì không, nên thread đọc không được đảm bảo visibility (bước 6). Cách sửa là mọi truy cập vào state chia sẻ đều dùng cùng một lock, hoặc nếu chỉ là một biến đơn thì đổi sang `volatile`/`AtomicLong`.
+
+### 1.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: Thêm `volatile` vào `count` có sửa được `count++` không?**
+Không. `volatile` làm cho mỗi lần đọc và mỗi lần ghi riêng lẻ được thread khác nhìn thấy ngay, nhưng nó không gộp ba lệnh `getfield`, `iadd`, `putfield` thành một. Timeline ở bảng 1.2 vẫn xảy ra y hệt: hai thread vẫn có thể cùng đọc 5 và cùng ghi 6. Muốn thao tác nguyên tử thì phải dùng `AtomicInteger.incrementAndGet()`, `LongAdder` hoặc lock.
+
+**Hỏi: Static synchronized method và instance synchronized method có chặn nhau không?**
+Không, vì một cái khóa trên object `Class`, cái kia khóa trên instance. Hai lock khác nhau nên hai thread chạy song song được. Nếu cả hai cùng sửa một field static thì vẫn có race, dù "cả hai đều có `synchronized`".
+
+**Hỏi: Thread đang chờ vào `synchronized` và thread đang `wait()` khác nhau thế nào?**
+Thread chờ vào nằm ở entry set với trạng thái `BLOCKED`: nó chưa có lock và đang muốn giành lock. Thread đã gọi `wait()` thì nằm ở wait set với trạng thái `WAITING` (hoặc `TIMED_WAITING` nếu gọi `wait(ms)`): nó từng có lock và đã tự nhả ra để chờ một điều kiện. Khi được `notify`, nó cũng không chạy ngay mà phải quay lại giành monitor như mọi thread khác.
+
+**Hỏi: Vì sao `wait()` luôn phải đặt trong vòng `while`?**
+Có ba lý do. Thứ nhất, đặc tả Java cho phép **spurious wakeup**, tức thread có thể tự thức dậy dù không ai gọi `notify`. Thứ hai, giữa lúc được đánh thức và lúc giành lại được monitor, một thread khác có thể đã vào trước và lấy mất phần tử. Thứ ba, khi producer và consumer chờ chung một wait set, `notifyAll` đánh thức cả những thread mà điều kiện của chúng chưa thỏa. Vì vậy sau khi thức dậy phải kiểm tra lại điều kiện: `while (queue.isEmpty()) wait();`. Còn trong code thật thì đừng tự viết, hãy dùng `BlockingQueue`.
+
+**Hỏi: `sleep()` khác `wait()` thế nào?**
+`Thread.sleep()` không cần giữ lock, và nếu đang giữ lock thì nó **không nhả**. Một `sleep(5000)` nằm trong vùng `synchronized` sẽ khiến mọi thread cần lock đó đứng chờ 5 giây. Ngược lại, `wait()` bắt buộc phải đang giữ monitor, nó **nhả** monitor trong lúc chờ, và khi thức dậy thì phải giành lại.
+
+**Hỏi: `synchronized` có tốn kém không? Có nên tránh?**
+Khi không có tranh chấp, nó chỉ tốn một CAS lên mark word. JIT còn có thể bỏ hẳn lock nếu chứng minh được object không bao giờ bị thread khác nhìn thấy (gọi là **lock elision**, dựa trên phân tích escape analysis), hoặc gộp nhiều lần lock liên tiếp trên cùng object thành một (**lock coarsening**). Chi phí thật chỉ xuất hiện khi tranh chấp cao: thread phải ngủ, được đánh thức, và CPU phải chuyển ngữ cảnh. Vì vậy câu trả lời đúng là: không cần tránh `synchronized`, mà hãy giữ vùng găng ngắn và giảm tranh chấp.
+
+**Hỏi: Nếu một exception xảy ra trong khối `synchronized` thì sao?**
+Lock vẫn được nhả, nhờ lệnh `monitorexit` thứ hai trong exception handler mà compiler sinh ra (đã thấy ở bytecode bước 2). Nhưng state có thể đang dở dang, ví dụ đã trừ tiền tài khoản A mà chưa cộng vào B, và thread lấy lock sau sẽ thấy trạng thái sai đó. Vì vậy trong vùng găng nên kiểm tra mọi điều kiện trước, và chỉ thay đổi state ở bước cuối.
+
+### 1.6. Trả lời mẫu
+
+**Bản 30 giây.** *"`count++` nhìn như một lệnh nhưng bytecode là ba bước: đọc bằng `getfield`, cộng bằng `iadd`, ghi bằng `putfield`. Hai thread chen vào giữa thì cả hai cùng đọc 5, cùng ghi 6, mất một lần tăng. `synchronized` lấy monitor gắn với object nên chỉ một thread vào vùng găng, và nó còn đảm bảo visibility: những gì thread trước thay đổi trước khi nhả lock thì thread lấy lock sau nhìn thấy. Vì thế getter cũng phải đồng bộ. Monitor cho phép vào lại; instance method khóa trên `this`, còn static method khóa trên object `Class`."*
+
+**Bản 2 phút.** *"Race condition xuất hiện khi một thao tác tưởng là một bước nhưng thật ra gồm đọc, sửa, ghi. Với `count++`, javap cho thấy ba lệnh `getfield`, `iadd`, `putfield`, và nếu hai thread xen vào giữa thì lần ghi sau đè lên lần ghi trước. `synchronized` được dịch thành `monitorenter` và `monitorexit`; compiler còn sinh thêm một `monitorexit` trong exception handler nên lock luôn được nhả kể cả khi có lỗi.*
+
+*Bên trong HotSpot, trạng thái lock nằm ở mark word trong header của object. Nếu không ai tranh thì lấy lock chỉ tốn một CAS. Khi có tranh chấp hoặc có thread gọi `wait()`, JVM inflate thành một `ObjectMonitor` gồm owner, entry set chứa các thread `BLOCKED` đang chờ vào, và wait set chứa các thread đã `wait()`. Lock vào lại được vì monitor đếm số lần owner vào.*
+
+*Ngoài loại trừ, `synchronized` còn tạo quan hệ happens-before giữa lần nhả lock và lần lấy lock sau, nên getter cũng phải khóa. Trong thực tế tôi khóa trên một `private final Object`, giữ vùng găng ngắn, không làm I/O bên trong, và luôn nhớ rằng lock của JVM vô dụng khi service chạy nhiều instance; lúc đó phải khóa ở DB hoặc dùng optimistic locking."*
+
+▶ Chạy thử: [`race/RaceConditionDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/race/RaceConditionDemo.java) — 8 thread cùng `count++` mất hàng loạt cập nhật, rồi 4 cách sửa (`synchronized`, `ReentrantLock`, `AtomicLong`, `LongAdder`) đều cho kết quả đúng. Và [`waitnotify/BoundedBufferDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/waitnotify/BoundedBufferDemo.java) — producer–consumer bằng `wait/notifyAll`; thử đổi `while` thành `if` để thấy buffer vượt capacity.
+
+📖 Bản full: [Phần 5 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-5-synchronized--monitor-reentrant-object-lock-vs-class-lock) và [Phần 6 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-6-wait--notify--notifyall)
+
+---
+
+## 2. Java Memory Model: visibility, reordering, happens-before, volatile
+
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"`volatile` dùng để làm gì?"*, *"happens-before là gì?"*, hoặc *"vì sao double-checked locking cần `volatile`?"*. Ba tầng câu trả lời:
+
+- Tầng "dùng được": biết dùng `volatile` cho cờ dừng.
+- Tầng "hiểu cơ chế": giải thích được vì sao một thread **có thể không bao giờ thấy** giá trị mà thread khác đã ghi, kể được các quy tắc happens-before và biết ghép chúng lại bằng tính bắc cầu.
+- Tầng "từng debug": biết có những bug chỉ xuất hiện sau khi JIT đã biên dịch code, hoặc chỉ xuất hiện trên máy ARM.
+
+### 2.1. Bài toán cụ thể
+
+Một worker xử lý lệnh trong một vòng lặp và chờ cờ `stop` để tắt gọn khi deploy:
+
+```java
+public class OrderWorker {
+    private static boolean stop = false;           // KHÔNG volatile
+
+    public static void main(String[] args) throws InterruptedException {
+        Thread worker = new Thread(() -> {
+            long processed = 0;
+            while (!stop) { processed++; }          // giả lập xử lý lệnh
+            System.out.println("Dừng sau " + processed);
+        });
+        worker.start();
+        Thread.sleep(1000);
+        stop = true;                                // main đã ghi
+        System.out.println("Đã yêu cầu dừng");
+    }
 }
 ```
 
-Lưu ý những chỗ **không** phản hồi interrupt: thread đang chờ vào `synchronized`, đang chờ `ReentrantLock.lock()` (muốn thì dùng `lockInterruptibly()`), và I/O cổ điển của `java.io` như `InputStream.read` trên socket (chỉ gỡ được bằng cách đóng socket).
+Trên HotSpot, chương trình này thường in "Đã yêu cầu dừng" rồi **treo mãi**. Main đã ghi `true`, worker đọc `stop` hàng tỷ lần sau đó, nhưng không lần nào thấy `true`. Trong production, hệ quả là pod không tắt được: Kubernetes chờ hết thời gian cho phép rồi `SIGKILL`, và các lệnh đang xử lý dở bị cắt ngang.
 
-**Trả lời phỏng vấn:** *"Interrupt là cơ chế hủy hợp tác: `interrupt()` chỉ bật cờ, thread đang chặn ở `sleep`, `wait`, `join` thì bị đánh thức bằng `InterruptedException` và cờ bị xóa. Vì vậy khi bắt exception này tôi phải ném tiếp hoặc gọi `Thread.currentThread().interrupt()`, không được nuốt. `Thread.stop()` bị bỏ vì nó dừng thread ở điểm bất kỳ và nhả lock khi dữ liệu đang dở dang."*
+### 2.2. Bên trong hoạt động thế nào — đi từng bước
 
-📖 Chi tiết: [Phần 4 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-4-interrupt--cơ-chế-hủy-hợp-tác)
+Phần này trả lời hai câu: vì sao worker không thấy giá trị mới, và Java cho bạn công cụ gì để buộc nó phải thấy.
 
----
-
-## 3. Race condition và synchronized
-
-**Vấn đề.** Hai thread cùng tăng một biến đếm 100.000 lần, kỳ vọng ra 200.000, nhưng thực tế mỗi lần chạy ra một số khác và thường nhỏ hơn. Lý do: `count++` trông như một lệnh nhưng thực ra là **ba bước** đọc, cộng, ghi. Hai thread có thể cùng đọc 5, cùng tính 6, cùng ghi 6, và một lần tăng bị mất:
-
-```
- Thread 1          Thread 2          count
- đọc 5                               5
-                   đọc 5             5
- ghi 6                               6
-                   ghi 6             6   ← mất một lần tăng
-```
-
-Tình huống kết quả phụ thuộc vào thứ tự xen kẽ ngẫu nhiên giữa các thread gọi là **race condition**. Đoạn code truy cập dữ liệu chung phải chạy trọn vẹn không bị chen ngang gọi là **critical section** (vùng găng).
-
-**Cơ chế của `synchronized`.** Mọi object Java đều có sẵn một ổ khóa gọi là **monitor** (intrinsic lock). `synchronized (obj)` nghĩa là lấy monitor của `obj`; thread khác đến sau phải đứng chờ ở trạng thái `BLOCKED`. `synchronized` đảm bảo **hai** điều:
-
-1. **Mutual exclusion**: tại một thời điểm chỉ một thread giữ monitor.
-2. **Visibility**: mọi thay đổi thread A làm trước khi nhả monitor được thread B nhìn thấy sau khi B lấy cùng monitor đó (quan hệ happens-before, xem Phần 5). Đây là lý do **getter cũng phải `synchronized`**: không phải để chặn hai thread cùng đọc, mà để thread đọc thấy giá trị mới nhất.
-
-**Lock nằm ở đâu?** Method `synchronized` thường và `synchronized(this)` khóa trên **instance**. Method `static synchronized` và `synchronized(Counter.class)` khóa trên **object `Class`**. Hai đoạn code chỉ loại trừ nhau khi khóa trên **cùng một object**. Vì vậy một instance method `synchronized` và một static method `synchronized` **không chặn nhau**; nếu cả hai cùng sửa một field static thì vẫn có race.
-
-**Reentrant.** Thread đang giữ monitor có thể vào lại các khối `synchronized` khác trên cùng monitor (JVM ghi nhớ owner và số lần vào). Nhờ vậy `Child.doSomething()` gọi `super.doSomething()` (cả hai đều `synchronized`) không tự deadlock.
-
-Ở mức bytecode, khối `synchronized` được dịch thành `monitorenter`/`monitorexit`, kèm một `monitorexit` trong exception handler để lock luôn được nhả kể cả khi có exception. Khi không có tranh chấp, HotSpot chỉ cần một lệnh CAS lên header của object (thin lock) nên gần như miễn phí; lưu ý **biased locking đã bị tắt mặc định từ JDK 15**, đừng nói về nó như kiến thức hiện hành.
-
-**Best practices:** khóa trên một `private final Object` thay vì `this` của class public; tuyệt đối không khóa trên String literal hay `Integer`/`Boolean` (được cache và dùng chung toàn JVM); giữ critical section ngắn, không gọi I/O hay callback lạ bên trong; mọi truy cập (cả đọc lẫn ghi) vào state chia sẻ dùng cùng một lock.
-
-> ⚠️ Bẫy: `synchronized` trên một bean Spring singleton chỉ có tác dụng **trong một JVM**. Service chạy 3 instance thì lock JVM vô dụng; phải dùng DB lock, optimistic locking hoặc distributed lock (Redis, ZooKeeper).
-
-**Trả lời phỏng vấn:** *"`count++` gồm đọc, cộng, ghi nên hai thread xen kẽ sẽ mất cập nhật. `synchronized` lấy monitor gắn với object, đảm bảo chỉ một thread trong critical section và đảm bảo visibility: thay đổi trước khi nhả lock được thread lấy lock sau nhìn thấy, nên getter cũng phải đồng bộ. Lock reentrant. Instance method khóa trên `this`, static method khóa trên object `Class`, hai lock khác nhau nên không chặn nhau. Tôi khóa trên một `private final Object` và giữ critical section ngắn."*
-
-▶ Chạy thử: [`race/RaceConditionDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/race/RaceConditionDemo.java) — 8 thread cùng `count++` mất hàng loạt cập nhật, rồi 4 cách sửa (`synchronized`, `ReentrantLock`, `AtomicLong`, `LongAdder`) đều cho kết quả đúng.
-
-📖 Chi tiết: [Phần 5 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-5-synchronized--monitor-reentrant-object-lock-vs-class-lock)
-
----
-
-## 4. wait và notify
-
-**Vấn đề.** Consumer cần chờ đến khi hàng đợi có phần tử. Vòng lặp hỏi liên tục `while (queue.isEmpty()) {}` đốt 100% một core. Cần cơ chế cho thread **ngủ** đến khi có người báo "điều kiện có thể đã đổi, dậy kiểm tra đi".
-
-**Cơ chế.** `wait()`, `notify()`, `notifyAll()` là method của `Object` (vì chúng thao tác trên monitor, mà monitor gắn với object). Phải gọi khi **đang giữ monitor** của object đó, nếu không sẽ ném `IllegalMonitorStateException`. `obj.wait()` nhả monitor, vào wait set và ngủ. `notify()` đánh thức một thread bất kỳ, `notifyAll()` đánh thức tất cả, nhưng thread gửi tín hiệu **không nhả lock ngay**; thread được đánh thức phải giành lại monitor rồi mới chạy tiếp. Bắt buộc giữ lock là để "kiểm tra điều kiện rồi bắt đầu chờ" không bị xen ngang, tránh tín hiệu rơi vào khoảng hở (**lost wakeup**).
+**Bước 1: vì sao worker không thấy — JIT đã "kéo" lệnh đọc ra ngoài vòng lặp.** Sau vài nghìn vòng, vòng lặp trở thành "hot" (chạy nhiều) và trình biên dịch JIT C2 dịch nó ra mã máy tối ưu. JIT nhìn thân vòng lặp và thấy: trong vòng không có lệnh nào ghi `stop`, không gọi method nào, không có đồng bộ nào. Nếu chỉ xét **một** thread thì `stop` không thể đổi trong lúc vòng lặp chạy. Vậy JIT được phép đọc `stop` đúng một lần ở ngoài vòng. Kỹ thuật này gọi là **hoisting** (kéo lên):
 
 ```java
-public synchronized T take() throws InterruptedException {
-    while (items.isEmpty()) wait();   // WHILE, không phải IF
-    T item = items.removeFirst();
-    notifyAll();                      // báo cho producer đang chờ chỗ trống
-    return item;
+// Code bạn viết           // Code JIT được phép sinh ra (hoisting)
+while (!stop) {            if (!stop) {
+    processed++;               while (true) { processed++; }
+}                          }
+```
+
+Nhìn cột bên phải: một khi đã vào vòng `while (true)`, worker không bao giờ đọc `stop` nữa, nên main có ghi gì cũng vô ích. Phép biến đổi này đúng với chương trình đơn luồng. Và đặc tả Java cho phép nó, vì giữa lần ghi của main và lần đọc của worker **không có quan hệ happens-before** nào (bước 3 sẽ định nghĩa).
+
+**Bước 2: có ba nguồn khiến thread "nhìn không thấy" hoặc "thấy sai thứ tự".** JIT chỉ là một trong số đó:
+
+1. **Compiler/JIT**: giữ biến trong register của CPU thay vì đọc lại bộ nhớ, kéo lệnh đọc ra khỏi vòng lặp, đổi thứ tự lệnh. Tất cả đều hợp lệ miễn là kết quả nhìn từ bên trong **một** thread không đổi. Nguyên tắc này gọi là **as-if-serial** ("như thể chạy tuần tự").
+2. **Store buffer**: khi một core ghi dữ liệu, giá trị không xuống cache ngay mà vào một hàng đợi ghi riêng của core đó. Core khác chưa nhìn thấy giá trị nằm trong hàng đợi này.
+3. **CPU reordering**: bản thân CPU cũng chạy lệnh không đúng thứ tự. x86 dùng mô hình bộ nhớ khá chặt tên **TSO**, chỉ cho phép một lệnh đọc "vượt" lên trước lệnh ghi đứng trước nó. ARM và POWER lỏng hơn nhiều. Vì thế code có data race "chạy đúng trên laptop Intel" vẫn có thể sai trên AWS Graviton hay Apple Silicon.
+
+Để thấy reorder có thật ngay cả trên x86, xét ví dụ kinh điển gọi là **store buffering**. Hai biến `a`, `b` ban đầu bằng 0, không volatile:
+
+```java
+int a = 0, b = 0;          // không volatile
+// Thread 1:  a = 1;  r1 = b;
+// Thread 2:  b = 1;  r2 = a;
+```
+
+Theo trực giác, ít nhất một trong hai thread phải ghi xong trước khi thread kia đọc, nên không thể có `r1 = 0` **và** `r2 = 0`. Nhưng hãy đi qua từng bước với store buffer:
+
+| Bước | Core 1 (Thread 1) | Core 2 (Thread 2) | Giải thích |
+|---|---|---|---|
+| 1 | `a = 1` vào store buffer 1 | `b = 1` vào store buffer 2 | Hai lệnh ghi chưa xuống cache, core kia chưa thấy. |
+| 2 | `r1 = b` đọc từ cache: 0 | `r2 = a` đọc từ cache: 0 | Lệnh đọc không chờ store buffer của core khác. |
+| 3 | buffer đẩy `a = 1` xuống | buffer đẩy `b = 1` xuống | Quá muộn. |
+| Kết quả | `r1 = 0` | `r2 = 0` | Không có thứ tự xen kẽ tuần tự nào cho ra kết quả này, nhưng nó xảy ra thật (kiểm chứng được bằng công cụ jcstress). |
+
+Mấu chốt nằm ở bước 2: mỗi core đọc trước khi lệnh ghi của chính nó kịp ra khỏi hàng đợi, nên nhìn từ bên ngoài, lệnh đọc như đã "vượt" lên trước lệnh ghi.
+
+**Bước 3: JMM là bản hợp đồng, và happens-before là ngôn ngữ của hợp đồng đó.** Với ngần ấy nguồn gây rối, lập trình viên không thể tự suy luận về register, store buffer, kiến trúc CPU. Java giải quyết bằng **Java Memory Model** (JMM, chương 17 của đặc tả ngôn ngữ, được viết lại bởi JSR-133 cho Java 5). JMM không nói gì về cache hay register. Nó chỉ trả lời một câu: *một lần đọc biến được phép thấy những lần ghi nào?*
+
+Câu trả lời dựa trên quan hệ **happens-before** (viết tắt hb). Nếu X hb Y thì Y chắc chắn thấy kết quả của X và của mọi thứ xảy ra trước X. Cần nhớ: hb **không** phải là thứ tự thời gian. Nếu không có hb, một lần ghi xảy ra trước cả giây vẫn có thể không được thấy, đúng như ví dụ `stop`.
+
+Các quy tắc tạo ra hb mà bạn cần thuộc:
+
+| Quy tắc | Nội dung |
+|---|---|
+| Program order | Trong một thread, lệnh trước hb lệnh sau. |
+| Monitor lock | Unlock monitor M hb mọi lần lock M sau đó. |
+| Volatile | Ghi biến volatile V hb mọi lần đọc V sau đó (đọc thấy giá trị đã ghi). |
+| Thread start | `t.start()` hb mọi hành động trong `t`. |
+| Thread termination | Mọi hành động trong `t` hb lúc `t.join()` trả về. |
+| Interrupt | `t.interrupt()` hb lúc `t` phát hiện bị interrupt. |
+| Transitivity | A hb B và B hb C thì A hb C. |
+| `java.util.concurrent` | `put` vào concurrent collection hb lúc lấy ra; `submit` hb lúc task chạy; task xong hb `Future.get()` trả về; `countDown()` hb `await()` trả về. |
+
+Với bảng này, JMM định nghĩa **data race**: hai truy cập vào cùng một biến từ hai thread, ít nhất một là ghi, và không được nối với nhau bằng hb. Đảm bảo quan trọng nhất mà JMM đưa ra gọi là **DRF-SC** (data-race-free thì sequentially consistent): nếu chương trình không có data race, nó chạy như thể **sequentially consistent**, tức mọi thao tác của mọi thread xếp được thành một hàng duy nhất, và trong hàng đó thao tác của mỗi thread giữ đúng thứ tự code. Nói cách khác, bạn chỉ cần dùng các quy tắc hb để loại bỏ data race; bạn không phải suy luận về store buffer hay ARM.
+
+**Bước 4: một lần ghi `volatile` "chở theo" mọi lần ghi thường trước nó.** Nhờ tính bắc cầu, chỉ cần một biến volatile là đủ để publish (công bố cho thread khác) cả một cấu hình gồm nhiều field thường. Ví dụ:
+
+```java
+class Config {
+    private int port;                    // field thường
+    private String host;                 // field thường
+    private volatile boolean ready;
+
+    void init() {                        // Thread A
+        port = 8080;                     // (1)
+        host = "db.internal";            // (2)
+        ready = true;                    // (3) ghi volatile = release
+    }
+    void use() {                         // Thread B
+        if (ready) {                     // (4) đọc volatile = acquire
+            connect(host, port);         // (5)
+        }
+    }
 }
 ```
 
-**Vì sao `while` chứ không phải `if`?** Ba lý do: JLS cho phép **spurious wakeup** (tự thức dậy không ai gọi); thread khác có thể giành mất phần tử trước khi bạn lấy lại được lock; và producer với consumer chờ chung một wait set nên có thể bị đánh thức nhầm. Dùng `notify()` khi producer và consumer chờ chung có thể đánh thức nhầm đúng thread không tiến lên được, cả hệ thống treo; không chắc thì dùng `notifyAll()`. Trong code thật, đừng tự viết: dùng `BlockingQueue`.
+Ta nối các mắt xích hb bằng đúng các quy tắc ở bảng trên:
 
-**`sleep` vs `wait`:** `Thread.sleep()` **không nhả lock** và không cần giữ lock để gọi; `wait()` phải giữ monitor và **nhả** nó trong lúc chờ. Một `sleep(5000)` trong `synchronized` làm mọi thread cần lock đó đứng 5 giây.
+| Bước | Quan hệ | Theo quy tắc |
+|---|---|---|
+| a | (1), (2) hb (3) | Program order trong A |
+| b | (3) hb (4) | Volatile: B đọc thấy `true` mà A đã ghi |
+| c | (4) hb (5) | Program order trong B |
+| d | (1), (2) hb (5) | Transitivity |
 
-**Trả lời phỏng vấn:** *"`wait()` nhả monitor và ngủ trong wait set đến khi được notify, rồi phải giành lại monitor mới chạy tiếp. Phải giữ lock khi gọi để kiểm tra điều kiện và bắt đầu chờ không bị chen ngang. Luôn kiểm tra trong `while` vì spurious wakeup và vì thread khác có thể giành trước. Producer và consumer chung wait set thì dùng `notifyAll`, tốt hơn là `Condition` riêng hoặc dùng luôn `BlockingQueue`."*
+Kết luận: khi B thấy `ready == true`, nó **chắc chắn** thấy `host = "db.internal"` và `port = 8080`, dù hai field này không volatile. Nếu bỏ `volatile` ở `ready`, chuỗi đứt ở mắt xích b, và B có thể thấy `ready == true` nhưng `port == 0`. Đây chính là cơ chế mà `FutureTask`, `ConcurrentHashMap`, `AtomicXxx` dùng để publish dữ liệu an toàn. Hai chữ "release" và "acquire" trong comment chỉ đúng vai trò này: lần ghi volatile "thả" mọi thứ trước nó ra cho thread khác thấy, lần đọc volatile "nhận" tất cả những thứ đó.
 
-▶ Chạy thử: [`waitnotify/BoundedBufferDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/waitnotify/BoundedBufferDemo.java) — producer–consumer bằng `wait/notifyAll` và bằng `ReentrantLock` + 2 `Condition`; thử đổi `while` thành `if` để thấy buffer vượt capacity.
+Ở mức phần cứng, trên x86 JIT dịch một lần ghi volatile thành lệnh ghi thường kèm một **rào chắn bộ nhớ** loại `StoreLoad`, thường là một lệnh có tiền tố `lock` như `lock addl $0x0,(%rsp)`. Rào chắn này buộc store buffer phải đẩy hết xuống trước khi lệnh đọc tiếp theo được chạy, đúng thứ đã gây ra kết quả `0, 0` ở bước 2. Còn đọc volatile trên x86 thì gần như miễn phí. Vì vậy nếu đánh dấu `a`, `b` trong ví dụ store buffering là volatile, kết quả `r1 = r2 = 0` sẽ không còn xảy ra.
 
-📖 Chi tiết: [Phần 6 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-6-wait--notify--notifyall)
-
----
-
-## 5. Java Memory Model, happens-before và volatile
-
-**Vấn đề: chương trình không bao giờ dừng.**
-
-```java
-private static boolean stop = false;            // KHÔNG volatile
-// worker:  while (!stop) { i++; }               // có thể chạy mãi
-// main:    Thread.sleep(1000); stop = true;
-```
-
-Main đã ghi `stop = true` nhưng worker có thể không bao giờ thấy. Sau vài nghìn vòng, JIT biên dịch vòng lặp, thấy trong thân vòng không ai ghi `stop`, nên được phép đọc `stop` một lần rồi biến thành `if (!stop) while (true) i++;` (gọi là **hoisting**). Với một thread, phép biến đổi này hoàn toàn đúng; với đa luồng thì phá hỏng chương trình.
-
-**Ba vấn đề của concurrency:** **atomicity** (thao tác có bị chen ngang giữa chừng không, như `count++`), **visibility** (ghi của thread A khi nào thread B thấy, có thể là không bao giờ), **ordering** (lệnh có chạy đúng thứ tự trong code không; compiler và CPU được phép đổi chỗ miễn là một thread không nhận ra). Nguồn gốc là phần cứng và compiler đều tối ưu cho tốc độ của **một** thread: mỗi core có register, store buffer, cache riêng; CPU và JIT được sắp xếp lại lệnh. x86 khá chặt nhưng ARM lỏng hơn nhiều, nên code có data race "chạy đúng trên laptop Intel" có thể sai khi deploy lên AWS Graviton.
-
-**Java Memory Model (JMM)** là hợp đồng (JSR-133, Java 5) trả lời một câu hỏi: một lần đọc biến được phép thấy những lần ghi nào? Câu trả lời dựa trên quan hệ **happens-before**: nếu X happens-before Y thì Y thấy mọi kết quả của X. Đây **không** phải thứ tự thời gian thật; không có happens-before thì ghi trước cả giây vẫn có thể không thấy. **Data race** là hai truy cập cùng biến từ hai thread, ít nhất một là ghi, không được nối bằng happens-before. Đảm bảo quan trọng nhất là **DRF-SC**: chương trình không có data race thì hành xử như chạy tuần tự nhất quán, nên bạn chỉ cần loại bỏ data race, không phải suy luận về phần cứng.
-
-Các quy tắc happens-before chính: **program order** (trong một thread, lệnh trước hb lệnh sau); **monitor** (unlock M hb lần lock M tiếp theo); **volatile** (ghi volatile V hb lần đọc V sau đó); **thread start/join** (`t.start()` hb mọi việc trong `t`; mọi việc trong `t` hb lúc `t.join()` trả về); **transitivity** (A hb B, B hb C thì A hb C). Thư viện `java.util.concurrent` bổ sung: `put` vào concurrent collection hb lúc lấy ra, `submit` hb lúc task chạy, task xong hb `Future.get()` trả về.
-
-Nhờ transitivity, **một lần ghi volatile "chở theo" mọi lần ghi thường trước nó**:
+**Bước 5: double-checked locking và vì sao cần `volatile`.** Double-checked locking (DCL) là cách tạo singleton lười: kiểm tra một lần không khóa cho nhanh, chỉ khi thấy `null` mới khóa và kiểm tra lại. Đây là câu hỏi kinh điển để kiểm tra bạn có hiểu JMM thật không:
 
 ```java
-port = 8080; host = "localhost";   // ghi thường
-ready = true;                      // ghi volatile (release)
-// Thread khác: if (ready) { dùng host, port }   → chắc chắn thấy đủ
+public class ConnectionPool {
+    private static volatile ConnectionPool instance;     // thiếu volatile là sai
+    private final int maxSize;
+    private ConnectionPool() { this.maxSize = loadFromConfig(); }
+
+    public static ConnectionPool getInstance() {
+        ConnectionPool local = instance;                 // check 1: KHÔNG khóa
+        if (local == null) {
+            synchronized (ConnectionPool.class) {
+                local = instance;                        // check 2: trong khóa
+                if (local == null) {
+                    instance = local = new ConnectionPool();
+                }
+            }
+        }
+        return local;
+    }
+}
 ```
 
-**`volatile` đảm bảo:** visibility (JIT không được cache biến trong register), ordering (ghi volatile là release, đọc volatile là acquire, các thao tác volatile với nhau là sequentially consistent), và đọc/ghi `long`/`double` nguyên tử. **Không đảm bảo** thao tác ghép nguyên tử: `count++` trên `volatile int` vẫn mất cập nhật, check-then-act vẫn sai. Dùng `volatile` cho cờ trạng thái hoặc để publish một object immutable (gán reference mới).
+Vấn đề nằm ở dòng `instance = new ConnectionPool()`. Nó trông như một lệnh nhưng gồm ba bước: (1) cấp phát vùng nhớ, lúc này các field mang giá trị mặc định (`maxSize = 0`); (2) chạy constructor (`maxSize = 50`); (3) gán reference vào `instance`. Nếu thiếu `volatile`, không có quy tắc nào cấm JIT hoặc CPU đưa bước (3) lên trước bước (2), vì trong phạm vi thread A, không ai nhận ra sự khác biệt. Timeline khi điều đó xảy ra:
 
-**Double-checked locking** là ứng dụng kinh điển: `instance = new Singleton()` gồm cấp phát, chạy constructor, gán reference, và JIT/CPU có thể gán reference **trước** khi constructor chạy xong. Thread khác ở lần check đầu (không lock) có thể thấy reference khác null nhưng object dở dang. Khai báo field `volatile` sửa được (từ Java 5). Cách tốt hơn là **holder idiom** (class lồng chứa `static final INSTANCE`, JVM đảm bảo khởi tạo class lười, đúng một lần, thread-safe) hoặc **enum singleton**.
+| Thời điểm | Thread A (đang khởi tạo, giữ lock) | Thread B (check 1, không khóa) | Giải thích |
+|---|---|---|---|
+| t1 | Cấp phát object, `maxSize = 0` | | |
+| t2 | Gán `instance` = object (đã bị đưa lên trước) | | Reorder hợp lệ vì trong thread A không ai nhận ra. |
+| t3 | | Đọc `instance != null`, return ngay | B không vào `synchronized` nên không có hb với A. |
+| t4 | | Dùng `maxSize` → thấy **0** | B nhận object dở dang. |
+| t5 | Constructor chạy xong, `maxSize = 50` | | Quá muộn. |
 
-> ⚠️ Bẫy: "volatile nghĩa là đọc/ghi thẳng xuống RAM" là giải thích sai; cache coherence đã giữ cache nhất quán, vấn đề thật là store buffer, register và reorder. Hãy trả lời bằng ngôn ngữ happens-before.
+Khi thêm `volatile`, lần ghi `instance` ở bước (3) trở thành một lần release, nên mọi lệnh ghi trong constructor hb nó. Thread B đọc volatile thấy khác `null` thì cũng thấy luôn `maxSize = 50`, theo đúng chuỗi bắc cầu ở bước 4. Lưu ý rằng quy tắc này chỉ đúng từ Java 5 (JSR-133); trước đó DCL hỏng kể cả khi có `volatile`. Biến cục bộ `local` trong code có tác dụng nhỏ về hiệu năng: ở đường nhanh (instance đã có), biến volatile chỉ bị đọc một lần thay vì hai.
+
+Có những cách tốt hơn DCL. Cách thứ nhất là **holder idiom**: đặt `static final INSTANCE` trong một class lồng; JVM chỉ khởi tạo class lồng khi có người dùng tới, đúng một lần, và thread-safe nhờ khóa khởi tạo class mà JVM tự lo. Cách thứ hai là **enum singleton**. Còn trong Spring thì singleton bean đã lo việc này cho bạn.
+
+### 2.3. Vì sao thiết kế như vậy — trade-off
+
+- **Vì sao JMM cho phép reorder và hoisting?** Vì đó là nguồn hiệu năng chính: giữ biến trong register thay vì đọc bộ nhớ, đổi thứ tự lệnh để CPU không phải ngồi chờ cache miss, dùng store buffer để core không phải chờ mỗi lần ghi. Nếu JMM bắt mọi truy cập đều sequentially consistent, mọi chương trình (kể cả code đơn luồng, vốn chiếm đa số) sẽ chậm đi nhiều lần. JMM chọn cách: mặc định chạy nhanh, lập trình viên **tự đánh dấu** chỗ cần đồng bộ, và đổi lại được đảm bảo DRF-SC.
+- **Vì sao định nghĩa bằng happens-before chứ không bằng "flush cache"?** Vì Java chạy trên nhiều kiến trúc CPU khác nhau. Một hợp đồng trừu tượng cho phép JVM trên mỗi kiến trúc chèn đúng loại rào chắn tối thiểu cần thiết. Ví dụ x86 chỉ cần rào `StoreLoad` sau mỗi lần ghi volatile, còn ARM cần nhiều hơn.
+- **`volatile` của Java mạnh hơn bạn nghĩ.** Các thao tác trên các biến volatile với nhau là sequentially consistent, mạnh hơn mức acquire/release thuần. Đó là lý do ghi volatile phải trả chi phí rào `StoreLoad`. Nếu cần mức yếu hơn và rẻ hơn, Java 9 có `VarHandle` với các chế độ `getAcquire`/`setRelease`/`getOpaque`, nhưng code ứng dụng hiếm khi cần.
+- **`volatile` hay lock?** `volatile` rẻ và không chặn ai, nhưng chỉ đúng trong hai trường hợp: giá trị ghi không phụ thuộc giá trị cũ (cờ trạng thái, publish một object immutable), và không có bất biến nào ràng buộc nhiều biến với nhau. Ngoài hai trường hợp đó, hãy dùng atomic hoặc lock.
+
+> ⚠️ Câu trả lời sai phổ biến: "`volatile` nghĩa là đọc/ghi thẳng xuống RAM, không qua cache". Thực tế cache của các core đã được giữ nhất quán bằng giao thức coherence (MESI). Vấn đề thật nằm ở register, store buffer và reorder. Hãy trả lời bằng ngôn ngữ happens-before.
 >
-> 💡 Liên hệ .NET: `volatile` của C# yếu hơn Java (chỉ acquire/release, không sequentially consistent giữa các biến volatile khác nhau).
+> 💡 Liên hệ .NET: `volatile` của C# chỉ có ngữ nghĩa acquire/release, yếu hơn Java (không sequentially consistent giữa các biến volatile khác nhau), nên ví dụ store buffering ở trên vẫn có thể ra `0, 0` với `volatile` của C#.
 
-**Trả lời phỏng vấn:** *"Concurrency có ba vấn đề: atomicity, visibility, ordering; hai cái sau sinh ra vì cache, store buffer và việc CPU, JIT sắp xếp lại lệnh. JMM định nghĩa khi nào một lần đọc thấy một lần ghi qua happens-before: program order, unlock trước lock sau, ghi volatile trước đọc volatile sau, start và join, transitivity. Chương trình không có data race thì chạy như tuần tự nhất quán. `volatile` cho visibility và ordering nhưng không làm `count++` nguyên tử; tôi dùng nó cho cờ dừng hoặc publish object immutable, còn đếm thì dùng atomic."*
+### 2.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: worker không dừng khi shutdown.** Triệu chứng: pod nằm ở trạng thái Terminating đến hết `terminationGracePeriodSeconds` rồi bị kill; log có dòng "Đã yêu cầu dừng" nhưng không có "Dừng sau...". Thread dump cho thấy worker `RUNNABLE` mãi ở cùng một dòng trong vòng lặp.
+
+Đặc điểm nhận dạng của loại bug này là nó **biến mất khi bạn debug hoặc thêm `System.out.println` vào vòng lặp**. Lý do: `println` có lock bên trong và là một lời gọi method phức tạp, nên JIT không còn chứng minh được `stop` không đổi và thôi hoist. Bug chỉ "ẩn đi", chứ chưa được sửa. Cách sửa đúng là đánh dấu `volatile`, hoặc tốt hơn là dùng interrupt (`while (!Thread.currentThread().isInterrupted())`), vì interrupt còn đánh thức được thread đang chặn ở `sleep`/`take`.
+
+**Sự cố 2: object "nửa vời" khi publish không an toàn.** Triệu chứng: thỉnh thoảng có `NullPointerException` ở một field rõ ràng đã được gán trong constructor, chỉ trên vài node, không tái hiện được. Nguyên nhân: object được gán vào một field không volatile, không final, rồi thread khác đọc field đó mà không qua đồng bộ nào, giống hệt timeline DCL ở bước 5.
+
+Cách sửa là dùng một trong các cách **safe publication** (công bố an toàn):
+
+- Gán vào field `volatile` hoặc `AtomicReference`.
+- Gán trong khối `synchronized` mà bên đọc cũng dùng cùng lock.
+- Đưa qua concurrent collection hoặc `BlockingQueue`.
+- Khởi tạo trong static initializer.
+- Làm mọi field của object là `final`. Đặc tả (JLS 17.5) đảm bảo field `final` được thấy đúng sau khi constructor xong, miễn là `this` không bị rò ra ngoài trong lúc constructor đang chạy.
+
+**Sự cố 3: "chạy đúng trên dev, sai trên ARM".** Triệu chứng: sau khi chuyển cluster sang instance Graviton, một cờ trạng thái tự chế giữa hai thread thỉnh thoảng cho kết quả sai thứ tự. Nguyên nhân là một data race đã có từ trước, nhưng mô hình TSO khá chặt của x86 vô tình che đi. Cách phát hiện là review code tìm field chia sẻ không volatile và không có lock, rồi dùng jcstress để chứng minh. Cách sửa là loại bỏ data race; đừng dựa vào hành vi của một loại phần cứng cụ thể.
+
+### 2.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: `volatile` đảm bảo gì và không đảm bảo gì?**
+Nó đảm bảo ba điều. Một là visibility: lần đọc sau thấy lần ghi trước. Hai là ordering: ghi volatile là release, đọc volatile là acquire, và các thao tác volatile với nhau là sequentially consistent. Ba là đọc/ghi `long`/`double` nguyên tử; với biến `long`/`double` thường, JVM được phép ghi thành hai nửa 32 bit, nên có thể xảy ra **tearing**, tức đọc được nửa cao của giá trị mới ghép với nửa thấp của giá trị cũ.
+
+Nó không đảm bảo tính nguyên tử của thao tác ghép như `count++` hay check-then-act, và không giữ được bất biến giữa hai biến (ví dụ `lower <= upper`).
+
+**Hỏi: Khi nào `volatile` là đủ?**
+Khi cả ba điều sau cùng đúng: giá trị ghi không phụ thuộc giá trị hiện tại (hoặc chỉ có một thread ghi), biến không tham gia bất biến với biến khác, và không cần khóa vì lý do nào khác. Có hai mẫu điển hình: cờ trạng thái (`volatile boolean shutdown`) và publish object immutable (`volatile Config current`, mỗi lần cập nhật thì gán một object mới).
+
+**Hỏi: Happens-before có nghĩa là "chạy trước" không?**
+Không. Nó là quan hệ về visibility và thứ tự, không phải về đồng hồ. X có thể chạy trước Y theo thời gian mà Y vẫn không thấy X nếu không có hb, như ví dụ `stop`. Ngược lại, JIT vẫn được phép đổi thứ tự hai lệnh có hb với nhau nếu không ai quan sát được sự khác biệt.
+
+**Hỏi: Truyền một object thường (không volatile, không final) qua `BlockingQueue` từ producer sang consumer có an toàn không?**
+An toàn, miễn là producer không sửa object sau khi `put`. Javadoc của gói `java.util.concurrent` đảm bảo mọi hành động trước khi `put` hb mọi hành động sau khi `take` lấy được object đó. Nhờ tính bắc cầu, mọi field producer đã ghi trước `put` đều được consumer thấy.
+
+**Hỏi: Vì sao DCL cần `volatile`? Đã có `synchronized` ở bên trong chưa đủ sao?**
+Chưa đủ, vì lần check đầu tiên đọc `instance` ở **ngoài** khóa. Thread B không lấy monitor nên không có hb với các lệnh ghi trong constructor của thread A, và có thể thấy reference đã được gán trong khi field bên trong còn giá trị mặc định (bảng ở bước 5). `volatile` tạo ra hb giữa lệnh ghi reference của A và lệnh đọc ở check 1 của B.
+
+**Hỏi: Field `final` liên quan gì đến JMM?**
+JLS 17.5 cho field `final` một đảm bảo riêng: thread nào thấy reference tới object sau khi constructor đã chạy xong thì thấy đúng giá trị của các field `final`, kể cả khi reference được publish qua data race. Điều kiện là `this` không bị rò ra ngoài trong lúc constructor chạy, ví dụ không đăng ký listener `eventBus.register(this)` hay start thread trong constructor. Đây là nền tảng thread-safe của các object immutable như `String`.
+
+**Hỏi: Đánh dấu cả object là `volatile` thì các field bên trong có volatile không?**
+Không. `volatile` chỉ áp dụng cho chính **reference**. `volatile List<Order> orders` chỉ đảm bảo việc gán một list mới được nhìn thấy; còn `orders.add(...)` từ nhiều thread vẫn là data race trên `ArrayList`. Muốn an toàn thì mỗi lần cập nhật phải gán một object immutable mới, hoặc dùng collection đồng thời.
+
+### 2.6. Trả lời mẫu
+
+**Bản 30 giây.** *"Lập trình đa luồng có ba vấn đề: atomicity, visibility và ordering. Hai vấn đề sau sinh ra vì JIT giữ biến trong register và sắp xếp lại lệnh, còn CPU thì có store buffer và cũng chạy lệnh không theo thứ tự. JMM định nghĩa khi nào một lần đọc chắc chắn thấy một lần ghi, thông qua quan hệ happens-before: thứ tự trong một thread, nhả lock trước lấy lock sau, ghi volatile trước đọc volatile sau, start và join, cộng với tính bắc cầu. `volatile` cho visibility và ordering nhưng không làm `count++` nguyên tử. DCL cần `volatile` để thread khác không thấy một object chưa khởi tạo xong."*
+
+**Bản 2 phút.** *"Ví dụ kinh điển là vòng `while (!stop)` không bao giờ dừng. JIT thấy thân vòng không ghi `stop` nên chỉ đọc một lần rồi lặp vô hạn, và điều đó hợp lệ vì giữa lần ghi của main và lần đọc của worker không có happens-before.*
+
+*JMM là một bản hợp đồng: nếu chương trình không có data race, tức mọi truy cập dữ liệu chung đều được nối bằng happens-before, thì nó chạy như tuần tự nhất quán trên mọi phần cứng. Nguồn tạo happens-before gồm thứ tự trong thread, monitor, volatile, start/join và các lớp trong `java.util.concurrent`, ghép với nhau bằng tính bắc cầu. Nhờ bắc cầu, một lần ghi volatile publish luôn mọi lần ghi thường trước nó.*
+
+*Với DCL, lệnh `new` gồm cấp phát, chạy constructor và gán reference, và reference có thể được gán trước khi constructor xong. Thread ở lần check không khóa thấy khác null nhưng field vẫn là giá trị mặc định, nên field `instance` phải volatile, hoặc tốt hơn là dùng holder idiom. Trong thực tế tôi dùng volatile cho cờ trạng thái và để publish object immutable; còn chỗ nào có đọc-sửa-ghi thì dùng atomic hoặc lock."*
 
 ▶ Chạy thử: [`jmm/VisibilityDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/jmm/VisibilityDemo.java) — vòng `while (!stop)` treo thật khi thiếu `volatile` (có timeout tự thoát); và [`jmm/DoubleCheckedLockingDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/jmm/DoubleCheckedLockingDemo.java) — bản lazy ngây thơ tạo ra nhiều instance.
 
-📖 Chi tiết: [Phần 1](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-1-vì-sao-cần-java-memory-model), [Phần 2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-2-happens-before), [Phần 3](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-3-volatile) và [Phần 4 của file 3.2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-4-double-checked-locking-singleton)
+📖 Bản full: [Phần 1](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-1-vì-sao-cần-java-memory-model), [Phần 2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-2-happens-before), [Phần 3](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-3-volatile) và [Phần 4 của file 3.2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-4-double-checked-locking-singleton)
 
 ---
 
-## 6. CAS, Atomic và LongAdder
+## 3. CAS, Atomic và LongAdder
 
-**Vấn đề.** Với một thao tác nhỏ như tăng một số nguyên, lấy lock (có thể phải cho thread ngủ rồi đánh thức) là quá nặng. CPU có sẵn lệnh làm "đọc, so sánh, ghi" trong một bước không thể chen ngang: **CAS** (Compare-And-Swap).
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"`AtomicInteger` hoạt động thế nào?"*, *"CAS là gì, ABA là gì?"*, *"`LongAdder` khác `AtomicLong` ra sao?"*. Ba tầng câu trả lời:
 
-**Cơ chế.** CAS nói: "nếu giá trị hiện tại **bằng** `expected` thì ghi `newValue` và báo thành công; nếu không thì không làm gì và báo thất bại". Các lớp `AtomicInteger`, `AtomicLong`, `AtomicReference`... dùng CAS trong **vòng lặp retry**: thread thua không phải ngủ, chỉ đọc lại giá trị mới rồi thử lại. Kết quả là **lock-free**: không deadlock, không context switch.
+- Tầng "dùng được": biết dùng `incrementAndGet`.
+- Tầng "hiểu cơ chế": vẽ được vòng lặp CAS, giải thích vì sao lambda truyền vào `updateAndGet` không được có side effect, vì sao khi nhiều thread tranh nhau thì atomic lại chậm.
+- Tầng "production": biết chọn `LongAdder` cho metrics, và biết vì sao không dùng nó để sinh ID được.
 
-```java
-AtomicInteger counter = new AtomicInteger();
-counter.incrementAndGet();                       // nguyên tử
-counter.updateAndGet(v -> Math.min(v + 1, max)); // hàm có thể chạy NHIỀU lần khi retry → không được có side effect
-```
+### 3.1. Bài toán cụ thể
 
-CAS chỉ nguyên tử trên **một** biến. Muốn cập nhật nhiều field cùng lúc mà giữ bất biến (ví dụ `lower <= upper`), gói chúng vào một object immutable rồi CAS reference bằng `AtomicReference`.
+Gateway nhận lệnh cần hai bộ đếm. Bộ thứ nhất **sinh số thứ tự lệnh** `orderSeq`: tăng dần, không trùng, không mất số. Bộ thứ hai **đếm số request** cho metrics, bị 64 thread trên 64 core tăng liên tục.
 
-**ABA problem:** thread 1 đọc A, thread 2 đổi A→B→A, thread 1 CAS(A→C) vẫn thành công dù trạng thái đã thay đổi ở giữa. Với số đếm thường vô hại, nhưng nguy hiểm với cấu trúc lock-free tái sử dụng node. Sửa bằng `AtomicStampedReference` (kèm số phiên bản tăng sau mỗi lần sửa).
+Dùng `synchronized` cho cả hai thì kết quả đúng, nhưng mỗi lần tăng một số nguyên lại có thể phải cho thread ngủ rồi đánh thức, quá nặng cho một phép cộng. Ta cần một cơ chế nguyên tử mà **không cần khóa**. Ta cũng cần hiểu vì sao hai bộ đếm trên, dù trông giống nhau, lại nên dùng hai công cụ khác nhau.
 
-**`LongAdder` vs `AtomicLong`.** Khi 64 thread cùng CAS vào **một** ô nhớ, chỉ một thread thắng mỗi lượt, 63 thread retry, cache line bị chuyền qua lại giữa các core: CPU cao mà throughput thấp. `LongAdder` chia nhỏ (striping): có `base` và một mảng `cells`, khi có tranh chấp mỗi thread cộng vào cell riêng, `sum()` cộng tất cả lại. Cái giá: `sum()` **không phải snapshot nguyên tử**, và không có `incrementAndGet`/`compareAndSet` nên không sinh ID được.
+### 3.2. Bên trong hoạt động thế nào — đi từng bước
 
-| | `AtomicLong` | `LongAdder` |
-|---|---|---|
-| Tranh chấp cao | Chậm vì CAS thất bại và retry liên tục | Nhanh hơn nhiều nhờ chia cell |
-| Đọc giá trị | `get()` chính xác | `sum()` chỉ gần đúng khi đang có cập nhật |
-| Dùng cho | Sinh ID, sequence, cần giá trị chính xác ngay | Counter metrics: ghi nhiều, đọc ít |
+Phần này đi từ một lệnh CPU (CAS), lên cách `AtomicInteger` dùng nó, rồi tới các giới hạn của nó (ABA, tranh chấp) và cách `LongAdder` vượt qua giới hạn tranh chấp.
 
-**Trả lời phỏng vấn:** *"CAS là lệnh CPU nguyên tử: chỉ ghi giá trị mới khi giá trị hiện tại bằng giá trị kỳ vọng. Các lớp Atomic dùng CAS trong vòng retry nên lock-free; hàm truyền vào `updateAndGet` không được có side effect vì có thể chạy nhiều lần. ABA là A sang B rồi về A khiến CAS vẫn thành công, sửa bằng `AtomicStampedReference`. Counter metrics ghi nhiều tôi dùng `LongAdder` vì chia cell giảm tranh chấp, đổi lại `sum()` không phải snapshot và không sinh ID được."*
+**Bước 1: CAS là một lệnh CPU làm "so sánh rồi đổi" trong một bước.** **CAS** (Compare-And-Swap) nhận ba thứ: một địa chỉ, một giá trị kỳ vọng `expected` và một giá trị mới `newValue`. Nó nói: *"nếu ô nhớ tại địa chỉ này đang **bằng** `expected` thì ghi `newValue` vào và báo thành công; còn nếu không bằng thì không làm gì cả và báo thất bại"*. Toàn bộ việc so sánh và ghi diễn ra trong một bước mà không thread nào chen ngang được. Trên x86, CAS là lệnh `lock cmpxchg`; trên ARMv8.1 trở lên là lệnh `cas`, còn ARM cũ hơn dùng cặp lệnh `ldxr/stxr`.
 
-▶ Chạy thử: [`race/RaceConditionDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/race/RaceConditionDemo.java) — so sánh thời gian của `AtomicLong` và `LongAdder` khi 8 thread cùng tăng.
+Điểm quan trọng: CAS **phát hiện được** việc ai đó đã đổi giá trị kể từ lúc bạn đọc. Đây đúng là thứ còn thiếu ở `count++`: ở thời điểm t6 trong bảng Phần 1, T2 ghi đè mù mà không biết `count` đã đổi.
 
-📖 Chi tiết: [Phần 8 của file 3.2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-8-atomic-cas-aba-longadder)
-
----
-
-## 7. ReentrantLock so với synchronized
-
-**Vấn đề.** `synchronized` đơn giản nhưng bất lực trong vài tình huống: không chờ có timeout được (API phải trả lời trong 200 ms, không lấy được lock thì muốn báo "hệ thống bận"), không hủy được bằng interrupt, không có tùy chọn công bằng, và chỉ có một wait set cho mỗi monitor.
-
-`ReentrantLock` (Java 5) có cùng ngữ nghĩa mutual exclusion, visibility, reentrant như `synchronized`, nhưng là **khóa tường minh**: bạn tự gọi `lock()`/`unlock()`. Mẫu chuẩn:
+**Bước 2: các lớp Atomic dùng CAS trong một vòng lặp thử lại.** Dưới đây là mã nguồn thật của `AtomicInteger.incrementAndGet` và method mà nó gọi trong `jdk.internal.misc.Unsafe` (lớp nội bộ của JDK cho phép thao tác trực tiếp lên bộ nhớ). Hãy chú ý vòng `do ... while`:
 
 ```java
-lock.lock();          // NGOÀI try
-try {
-    count++;
-} finally {
-    lock.unlock();    // BẮT BUỘC trong finally
+// AtomicInteger
+public final int incrementAndGet() {
+    return U.getAndAddInt(this, VALUE, 1) + 1;
+}
+
+// Unsafe
+public final int getAndAddInt(Object o, long offset, int delta) {
+    int v;
+    do {
+        v = getIntVolatile(o, offset);                          // đọc giá trị hiện tại (volatile)
+    } while (!weakCompareAndSetInt(o, offset, v, v + delta));  // CAS; thua thì vòng lại
+    return v;
 }
 ```
 
-Hai quy tắc: `unlock()` phải nằm trong `finally` vì `ReentrantLock` **không tự nhả** khi có exception (khác `synchronized`), quên là lock bị giữ mãi mãi. Và `lock()` đặt ngoài `try`: nếu `lock()` thất bại mà nằm trong `try`, `finally` sẽ `unlock()` một lock không giữ, ném `IllegalMonitorStateException` che mất lỗi gốc.
+`VALUE` là offset (vị trí tính bằng byte) của field `value` bên trong object `AtomicInteger`, nên `U` biết chính xác ô nhớ nào cần thao tác. Đọc vòng lặp theo từng lượt:
+
+1. Đọc giá trị hiện tại vào `v`, bằng một lần đọc volatile để chắc chắn thấy giá trị mới nhất.
+2. Thử CAS: "nếu ô nhớ vẫn đang là `v` thì ghi `v + delta`".
+3. Nếu CAS thành công, nghĩa là từ lúc đọc tới lúc ghi không ai chen vào, thì thoát vòng và trả về `v`.
+4. Nếu CAS thất bại, nghĩa là có thread khác vừa đổi giá trị, thì vòng lại từ bước 1 với giá trị mới. Thread không ngủ, không chờ ai, chỉ thử lại.
+
+`incrementAndGet` cộng thêm 1 vào giá trị cũ mà `getAndAddInt` trả về, để ra giá trị mới.
+
+> Trên HotSpot, `getAndAddInt` là một **intrinsic**: JIT nhận ra method này và thay cả vòng lặp bằng một lệnh máy duy nhất `lock xadd` trên x86 (lệnh "cộng rồi trả giá trị cũ" nguyên tử), nên thực tế không còn vòng retry. Vòng lặp Java ở trên là phiên bản dự phòng và là mô hình để hiểu.
+
+Bây giờ chạy lại kịch bản hai thread cùng tăng khi `value = 5`, lần này bằng CAS:
+
+| Bước | Thread A | Thread B | `value` | Giải thích |
+|---|---|---|---|---|
+| 1 | đọc `v = 5` | | 5 | |
+| 2 | | đọc `v = 5` | 5 | |
+| 3 | | CAS(5 → 6) ✓ | 6 | B thắng. |
+| 4 | CAS(5 → 6) ✗ | | 6 | Giá trị hiện tại là 6 ≠ 5, CAS thất bại, **không ghi gì**. |
+| 5 | đọc lại `v = 6` | | 6 | A không ngủ, chỉ thử lại. |
+| 6 | CAS(6 → 7) ✓ | | 7 | Không mất lần tăng nào. |
+
+So với bảng ở Phần 1, khác biệt nằm ở bước 4: lần "ghi đè mù" đã bị CAS chặn lại, vì A phát hiện giá trị đã đổi và làm lại. Cách làm này gọi là **optimistic concurrency** (đồng thời lạc quan): cứ làm như thể không ai chen vào, đến lúc ghi mới kiểm tra, có ai chen thì làm lại. Nó giống hệt optimistic locking bằng cột `version` trong DB.
+
+**Bước 3: `updateAndGet` gọi hàm của bạn bao nhiêu lần?** `updateAndGet` cho phép bạn truyền vào một hàm tính giá trị mới từ giá trị cũ. Mã nguồn thật của `AtomicInteger.updateAndGet`:
+
+```java
+public final int updateAndGet(IntUnaryOperator updateFunction) {
+    int prev = get(), next = 0;
+    for (boolean haveNext = false;;) {
+        if (!haveNext)
+            next = updateFunction.applyAsInt(prev);      // hàm của BẠN được gọi ở đây
+        if (weakCompareAndSetVolatile(prev, next))
+            return next;
+        haveNext = (prev == (prev = get()));             // giá trị đổi → phải gọi lại hàm
+    }
+}
+```
+
+Đọc theo luồng chạy:
+
+- Lần đầu, `haveNext = false` nên hàm của bạn được gọi với `prev` để tính `next`.
+- Thử CAS từ `prev` sang `next`. Thành công thì trả về luôn.
+- Thất bại thì dòng cuối đọc lại giá trị hiện tại vào `prev` và so với giá trị cũ. Biến `haveNext` chỉ là `true` khi giá trị **không đổi** (CAS "yếu" có thể thất bại giả, xem 3.5), lúc đó `next` vẫn dùng được, không cần tính lại. Còn nếu giá trị đã đổi, `haveNext = false` và vòng sau **gọi lại hàm của bạn** với giá trị mới.
+
+Hệ quả: dưới tải cao, hàm của bạn có thể bị gọi hai, ba lần cho một lần cập nhật thành công. Nếu trong hàm có `log.info(...)`, `kafka.send(...)` hay `otherCounter.increment()`, chúng sẽ chạy hai, ba lần. Vì vậy hàm phải là **hàm thuần** (pure function): chỉ tính toán từ đầu vào, không tác động gì ra bên ngoài.
+
+**Bước 4: muốn cập nhật nhiều biến cùng lúc thì sao?** CAS chỉ nguyên tử trên **một** ô nhớ. Giả sử bạn có biên độ giá gồm `lower` và `upper`, và luôn phải giữ `lower <= upper`. Nếu đặt hai biến atomic riêng thì giữa hai lần CAS, thread khác có thể thấy trạng thái vi phạm. Mẹo là gói cả hai vào một object immutable rồi CAS cái **reference** tới object đó:
+
+```java
+record PriceBand(long lower, long upper) { }
+private final AtomicReference<PriceBand> band = new AtomicReference<>(new PriceBand(0, 100));
+
+void setLower(long lower) {
+    band.updateAndGet(b -> {
+        if (lower > b.upper()) throw new IllegalArgumentException("lower > upper");
+        return new PriceBand(lower, b.upper());     // object mới, CAS reference
+    });
+}
+```
+
+Mỗi lần cập nhật tạo ra một `PriceBand` mới và CAS reference từ object cũ sang object mới. Vì object không bao giờ bị sửa tại chỗ, thread nào đọc cũng thấy một cặp `lower`/`upper` nhất quán.
+
+**Bước 5: ABA — khi CAS bị "lừa".** CAS chỉ so sánh **giá trị**, không biết giá trị đó đã trải qua những gì. Kịch bản: thread 1 đọc giá trị A rồi bị tạm dừng; trong lúc đó thread 2 đổi A thành B rồi lại đổi về A; thread 1 tỉnh dậy, CAS(A → C) **thành công** vì giá trị vẫn là A, dù trạng thái thực ra đã thay đổi ở giữa. Hiện tượng này gọi là **ABA**.
+
+Với một bộ đếm thì ABA vô hại: 5 vẫn là 5. Nó chỉ gây hại cho cấu trúc dữ liệu lock-free mà node có thể bị **tái sử dụng**. Ví dụ một stack lock-free, trong đó `pop` được làm bằng CAS(top, node hiện tại → node kế tiếp):
+
+| Bước | Hành động | Stack | Giải thích |
+|---|---|---|---|
+| 0 | Ban đầu | `top → A → B → C` | |
+| 1 | T1 đọc `top = A`, `next = B`, chuẩn bị CAS(top, A → B), bị tạm dừng | như trên | |
+| 2 | T2 pop A, pop B | `top → C` | |
+| 3 | T2 push lại node A (tái sử dụng) | `top → A → C` | |
+| 4 | T1 CAS(top, A → B) ✓ | `top → B → ?` | Thành công vì top vẫn là A, nhưng B đã bị pop và có thể đang được dùng ở nơi khác: stack hỏng. |
+
+Vấn đề là T1 đã đọc `next = B` từ trước, mà B lúc này không còn thuộc stack.
+
+Cách sửa là **`AtomicStampedReference`**: kèm theo reference một con số phiên bản (stamp) tăng lên sau mỗi lần sửa, và CAS phải khớp **cả** reference **lẫn** stamp. Chuỗi A → B → A làm stamp đi từ 0 lên 2, nên CAS của T1 (vẫn cầm stamp 0) thất bại. Trong Java, ABA ít gặp hơn C/C++ nhờ GC: một node chưa bị thu hồi chừng nào còn reference trỏ tới nó, nên không có chuyện địa chỉ cũ bị cấp lại cho node khác. Nhưng ABA vẫn xảy ra khi bạn tự pool object, hoặc khi giá trị là con số quay vòng.
+
+**Bước 6: khi quá nhiều thread cùng CAS một ô — và cách `LongAdder` giải quyết.** Quay lại bộ đếm request với 64 thread. Khi 64 thread cùng CAS vào **một** ô nhớ, mỗi lượt chỉ một thread thắng, 63 thread còn lại thất bại và thử lại. Tệ hơn, để thực hiện CAS, core phải giành quyền sở hữu độc quyền **cache line** chứa ô nhớ đó (cache line là khối 64 byte mà CPU dùng làm đơn vị để chép dữ liệu giữa RAM và cache, và để đồng bộ giữa các core). Vậy là cache line bị chuyền qua lại giữa 64 core liên tục. Kết quả: CPU cao mà throughput thấp.
+
+`LongAdder` (Java 8) giải quyết bằng cách **chia nhỏ bộ đếm** (kỹ thuật gọi là **striping**): thay vì một ô cho mọi thread, nó có một ô gốc `base` và một mảng các ô phụ gọi là `Cell`. Mỗi thread cộng vào một ô khác nhau, khi cần đọc thì cộng tất cả lại. Mã nguồn thật của `LongAdder.add` và `LongAdder.sum`:
+
+```java
+public void add(long x) {
+    Cell[] cs; long b, v; int m; Cell c;
+    if ((cs = cells) != null || !casBase(b = base, b + x)) {   // chưa tranh chấp: CAS vào base
+        int index = getProbe();                                  // "probe hash" riêng của thread
+        boolean uncontended = true;
+        if (cs == null || (m = cs.length - 1) < 0 ||
+            (c = cs[index & m]) == null ||
+            !(uncontended = c.cas(v = c.value, v + x)))          // CAS vào cell của mình
+            longAccumulate(x, null, uncontended, index);         // tạo/mở rộng cells, đổi probe
+    }
+}
+
+public long sum() {
+    Cell[] cs = cells;
+    long sum = base;
+    if (cs != null) {
+        for (Cell c : cs)
+            if (c != null)
+                sum += c.value;          // cộng dồn từng cell, KHÔNG khóa
+    }
+    return sum;
+}
+```
+
+Code `add` dồn nhiều điều kiện vào ít dòng, nên hãy đọc nó theo đúng thứ tự mà một bộ đếm trải qua trong đời:
+
+1. **Lúc chưa ai tranh chấp**, mảng `cells` còn `null`. Điều kiện ở dòng `if` đầu tiên khi đó chỉ còn là `!casBase(...)`: thread thử CAS thẳng vào `base`. Thành công thì xong, nhanh y như `AtomicLong`.
+2. **Lần đầu CAS vào `base` thất bại**, đó là dấu hiệu có tranh chấp. Thread rơi vào thân `if` và gọi `longAccumulate`, method này tạo mảng `cells` (ban đầu 2 phần tử).
+3. **Từ đó trở đi**, `cells` khác `null` nên mọi thread bỏ qua `base`. Mỗi thread có một con số riêng gọi là **probe** (giống một mã băm gắn với thread), và chọn cell `cs[index & m]` theo probe đó, rồi CAS vào cell ấy. Hai thread rơi vào hai cell khác nhau thì không đụng nhau.
+4. **Nếu cell của mình vẫn bị tranh chấp** (CAS vào cell thất bại), `longAccumulate` đổi probe của thread để nó chuyển sang cell khác. Nếu vẫn va chạm, mảng `cells` được gấp đôi, nhưng chỉ mở rộng khi số cell còn nhỏ hơn số CPU, vì nhiều cell hơn số CPU cũng không giúp gì thêm.
+5. **Khi đọc**, `sum()` lấy `base` cộng với giá trị của từng cell, không khóa gì cả.
+
+Cùng nội dung đó, tóm tắt thành bảng:
+
+| Giai đoạn | Điều gì xảy ra |
+|---|---|
+| Không tranh chấp | `cells == null`, mọi thread CAS vào `base`, nhanh như `AtomicLong`. |
+| CAS vào `base` thất bại lần đầu | Dấu hiệu tranh chấp: `longAccumulate` tạo mảng `cells` (ban đầu 2 phần tử). |
+| Sau đó | Mỗi thread cộng vào `cells[probe & m]`. Hai thread khác cell không đụng nhau. |
+| Cell vẫn tranh chấp | Thread đổi probe (chọn cell khác); nếu vẫn va chạm, mảng `cells` gấp đôi, nhưng chỉ mở rộng khi số cell còn nhỏ hơn số CPU. |
+| Đọc | `sum()` = `base` + tổng các cell, không khóa. |
+
+Còn một chi tiết nữa: mỗi `Cell` được đánh dấu `@Contended` để JVM chèn khoảng đệm xung quanh, cho mỗi cell nằm trên một cache line riêng. Nếu không, hai cell nằm sát nhau sẽ chung một cache line, và hai core cập nhật hai cell khác nhau vẫn phải tranh nhau cache line đó. Hiện tượng này gọi là **false sharing** (chia sẻ giả: hai biến độc lập về logic nhưng chung cache line nên vẫn tranh chấp về phần cứng). Không có `@Contended` thì striping mất tác dụng.
+
+### 3.3. Vì sao thiết kế như vậy — trade-off
+
+- **Lock-free hay lock?** CAS không làm thread ngủ, không gây context switch, không thể deadlock. Một thread bị dừng giữa chừng (do GC, do hệ điều hành tạm ngưng) cũng không chặn được ai, vì nó không giữ khóa nào. Cái giá là khi tranh chấp cao, các lần retry đốt CPU; CAS chỉ nguyên tử trên một biến; và logic lock-free phức tạp (queue, stack) rất khó viết đúng. Khi vùng găng lớn hoặc liên quan nhiều biến thì lock vẫn là lựa chọn hợp lý.
+- **`LongAdder` đánh đổi độ chính xác tức thời lấy throughput.** `sum()` không phải một ảnh chụp nguyên tử: trong lúc nó đang cộng từng cell, các thread khác vẫn cộng vào những cell nó đã đọc qua, nên kết quả có thể không ứng với bất kỳ thời điểm nào. `increment()` trả về `void`, không có `incrementAndGet` hay `compareAndSet`. Nó cũng tốn bộ nhớ hơn vì mảng cell có padding. Tóm lại:
+
+| | `AtomicLong` | `LongAdder` |
+|---|---|---|
+| Tranh chấp cao | Chậm: CAS thất bại và retry, cache line bị chuyền qua lại | Nhanh hơn nhiều nhờ chia cell |
+| Đọc giá trị | `get()` chính xác, nguyên tử | `sum()` chỉ gần đúng khi đang có cập nhật |
+| Trả về giá trị mới sau khi tăng | Có (`incrementAndGet`) | Không (`increment()` trả `void`) |
+| Dùng cho | Sinh ID, sequence, giá trị cần chính xác ngay | Counter metrics: ghi nhiều, đọc ít |
+
+Áp vào bài toán 3.1: `orderSeq` dùng `AtomicLong.incrementAndGet()` vì mỗi lệnh cần một giá trị mới duy nhất ngay lúc tăng; bộ đếm request dùng `LongAdder` vì chỉ cần ghi nhanh và thỉnh thoảng đọc tổng. `ConcurrentHashMap` dùng đúng ý tưởng này để đếm `size()` (Phần 8), và Micrometer cũng dùng adder cho counter.
+
+- **Vì sao Java không chặn ABA mặc định?** Vì stamp tốn thêm bộ nhớ và chi phí cho mọi thao tác, trong khi đa số use case (bộ đếm, cờ, publish reference tới một object mới) không bị ABA ảnh hưởng. Ai cần thì chủ động chọn `AtomicStampedReference`.
+
+### 3.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: counter metrics ngốn CPU.** Triệu chứng: sau khi thêm một `AtomicLong` đếm mọi request vào filter, trên máy nhiều core CPU tăng mà throughput lại giảm. Profiler (async-profiler, JFR) cho thấy nhiều thời gian nằm trong `incrementAndGet`/`getAndAddLong`, đúng là cảnh 64 thread tranh một cache line ở bước 6. Cách sửa: đổi sang `LongAdder` hoặc dùng counter của Micrometer.
+
+**Sự cố 2: side effect trong `updateAndGet`.** Triệu chứng: số message gửi đi nhiều hơn số lần cập nhật, và chỉ xảy ra khi tải cao. Nguyên nhân: lambda gửi message nằm bên trong `updateAndGet`/`accumulateAndGet`, nên bị gọi lại mỗi khi CAS thua (bước 3). Cách sửa: chỉ dùng hàm thuần để tính giá trị mới, rồi thực hiện side effect **sau** khi CAS đã thành công, dựa trên giá trị trả về.
+
+**Sự cố 3: dùng `LongAdder.sum()` như một giá trị chính xác.** Triệu chứng: logic "đủ 1000 lệnh thì đóng phiên" thỉnh thoảng vẫn nhận lệnh thứ 1001. Nguyên nhân: gọi `sum()` rồi so sánh là một check-then-act, lại trên một giá trị không phải ảnh chụp chính xác. Cách sửa: dùng `AtomicLong.incrementAndGet()` và quyết định dựa trên giá trị nó trả về, vì giá trị đó là duy nhất cho mỗi lần tăng.
+
+### 3.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: CAS có phải là "không có lock" thật không?**
+Ở mức ngôn ngữ thì đúng: không thread nào giữ khóa và không ai bị chặn chờ ai. Ở mức phần cứng thì lệnh có tiền tố `lock` trên x86 vẫn giữ độc quyền cache line trong lúc thực hiện để thao tác được nguyên tử. Vì vậy CAS rẻ hơn lock rất nhiều khi ít tranh chấp, nhưng không miễn phí khi tranh chấp cao.
+
+**Hỏi: `compareAndSet` và `weakCompareAndSet` khác nhau thế nào?**
+`weakCompareAndSet*` được phép thất bại "giả" (spurious failure), tức báo thất bại dù giá trị thật sự bằng `expected`. Lý do là trên ARM nó ánh xạ thẳng sang cặp lệnh `ldxr/stxr`, mà cặp này có thể thất bại khi bị ngắt giữa chừng. Bản weak phù hợp khi đã nằm sẵn trong vòng retry, như `getAndAddInt` ở trên, vì thất bại giả chỉ tốn thêm một vòng. Còn `compareAndSet` thì chỉ thất bại khi giá trị thật sự khác.
+
+**Hỏi: Vì sao `volatile` không đủ mà phải có `AtomicInteger`?**
+`volatile` cho visibility nhưng không làm đọc-sửa-ghi trở thành nguyên tử. `AtomicInteger` có field `value` là volatile, **cộng thêm** thao tác CAS, nên vừa thấy giá trị mới nhất vừa ghi nguyên tử. Bản thân các thao tác CAS cũng mang ngữ nghĩa bộ nhớ như một lần đọc và ghi volatile, nên chúng tạo ra happens-before.
+
+**Hỏi: Khi nào chọn `AtomicReference` thay vì lock?**
+Khi trạng thái gói gọn được trong một object immutable nhỏ, cập nhật nhanh, và tranh chấp ở mức vừa phải. Mỗi lần cập nhật tạo một object mới, nên với object lớn hoặc cập nhật rất dày thì chi phí cấp phát cộng với retry có thể vượt chi phí lock. Khi vùng găng có I/O hoặc gồm nhiều bước, lock rõ ràng hơn.
+
+**Hỏi: `LongAdder` có thay được `AtomicLong` trong mọi trường hợp không?**
+Không. Nó không trả về giá trị sau khi tăng, không có `compareAndSet`, và `sum()` không phải ảnh chụp chính xác. Mọi logic cần "giá trị ngay sau khi tăng" (sinh ID, giới hạn số lượng) phải dùng `AtomicLong`. `LongAdder` chỉ thắng khi ghi nhiều, đọc ít.
+
+**Hỏi: False sharing là gì và liên quan gì tới `LongAdder`?**
+CPU đồng bộ dữ liệu giữa các core theo đơn vị cache line, thường 64 byte. Nếu hai biến độc lập nằm chung một cache line thì khi core 1 ghi biến này, bản sao cache line ở core 2 bị vô hiệu hóa, dù core 2 chỉ dùng biến kia. Nếu các `Cell` của `LongAdder` nằm sát nhau trong bộ nhớ, striping sẽ mất tác dụng vì các core vẫn tranh nhau cache line. `@Contended` chèn khoảng đệm để mỗi cell có một cache line riêng.
+
+### 3.6. Trả lời mẫu
+
+**Bản 30 giây.** *"CAS là một lệnh CPU nguyên tử: nó chỉ ghi giá trị mới khi giá trị hiện tại còn bằng giá trị tôi đã đọc. Các lớp Atomic dùng CAS trong vòng lặp: thua thì đọc lại và thử lại, nên không cần khóa. ABA là khi giá trị đi từ A sang B rồi về A khiến CAS vẫn thành công; sửa bằng `AtomicStampedReference`. Khi tranh chấp cao, tôi dùng `LongAdder` cho metrics vì nó chia bộ đếm ra nhiều cell, đổi lại `sum()` không chính xác tức thời và không dùng để sinh ID được."*
+
+**Bản 2 phút.** *"`incrementAndGet` gọi `Unsafe.getAndAddInt`, bên trong là một vòng lặp: đọc volatile, CAS từ v lên v+1, thua thì vòng lại; JIT thường thay cả vòng bằng một lệnh `lock xadd`. Vì là cách tiếp cận lạc quan nên thread không ngủ và không thể deadlock. Nhưng `updateAndGet` có thể gọi lambda nhiều lần, nên lambda phải là hàm thuần. CAS chỉ nguyên tử trên một biến; muốn cập nhật nhiều biến thì tôi gói chúng vào một record immutable rồi CAS reference. ABA quan trọng với cấu trúc lock-free có tái sử dụng node, và được giải bằng stamp.*
+
+*Về hiệu năng, 64 thread cùng CAS một ô nhớ khiến cache line bị chuyền liên tục giữa các core. `LongAdder` bắt đầu bằng một ô `base`; khi CAS vào `base` thất bại lần đầu, nó tạo mảng cell có padding chống false sharing, mỗi thread cộng vào cell của mình, và `sum()` cộng tất cả lại. Vì vậy tôi dùng `AtomicLong` cho sequence và `LongAdder` cho counter metrics."*
+
+▶ Chạy thử: [`race/RaceConditionDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/race/RaceConditionDemo.java) — so sánh thời gian của `AtomicLong` và `LongAdder` khi 8 thread cùng tăng.
+
+📖 Bản full: [Phần 8 của file 3.2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-8-atomic-cas-aba-longadder)
+
+---
+
+## 4. ReentrantLock, AQS và so sánh với synchronized
+
+**Interviewer muốn kiểm tra gì.** Câu mở gần như luôn là *"`synchronized` và `ReentrantLock` khác nhau thế nào, khi nào dùng cái nào?"*. Ba tầng câu trả lời:
+
+- Tầng "dùng được": kể ra `tryLock`, fairness, và nhớ `unlock` trong `finally`.
+- Tầng "hiểu cơ chế": giải thích AQS gồm một biến `state` và một hàng đợi, vì sao bản unfair nhanh hơn, vì sao thread chờ `ReentrantLock` có trạng thái `WAITING` chứ không phải `BLOCKED`.
+- Tầng "production": dùng `tryLock` có timeout để tránh treo, và đọc được thread dump của loại lock này.
+
+### 4.1. Bài toán cụ thể
+
+API đặt lệnh phải trả lời trong 200 ms. Việc cập nhật hạn mức của một tài khoản cần khóa theo tài khoản. Nếu một thread khác đang giữ khóa lâu (chẳng hạn đang đối soát), ta muốn **chờ tối đa 50 ms rồi trả "hệ thống bận, thử lại"**, thay vì đứng chờ vô hạn và làm cạn thread của Tomcat. `synchronized` không làm được việc này: nó không có timeout và không hủy được bằng interrupt.
+
+Ngoài ra, hàng đợi lệnh có hai loại thread chờ khác nhau: producer chờ "còn chỗ trống", consumer chờ "có lệnh". `synchronized` chỉ có một wait set chung cho cả hai, nên không đánh thức riêng được từng loại.
+
+### 4.2. Bên trong hoạt động thế nào — đi từng bước
+
+Phần này đi theo thứ tự: cách dùng đúng, cấu trúc bên trong (AQS), mã nguồn lấy và nhả lock, một timeline với giá trị thật, rồi tới `Condition`.
+
+**Bước 1: mẫu sử dụng chuẩn.** Trước khi vào bên trong, hãy xem cách dùng đúng, vì phần lớn lỗi với `ReentrantLock` đến từ dùng sai mẫu này:
+
+```java
+private final ReentrantLock lock = new ReentrantLock();       // mặc định unfair
+
+boolean updateLimit(Account acc, long delta) throws InterruptedException {
+    if (!lock.tryLock(50, TimeUnit.MILLISECONDS)) {
+        return false;                       // không lấy được trong 50 ms → báo bận
+    }
+    try {
+        acc.limit += delta;
+        return true;
+    } finally {
+        lock.unlock();                      // BẮT BUỘC trong finally
+    }
+}
+```
+
+Mẫu này có hai quy tắc:
+
+- **`unlock()` phải nằm trong `finally`.** Khác với `synchronized`, `ReentrantLock` **không tự nhả** khi có exception, vì không có `monitorexit` nào được compiler chèn giùm. Quên thì lock bị giữ vĩnh viễn và mọi thread đến sau đều treo.
+- **`lock()` (hoặc `tryLock`) đặt ngoài `try`.** Nếu đặt trong `try` mà việc lấy lock thất bại (ví dụ bị interrupt), `finally` vẫn chạy và gọi `unlock()` trên một lock mà thread không hề giữ. Khi đó `unlock()` ném `IllegalMonitorStateException`, và exception này che mất lỗi gốc.
+
+**Bước 2: AQS — mọi bộ đồng bộ chỉ là một số nguyên cộng một hàng đợi.** Nếu mở mã nguồn, bạn sẽ thấy `ReentrantLock`, `Semaphore`, `CountDownLatch`, `ReentrantReadWriteLock` đều rất ngắn. Phần khó của chúng nằm chung trong một lớp nền tên **`AbstractQueuedSynchronizer`** (AQS). AQS chỉ có hai thành phần:
+
+```
+ private volatile int state;          ← ReentrantLock: số lần giữ (0 = trống)
+                                         Semaphore: số permit còn lại
+                                         CountDownLatch: số đếm còn lại
+ Hàng đợi (biến thể CLH): head ⇄ [Node T2] ⇄ [Node T3] ⇄ tail    (head là node giả)
+```
+
+Thành phần thứ nhất là một số nguyên `state`. AQS không quy định `state` nghĩa là gì; mỗi lớp con tự gán ý nghĩa. Với `ReentrantLock`, `state = 0` là lock trống, `state = 2` là owner đã vào hai lần. Với `Semaphore`, `state` là số giấy phép còn lại. Với `CountDownLatch`, đó là số đếm còn lại.
+
+Thành phần thứ hai là hàng đợi các thread đang chờ, là một biến thể của **CLH queue** (đặt theo tên ba tác giả Craig, Landin, Hagersten). Hãy hình dung nó như một hàng người xếp trước quầy:
+
+- Mỗi thread phải chờ được bọc trong một `Node` và tự gắn mình vào **đuôi** hàng bằng một lệnh CAS lên biến `tail`. Không cần khóa nào để xếp hàng; nếu hai thread cùng muốn vào đuôi, CAS đảm bảo chỉ một người thành công, người kia thử lại.
+- `head` là một node "giả" đánh dấu đầu hàng; node đứng ngay sau nó là thread được quyền thử lấy lock tiếp theo.
+- Thread trong hàng không quay vòng tốn CPU mà đi ngủ bằng `LockSupport.park()`. Khi lock được nhả, thread vừa nhả sẽ gọi `unpark()` để đánh thức đúng thread đứng kế tiếp.
+
+**Bước 3: đọc mã nguồn lấy lock.** Khi bạn gọi `lock.lock()`, chuyện gì xảy ra? Mã nguồn thật (JDK, `ReentrantLock.Sync.lock` và `NonfairSync.initialTryLock`, đã bỏ annotation):
+
+```java
+// Sync
+final void lock() {
+    if (!initialTryLock())
+        acquire(1);                       // AQS: thử lại, thất bại thì vào hàng đợi và park
+}
+
+// NonfairSync
+final boolean initialTryLock() {
+    Thread current = Thread.currentThread();
+    if (compareAndSetState(0, 1)) { // first attempt is unguarded   ← chen hàng (barging)
+        setExclusiveOwnerThread(current);
+        return true;
+    } else if (getExclusiveOwnerThread() == current) {
+        int c = getState() + 1;           // reentrant: tăng số lần giữ
+        if (c < 0) // overflow
+            throw new Error("Maximum lock count exceeded");
+        setState(c);
+        return true;
+    } else
+        return false;
+}
+```
+
+`lock()` làm hai việc: thử nhanh một lần bằng `initialTryLock()`, thất bại thì giao cho AQS (`acquire(1)`) lo phần xếp hàng và ngủ. Phần thử nhanh có ba nhánh:
+
+- **Nhánh 1: lock đang trống.** `compareAndSetState(0, 1)` là một CAS: "nếu `state` đang là 0 thì đổi thành 1". Thành công nghĩa là lock trống và thread này vừa giành được, nên nó ghi mình làm owner rồi trả `true`. Comment gốc của JDK *"first attempt is unguarded"* nói rằng lần thử này **không nhìn xem có ai đang xếp hàng không**. Thread vừa đến có thể chen lên trước những thread đã chờ từ lâu. Hành vi chen hàng này gọi là **barging**, và chính nó làm cho lock này "unfair".
+- **Nhánh 2: lock đang bị giữ, nhưng owner chính là thread hiện tại.** Đây là trường hợp vào lại (reentrant). Thread chỉ cần tăng `state` lên 1. Không cần CAS vì chỉ owner mới đi vào nhánh này, không ai khác sửa `state` cùng lúc. Dòng `c < 0` chặn trường hợp vào lại quá nhiều lần làm số nguyên tràn.
+- **Nhánh 3: lock đang bị thread khác giữ.** Trả `false`. Lúc đó `acquire(1)` của AQS sẽ thử thêm, rồi đưa thread vào đuôi hàng đợi và `park()`.
+
+Bản fair khác ở đâu? Mã nguồn thật (JDK, `ReentrantLock.FairSync.initialTryLock`, rút gọn):
+
+```java
+int c = getState();
+if (c == 0) {
+    if (!hasQueuedThreads() && compareAndSetState(0, 1)) {   // có người đang xếp hàng thì KHÔNG chen
+        setExclusiveOwnerThread(current);
+        return true;
+    }
+} else if (getExclusiveOwnerThread() == current) {
+    ...                                                       // reentrant như trên
+}
+return false;
+```
+
+So hai đoạn, khác biệt cốt lõi chỉ là điều kiện `!hasQueuedThreads()`. Bản fair thấy lock trống vẫn phải hỏi thêm "có ai đang xếp hàng không?"; nếu có thì không chen mà trả `false` để tự xếp vào cuối hàng. Toàn bộ khác biệt giữa fair và unfair nằm ở một điều kiện này.
+
+Còn nhả lock thì sao? Mã nguồn thật (JDK, `Sync.tryRelease` và `AbstractQueuedSynchronizer.release`):
+
+```java
+protected final boolean tryRelease(int releases) {
+    int c = getState() - releases;
+    if (getExclusiveOwnerThread() != Thread.currentThread())
+        throw new IllegalMonitorStateException();   // nhả lock không phải của mình
+    boolean free = (c == 0);
+    if (free)
+        setExclusiveOwnerThread(null);
+    setState(c);
+    return free;
+}
+
+public final boolean release(int arg) {
+    if (tryRelease(arg)) {
+        signalNext(head);                 // unpark thread kế tiếp trong hàng đợi
+        return true;
+    }
+    return false;
+}
+```
+
+Đọc theo thứ tự chạy:
+
+1. `tryRelease` giảm `state` đi 1. Nếu thread gọi không phải owner thì ném `IllegalMonitorStateException`; đây chính là exception bạn gặp khi gọi `unlock()` mà không giữ lock (quy tắc thứ hai ở bước 1).
+2. Nếu `state` về 0 thì lock thật sự trống: xóa owner và trả `true`. Nếu chưa về 0 (owner đã vào lại nhiều lần và mới thoát ra một lớp) thì trả `false`, lock vẫn bị giữ.
+3. `release` chỉ đánh thức thread kế tiếp trong hàng (`signalNext(head)`) khi `tryRelease` báo lock đã trống thật.
+
+**Bước 4: chạy thử với giá trị thật.** Ghép các đoạn mã trên lại, ta đi qua một kịch bản gồm ba thread T1, T2, T3 dùng chung một `ReentrantLock` unfair:
+
+| Bước | Hành động | `state` | Owner | Hàng đợi | Giải thích |
+|---|---|---|---|---|---|
+| 1 | T1 `lock()` | 0 → 1 | T1 | rỗng | CAS(0, 1) thành công ngay. |
+| 2 | T1 gọi method khác cũng `lock()` | 1 → 2 | T1 | rỗng | Owner là chính T1: reentrant, tăng state. |
+| 3 | T2 `lock()` | 2 | T1 | T2 | CAS thất bại, không phải owner → `acquire(1)` → vào hàng đợi, `park()`. T2 ở trạng thái `WAITING`. |
+| 4 | T1 `unlock()` | 2 → 1 | T1 | T2 | `free = false`, chưa nhả thật, không đánh thức ai. |
+| 5 | T1 `unlock()` | 1 → 0 | không | T2 | `free = true` → `signalNext(head)` → `unpark(T2)`. T2 bắt đầu tỉnh (mất vài micro giây). |
+| 6 | T3 vừa tới, `lock()` | 0 → 1 | T3 | T2 | Unfair: CAS(0, 1) thành công, **chen trước T2** (barging). |
+| 7 | T2 tỉnh, thử lại | 1 | T3 | T2 | Thất bại, park tiếp. |
+| 8 | T3 `unlock()` | 1 → 0 | không | T2 | Đánh thức T2; lần này T2 lấy được. |
+
+Chỗ đáng chú ý là bước 5 tới 7. Khi T1 nhả lock và đánh thức T2, T2 cần vài micro giây để hệ điều hành cho nó chạy lại. Trong khoảng trống đó, T3 vừa tới và đang chạy sẵn trên CPU, nên CAS ở nhánh 1 của `initialTryLock` thành công và T3 chen lên trước. Khi T2 tỉnh dậy thì lock đã bị lấy mất, nó phải ngủ tiếp.
+
+Nếu lock là fair, ở bước 6 T3 sẽ thấy `hasQueuedThreads()` trả `true` nên không chen mà tự xếp hàng sau T2.
+
+**Bước 5: `Condition` — nhiều phòng chờ trên cùng một lock.** Quay lại vấn đề thứ hai ở 4.1: producer và consumer cần chờ hai điều kiện khác nhau. `lock.newCondition()` tạo ra một hàng đợi điều kiện riêng, tương tự wait set của monitor nhưng bạn tạo được bao nhiêu cái tùy ý. `await()` nhả lock và chuyển thread vào hàng đợi điều kiện đó. `signal()` chuyển một node từ hàng đợi điều kiện sang hàng đợi chính của lock, để thread đó tranh lock lại. Dưới đây là một bounded buffer với hai điều kiện; đây gần như chính là cách `ArrayBlockingQueue` được viết:
+
+```java
+private final ReentrantLock lock = new ReentrantLock();
+private final Condition notFull  = lock.newCondition();
+private final Condition notEmpty = lock.newCondition();
+
+public void put(Order o) throws InterruptedException {
+    lock.lock();
+    try {
+        while (count == items.length) notFull.await();   // chỉ producer chờ ở đây
+        enqueue(o);
+        notEmpty.signal();                               // chỉ đánh thức consumer
+    } finally { lock.unlock(); }
+}
+```
+
+Với `synchronized`, producer và consumer phải nằm chung một wait set, nên khi thêm phần tử bạn phải `notifyAll` và chấp nhận đánh thức nhầm cả các producer khác. Với hai `Condition`, `notEmpty.signal()` chỉ đánh thức consumer, luôn trúng đúng nhóm cần đánh thức.
+
+**Bảng so sánh tổng kết** những gì đã đi qua:
 
 | | `synchronized` | `ReentrantLock` |
 |---|---|---|
@@ -244,134 +887,537 @@ Hai quy tắc: `unlock()` phải nằm trong `finally` vì `ReentrantLock` **kh�
 | Chờ có timeout / thử không chờ | Không | `tryLock(timeout)` / `tryLock()` |
 | Chờ có thể bị interrupt | Không | `lockInterruptibly()` |
 | Fairness | Luôn unfair | Chọn được: `new ReentrantLock(true)` |
-| Nhiều hàng chờ điều kiện | Một wait set | Nhiều `Condition` trên một lock |
-| Trạng thái thread khi chờ | `BLOCKED` | `WAITING`/`TIMED_WAITING` |
+| Hàng chờ điều kiện | Một wait set | Nhiều `Condition` |
+| Trạng thái thread khi chờ | `BLOCKED` | `WAITING` / `TIMED_WAITING` (vì dùng `LockSupport.park`) |
+| Truy vấn trạng thái | Chỉ `Thread.holdsLock(obj)` | `isLocked()`, `getHoldCount()`, `getQueueLength()`... |
 | Hiệu năng | Tương đương ở JDK hiện đại | Tương đương |
 
-**Unfair là mặc định** vì throughput cao hơn: khi lock vừa nhả, một thread vừa đến có thể "chen hàng" (barging) và làm xong việc trong lúc thread đang ngủ còn chưa tỉnh dậy. Fair lock (FIFO) tránh starvation nhưng chậm hơn đáng kể. **Nhiều `Condition`** cho phép tách hàng chờ producer (`notFull`) và consumer (`notEmpty`), nên `signal()` luôn đánh thức đúng nhóm; đây gần như chính là cách `ArrayBlockingQueue` được cài đặt. Bên dưới, `ReentrantLock`, `Semaphore`, `CountDownLatch` đều dựa trên **AQS**: một `volatile int state` cộng một hàng đợi thread dùng CAS và `park/unpark`.
+### 4.3. Vì sao thiết kế như vậy — trade-off
 
-**Khuyến nghị:** mặc định dùng `synchronized` vì đơn giản và không thể quên unlock; chỉ dùng `ReentrantLock` khi cần timeout, interrupt, fairness hoặc nhiều condition. Câu "`ReentrantLock` nhanh hơn" chỉ đúng thời Java 5.
+- **Vì sao unfair là mặc định?** Đánh thức một thread đang park tốn vài micro giây. Trong khoảng "thời gian chết" đó, một thread vừa đến và đang chạy sẵn trên CPU có thể lấy lock, làm xong việc và nhả ra trước khi thread được đánh thức kịp chạy (bước 6 tới 8 ở bảng trên). Kết quả là throughput cao hơn đáng kể. Cái giá là có thể xảy ra **starvation** (chết đói): một thread bị chen hàng mãi mà không tới lượt. Fair lock xếp hàng FIFO nên tránh được starvation, nhưng mỗi lần chuyển lock đều phải chờ một thread tỉnh dậy, nên throughput thấp hơn. Chỉ chọn fair khi cần đảm bảo thứ tự hoặc đã thấy starvation thật.
+- **Vì sao tách AQS thành một framework riêng?** Mọi bộ đồng bộ đều cần cùng một phần khó: hàng đợi thread an toàn, park/unpark, xử lý interrupt và timeout. AQS viết phần đó một lần. Lớp con chỉ cần định nghĩa ý nghĩa của `state` qua `tryAcquire/tryRelease` (chế độ độc quyền, như `ReentrantLock`) hoặc `tryAcquireShared/tryReleaseShared` (chế độ chia sẻ, như `Semaphore` hay read lock). Nhờ vậy bạn cũng có thể tự viết bộ đồng bộ riêng mà không phải tự quản lý hàng đợi.
+- **Vì sao vẫn khuyên mặc định dùng `synchronized`?** Vì không thể quên unlock, code ngắn, JVM tối ưu tốt (lock elision, coarsening), và thread dump hiển thị rõ ràng. Câu "`ReentrantLock` nhanh hơn" chỉ đúng ở thời Java 5. Hãy chọn theo **tính năng cần dùng**: timeout, interrupt, fairness, nhiều condition. Riêng với virtual thread trên JDK 21 tới 23, `ReentrantLock` còn có lợi thế là không gây pinning (Phần 9).
+- **`ReadWriteLock` và `StampedLock`.** Khi đọc nhiều ghi ít, `ReentrantReadWriteLock` cho phép nhiều reader cùng lúc, nhưng không nâng cấp được từ read lock lên write lock (thử là tự deadlock). `StampedLock` (Java 8) có chế độ đọc lạc quan không khóa, nhưng không reentrant và không có `Condition`. Chỉ dùng khi đo được lợi ích thật.
 
-**Trả lời phỏng vấn:** *"`ReentrantLock` có cùng ngữ nghĩa với `synchronized`, hiệu năng tương đương ở JDK hiện đại, nhưng thêm `tryLock` có timeout, `lockInterruptibly`, tùy chọn fair và nhiều `Condition`. Đổi lại phải `unlock()` trong `finally` và `lock()` đặt ngoài `try`. Unfair là mặc định vì barging cho throughput cao hơn. Tôi chọn theo tính năng cần, không theo tốc độ; mặc định vẫn là `synchronized`."*
+### 4.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
-▶ Chạy thử: [`locks/ReadWriteLockDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/locks/ReadWriteLockDemo.java) — biến thể read-write lock: nhiều reader song song, downgrade được nhưng upgrade read lên write thì tự deadlock.
+**Sự cố 1: quên `unlock` ở một nhánh code.** Triệu chứng: sau một exception hiếm gặp, mọi request liên quan đến tài khoản đó treo vĩnh viễn, không có lỗi gì trong log. Thread dump cho thấy nhiều thread `WAITING (parking)` với dòng `- parking to wait for <0x...> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)`, nhưng **không thread nào** đang ở trong vùng găng. Owner của lock là một thread đã xong việc và quay về pool, mang theo cái lock chưa nhả.
 
-📖 Chi tiết: [Phần 6 của file 3.2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-6-reentrantlock-và-condition)
+Để tìm ra thread đang giữ, dùng `jcmd <pid> Thread.print -l`: tùy chọn `-l` in thêm mục "Locked ownable synchronizers" cho từng thread. Cách sửa: mọi `lock()` phải đi kèm `try/finally`, và bật rule phân tích tĩnh (SpotBugs, Sonar đều có rule cho mẫu này).
+
+**Sự cố 2: dò sai nguyên nhân vì chỉ tìm `BLOCKED`.** Triệu chứng: hệ thống chậm, người trực grep thread dump tìm `BLOCKED`, không thấy gì và kết luận "không có tranh chấp lock". Thực tế mọi thread đều đang `WAITING (parking)` trên `ReentrantLock`, hoặc trên pool kết nối DB (cũng chờ bằng park). Bài học: tranh chấp trên các lock của `java.util.concurrent` hiện ra dưới dạng `WAITING`/`TIMED_WAITING` kèm dòng `parking to wait for`, không phải `BLOCKED`.
+
+**Sự cố 3: `tryLock()` trên lock fair.** Triệu chứng: team đã chuyển sang fair lock để tránh starvation, nhưng một job vẫn liên tục chen hàng. Nguyên nhân: `tryLock()` không tham số **luôn chen hàng**, kể cả trên fair lock; Javadoc ghi rõ điều này. Muốn thử lấy lock mà vẫn tôn trọng thứ tự hàng đợi thì dùng `tryLock(0, TimeUnit.SECONDS)`.
+
+### 4.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: Vì sao `lock()` phải đặt ngoài `try`?**
+Nếu `lock()` nằm trong `try` và ném exception (ví dụ `lockInterruptibly()` bị interrupt), `finally` vẫn chạy `unlock()` trên một lock mà thread không giữ. `tryRelease` sẽ ném `IllegalMonitorStateException`, và exception gốc bị che mất. Đặt `lock()` ngoài `try` thì chỉ khi đã lấy được lock mới vào `try`, nên `finally` luôn nhả đúng lock mình giữ.
+
+**Hỏi: Thread chờ `ReentrantLock` có trạng thái gì? Vì sao?**
+`WAITING`, hoặc `TIMED_WAITING` nếu dùng `tryLock(timeout)`. Lý do là AQS cho thread ngủ bằng `LockSupport.park()`. Trạng thái `BLOCKED` chỉ dành riêng cho thread đang chờ vào monitor của `synchronized`. Đây là chi tiết quan trọng khi đọc thread dump.
+
+**Hỏi: `lock()` có phản hồi interrupt không?**
+Không. `lock()` bỏ qua interrupt trong lúc chờ, và chỉ khôi phục lại cờ interrupt sau khi đã lấy được lock. Muốn hủy được thì dùng `lockInterruptibly()` hoặc `tryLock(timeout)`; cả hai ném `InterruptedException`. Còn `synchronized` thì hoàn toàn không hủy được khi đang chờ.
+
+**Hỏi: `Condition.await()` có cần vòng `while` không?**
+Có, cùng lý do với `wait()`: spurious wakeup được phép xảy ra, và giữa lúc được `signal` với lúc giành lại lock, thread khác có thể đã thay đổi trạng thái.
+
+**Hỏi: AQS hỗ trợ chế độ chia sẻ thế nào, ví dụ `Semaphore`?**
+Trong chế độ chia sẻ, `state` là số permit còn lại. `tryAcquireShared` dùng CAS giảm `state` nếu còn đủ permit và trả về số còn lại; nếu kết quả âm thì nghĩa là thất bại và thread vào hàng đợi. `tryReleaseShared` dùng CAS tăng `state`, rồi AQS đánh thức thread kế tiếp; việc đánh thức này có thể lan tiếp cho các thread chế độ chia sẻ phía sau. `CountDownLatch` dùng `state` làm số đếm: `await` thành công khi `state == 0`, còn `countDown` giảm `state`.
+
+**Hỏi: Fair lock có đảm bảo thread được lập lịch công bằng không?**
+Không. Nó chỉ đảm bảo thứ tự **cấp lock** theo hàng đợi. Hệ điều hành vẫn lập lịch thread theo cách riêng của nó, và `tryLock()` không tham số vẫn chen hàng.
+
+### 4.6. Trả lời mẫu
+
+**Bản 30 giây.** *"`ReentrantLock` có cùng ngữ nghĩa với `synchronized`: loại trừ, visibility, vào lại được, và hiệu năng tương đương ở JDK hiện đại. Nó thêm `tryLock` có timeout, `lockInterruptibly`, tùy chọn fair và nhiều `Condition`. Đổi lại tôi phải gọi `lock()` ngoài `try` và `unlock()` trong `finally`. Bên dưới là AQS: một biến `volatile int state` cộng với một hàng đợi CLH, xếp hàng bằng CAS và ngủ bằng park/unpark. Mặc định tôi vẫn dùng `synchronized`, chỉ chọn `ReentrantLock` khi cần đúng những tính năng đó."*
+
+**Bản 2 phút.** *"AQS giữ một biến `state` volatile và một hàng đợi thread. Khi gọi `ReentrantLock.lock()`, thread trước hết CAS `state` từ 0 lên 1. Nếu thread đó đã là owner thì chỉ tăng `state`, đó là reentrant. Nếu thất bại thì nó tự gắn vào đuôi hàng đợi bằng CAS rồi `park`, nên trong thread dump bạn thấy `WAITING (parking)` chứ không phải `BLOCKED`. `unlock` giảm `state`; khi về 0 thì xóa owner và `unpark` node kế tiếp.*
+
+*Bản unfair thử CAS ngay mà không nhìn hàng đợi, nên thread mới đến có thể chen trước thread đang tỉnh dậy. Điều đó tận dụng khoảng thời gian chết khi đánh thức và cho throughput cao hơn, đổi lại có thể gây starvation. Bản fair chỉ thêm một điều kiện: không có ai đang xếp hàng thì mới được CAS.*
+
+*`Condition` cho mỗi điều kiện một hàng chờ riêng, ví dụ `notFull` và `notEmpty` như trong `ArrayBlockingQueue`. Trong thực tế tôi dùng `tryLock(timeout)` cho các API có SLA để trả 'bận' thay vì treo, và luôn `unlock` trong `finally`."*
+
+▶ Chạy thử: [`locks/ReadWriteLockDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/locks/ReadWriteLockDemo.java) — biến thể read-write lock: nhiều reader song song, downgrade được nhưng upgrade read lên write thì tự deadlock. Và [`waitnotify/BoundedBufferDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/waitnotify/BoundedBufferDemo.java) — bản `ReentrantLock` + 2 `Condition`.
+
+📖 Bản full: [Phần 6 của file 3.2](../03-concurrency/02-java-memory-model-locks-atomic.md#phần-6-reentrantlock-và-condition)
 
 ---
 
-## 8. Deadlock
+## 5. Deadlock
 
-**Vấn đề.** T1 chuyển tiền A→B, T2 cùng lúc chuyển B→A. Mỗi thread khóa tài khoản nguồn trước rồi tài khoản đích. T1 giữ A chờ B, T2 giữ B chờ A: cả hai chờ nhau vĩnh viễn. Đây là **deadlock**.
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"Deadlock là gì? Viết hàm chuyển tiền giữa hai tài khoản mà không bị deadlock."* Ba tầng câu trả lời:
 
-```
- T1 ──giữ──▶ A ◀──chờ── T2
- T1 ──chờ──▶ B ◀──giữ── T2      ← vòng tròn chờ đợi
-```
+- Tầng "dùng được": biết khóa theo thứ tự cố định (lock ordering).
+- Tầng "hiểu cơ chế": kể được bốn điều kiện Coffman và chỉ ra mỗi giải pháp phá điều kiện nào.
+- Tầng "production": đọc được thread dump có deadlock, và biết những loại deadlock **không** hiện trong thread dump (thread-starvation deadlock, deadlock ở DB).
 
-Deadlock chỉ xảy ra khi **đủ cả bốn điều kiện Coffman**, phá một điều kiện là hết:
+### 5.1. Bài toán cụ thể
 
-1. **Mutual exclusion**: tài nguyên mỗi lúc một thread giữ.
-2. **Hold and wait**: giữ một lock trong khi chờ lock khác.
-3. **No preemption**: không ai giật lock ra khỏi tay thread đang giữ. Phá bằng `tryLock(timeout)`.
-4. **Circular wait**: chờ nhau thành vòng. Phá bằng **lock ordering**, cách phổ biến nhất.
-
-**Lock ordering:** luôn khóa theo một thứ tự toàn cục, không phụ thuộc hướng chuyển, ví dụ id nhỏ khóa trước. Khi đó cả T1 lẫn T2 đều khóa A trước; T2 bị chặn ngay ở lock đầu tiên khi chưa giữ gì, nên không có vòng tròn.
+Hệ thống chuyển tiền nội bộ làm theo trình tự: khóa tài khoản nguồn, khóa tài khoản đích, trừ tiền bên nguồn, cộng tiền bên đích. Cùng lúc đó, khách A chuyển cho B và khách B chuyển cho A:
 
 ```java
-Account first  = from.id < to.id ? from : to;
-Account second = from.id < to.id ? to : from;
-synchronized (first) {
-    synchronized (second) { from.balance -= amount; to.balance += amount; }
+static void transfer(Account from, Account to, long amount) {
+    synchronized (from) {
+        sleep(50);                                   // giả lập kiểm tra hạn mức, ghi log
+        synchronized (to) {
+            from.balance -= amount;
+            to.balance += amount;
+        }
+    }
+}
+// Thread "transfer-A-to-B": transfer(a, b, 10)
+// Thread "transfer-B-to-A": transfer(b, a, 20)
+```
+
+Chương trình không in gì và không bao giờ kết thúc. Trên production, hai thread của Tomcat bị mất vĩnh viễn. Mỗi lần có một cặp giao dịch ngược chiều trùng thời điểm lại mất thêm hai thread, cho tới khi hết thread và service ngừng phản hồi.
+
+### 5.2. Bên trong hoạt động thế nào — đi từng bước
+
+Ta sẽ xem deadlock hình thành theo thời gian ra sao, nó trông thế nào trong thread dump thật, điều kiện nào gây ra nó, rồi mới tới hai cách sửa.
+
+**Timeline: hai thread khóa chéo nhau thế nào.** Đi theo từng mốc thời gian:
+
+| Thời điểm | transfer-A-to-B | transfer-B-to-A | Giải thích |
+|---|---|---|---|
+| 0 ms | Lấy monitor của `a` ✓ | Lấy monitor của `b` ✓ | Mỗi thread giữ một tài khoản. |
+| 0–50 ms | `sleep(50)` (vẫn giữ `a`) | `sleep(50)` (vẫn giữ `b`) | `sleep` không nhả lock. |
+| 50 ms | Muốn lấy `b` → đang bị giữ → `BLOCKED` | Muốn lấy `a` → đang bị giữ → `BLOCKED` | |
+| mãi mãi | Chờ `b`, không nhả `a` | Chờ `a`, không nhả `b` | Vòng tròn chờ đợi. |
+
+Vẽ lại quan hệ "giữ" và "chờ" thì thấy một vòng khép kín:
+
+```
+   transfer-A-to-B ──giữ──▶ a ◀──chờ── transfer-B-to-A
+   transfer-A-to-B ──chờ──▶ b ◀──giữ── transfer-B-to-A
+```
+
+**Thread dump thật trông thế nào.** Chạy đoạn code trên (class `TransferDeadlock`) rồi chụp dump bằng `jstack <pid>` (đã chạy thật trên JDK 26, cắt bớt các frame cuối):
+
+```
+"transfer-A-to-B" #36 ... waiting for monitor entry
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at TransferDeadlock.transfer(TransferDeadlock.java:6)
+	- waiting to lock <0x0000000711a31258> (a TransferDeadlock$Account)
+	- locked <0x0000000711a31238> (a TransferDeadlock$Account)
+
+"transfer-B-to-A" #37 ... waiting for monitor entry
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at TransferDeadlock.transfer(TransferDeadlock.java:6)
+	- waiting to lock <0x0000000711a31238> (a TransferDeadlock$Account)
+	- locked <0x0000000711a31258> (a TransferDeadlock$Account)
+
+Found one Java-level deadlock:
+=============================
+"transfer-A-to-B":
+  waiting to lock monitor 0x0000027cf9c2a1a0 (object 0x0000000711a31258, a TransferDeadlock$Account),
+  which is held by "transfer-B-to-A"
+
+"transfer-B-to-A":
+  waiting to lock monitor 0x0000027cf9c29e20 (object 0x0000000711a31238, a TransferDeadlock$Account),
+  which is held by "transfer-A-to-B"
+...
+Found 1 deadlock.
+```
+
+Cách đọc dump này:
+
+- Ở mỗi thread, nhìn hai dòng `locked` và `waiting to lock`. Thread A đã khóa object đuôi `...238` và đang chờ `...258`. Thread B thì ngược lại: đã khóa `...258`, chờ `...238`. Hai địa chỉ đổi chỗ cho nhau giữa hai thread chính là dấu hiệu của vòng tròn.
+- Dòng `TransferDeadlock.java:6` chỉ đúng dòng `synchronized (to)`, tức chỗ thread bị kẹt.
+- Phần cuối `Found one Java-level deadlock` là JVM tự phát hiện vòng tròn và tóm tắt lại giùm bạn.
+
+Bạn cũng lấy được thông tin này bằng code qua `ManagementFactory.getThreadMXBean().findDeadlockedThreads()`. Method này phát hiện cả deadlock trên monitor lẫn trên `ReentrantLock`; method cũ `findMonitorDeadlockedThreads()` chỉ thấy được monitor.
+
+**Bốn điều kiện Coffman: deadlock cần đủ cả bốn.** Lý thuyết của Coffman nói deadlock chỉ xảy ra khi **cả bốn** điều kiện dưới đây cùng đúng. Điều này rất hữu ích, vì nó có nghĩa là chỉ cần phá **một** điều kiện là hết deadlock. Mọi giải pháp đều là phá một trong bốn:
+
+| Điều kiện | Ý nghĩa trong ví dụ | Cách phá |
+|---|---|---|
+| Mutual exclusion | Mỗi tài khoản mỗi lúc một thread giữ | Cấu trúc lock-free/immutable; hiếm khi bỏ được với tiền |
+| Hold and wait | Giữ `a` trong khi chờ `b` | Lấy tất cả lock một lần, hoặc không đủ thì nhả hết |
+| No preemption | Không ai giật được `a` khỏi tay thread | `tryLock(timeout)`: chờ lâu thì tự nhả |
+| Circular wait | A chờ B, B chờ A | **Lock ordering**: mọi thread khóa theo cùng một thứ tự |
+
+**Sửa 1: khóa theo thứ tự cố định (lock ordering) để phá vòng tròn.** Ý tưởng: nếu mọi thread luôn khóa tài khoản có id nhỏ trước, bất kể chiều chuyển tiền, thì không thể có vòng tròn.
+
+```java
+static void transfer(Account from, Account to, long amount) {
+    Account first  = from.id < to.id ? from : to;      // id nhỏ luôn khóa trước
+    Account second = from.id < to.id ? to : from;
+    synchronized (first) {
+        synchronized (second) {
+            if (from.balance < amount) throw new IllegalStateException("Không đủ số dư");
+            from.balance -= amount;
+            to.balance += amount;
+        }
+    }
 }
 ```
 
-**`tryLock` có timeout:** không lấy được lock thứ hai trong 100 ms thì tự nhả lock thứ nhất, ngủ một khoảng **ngẫu nhiên** rồi thử lại. Khoảng ngủ phải ngẫu nhiên, nếu không hai thread cứ nhả rồi thử lại đồng nhịp mãi: đó là **livelock** (thread vẫn chạy, tốn CPU nhưng không ai tiến). Còn **starvation** là một thread bị giành tài nguyên mãi (thường do lock unfair), chữa bằng fair lock.
+Chạy lại cùng kịch bản với `a.id = 1`, `b.id = 2`:
 
-**Phát hiện:** `jstack <pid>` hoặc `jcmd <pid> Thread.print` sẽ có dòng `Found one Java-level deadlock`; bằng code thì `ThreadMXBean.findDeadlockedThreads()`. **JVM không tự phá deadlock** (khác database chọn một transaction làm nạn nhân để rollback); đã deadlock thì chỉ còn restart, nên phải phòng từ thiết kế.
+| Thời điểm | A→B (a.id=1, b.id=2) | B→A | Giải thích |
+|---|---|---|---|
+| 0 ms | `first = a`, lấy `a` ✓ | `first = a` (cùng thứ tự!), muốn lấy `a` → `BLOCKED` | B→A bị chặn khi **chưa giữ gì**. |
+| 0 ms | lấy `b` ✓, chuyển tiền, nhả `b`, nhả `a` | | |
+| sau đó | | lấy `a` ✓, lấy `b` ✓, chuyển tiền | Không còn vòng tròn. |
 
-> ⚠️ Deadlock ẩn hay gặp nhất: **thread-starvation deadlock**. Một task trong pool `submit` task con vào **cùng pool** rồi `get()` chờ. Nếu cả N thread đều là task cha đang chờ con, task con nằm trong queue không có thread nào chạy. Không có lock nào bị giữ nên `jstack` **không** báo deadlock.
+Mấu chốt nằm ở dòng đầu: giao dịch B→A giờ cũng phải khóa `a` trước, nên nó bị chặn ngay ở lock đầu tiên khi tay còn trống. Một thread đang chờ mà không giữ gì thì không thể là một mắt xích của vòng tròn.
 
-**Trả lời phỏng vấn:** *"Deadlock là các thread giữ lock và chờ lock của nhau thành vòng, cần đủ bốn điều kiện Coffman. Tôi hay dùng lock ordering, ví dụ chuyển tiền luôn khóa tài khoản id nhỏ trước; hoặc `tryLock` có timeout kèm random backoff để tránh livelock. JVM không tự phá deadlock, chỉ phát hiện qua `jstack` hay `ThreadMXBean`. Cần cảnh giác thêm thread-starvation deadlock khi task trong pool chờ task con của cùng pool."*
+Nếu object không có id duy nhất, bạn có thể dùng `System.identityHashCode` để sắp thứ tự, kèm một "tie-breaking lock" (khóa phân xử) dùng khi hai hash trùng nhau. Đây là cách được trình bày trong cuốn *Java Concurrency in Practice*.
+
+**Sửa 2: `tryLock` có timeout và lùi lại ngẫu nhiên.** Cách này phá điều kiện "không ai giật được lock": nếu không lấy được lock thứ hai trong 100 ms thì tự nhả lock thứ nhất, ngủ một khoảng **ngẫu nhiên** (ví dụ 10 tới 50 ms) rồi thử lại. Khoảng ngủ phải ngẫu nhiên, vì nếu cố định thì hai thread sẽ nhả rồi thử lại cùng nhịp mãi mãi. Tình trạng đó gọi là **livelock**: thread vẫn chạy, vẫn tốn CPU, nhưng không ai tiến được bước nào.
+
+### 5.3. Vì sao thiết kế như vậy — trade-off
+
+- **Vì sao JVM không tự phá deadlock như database?** DB có thể chọn một transaction làm nạn nhân và rollback nó, vì transaction có ngữ nghĩa nguyên tử và hoàn tác được. JVM không biết cách "hoàn tác" một thread đang làm dở: giật lock khỏi thread đang giữ sẽ để state ở trạng thái dở dang (đó cũng là lý do `Thread.stop()` bị loại bỏ). Vì vậy JVM chỉ **phát hiện** deadlock; phòng tránh là trách nhiệm thiết kế. Một khi đã deadlock trên monitor thì chỉ còn cách restart.
+- **Lock ordering hay `tryLock`?** Lock ordering rẻ, đơn giản và đúng tuyệt đối, nhưng đòi hỏi bạn biết trước mọi lock cần lấy và có một thứ tự toàn cục; điều này khó khi lock nằm rải rác qua nhiều module. `tryLock` linh hoạt hơn nhưng phức tạp, cần retry và backoff, và có thể thất bại dưới tải cao. Trong thực tế, lock ordering là mặc định; `tryLock` dành cho chỗ có ràng buộc thời gian.
+- **Lựa chọn tốt nhất thường là không giữ nhiều lock JVM cùng lúc.** Với chuyển tiền thật, state nằm trong DB. Một transaction `UPDATE` hai dòng theo thứ tự id tăng dần, để DB lo việc khóa và phát hiện deadlock.
+
+### 5.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: deadlock monitor kinh điển.** Triệu chứng: số thread bận của Tomcat tăng dần theo bậc thang và không bao giờ giảm, trong khi CPU thấp. Chẩn đoán: chạy `jcmd <pid> Thread.print`, tìm dòng `Found one Java-level deadlock`, rồi đọc các cặp `locked`/`waiting to lock` như hướng dẫn ở 5.2. Sửa lâu dài bằng lock ordering; trước mắt thì restart. Để phòng, thêm health check gọi `findDeadlockedThreads()` để báo động sớm.
+
+**Sự cố 2: thread-starvation deadlock, loại không hiện trong thread dump.** Kịch bản: một task chạy trong pool lại `submit` một task con vào **chính pool đó**, rồi gọi `get()` để chờ task con. Giả sử pool có 4 thread và có 4 task cha chạy cùng lúc:
+
+```
+ Pool 4 thread: [cha-1 chờ con-1] [cha-2 chờ con-2] [cha-3 chờ con-3] [cha-4 chờ con-4]
+ Queue:         con-1, con-2, con-3, con-4        ← không bao giờ được chạy
+```
+
+Cả 4 thread đều bị task cha chiếm và đang chờ. 4 task con nằm trong queue, nhưng không còn thread nào rảnh để chạy chúng. Task cha chờ con, con chờ thread, thread bị cha giữ: hệ thống đứng im. Thread dump chỉ thấy 4 thread `WAITING (parking)` trong `FutureTask.get`/`CompletableFuture.join`, và **không có** dòng "Found one Java-level deadlock", vì không có vòng chờ lock nào để JVM phát hiện. Cách sửa: dùng một pool riêng cho task con, hoặc viết lại bằng `thenCompose`/`thenCombine` để không chặn thread.
+
+**Sự cố 3: deadlock ở tầng DB.** Triệu chứng: log có `Deadlock found when trying to get lock; try restarting transaction` (MySQL) hoặc `deadlock detected` (PostgreSQL). Nguyên lý y hệt: hai transaction cập nhật hai dòng theo thứ tự ngược nhau. Cách sửa: luôn cập nhật (hoặc `SELECT ... FOR UPDATE`) theo id tăng dần, giữ transaction ngắn, và retry transaction bị DB chọn làm nạn nhân.
+
+### 5.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: Deadlock, livelock, starvation khác nhau thế nào?**
+Deadlock là các thread đứng chờ nhau vĩnh viễn, không tốn CPU. Livelock là các thread vẫn chạy và phản ứng với nhau (nhả lock rồi thử lại cùng nhịp) nhưng không ai tiến được, và tốn CPU; chữa bằng backoff ngẫu nhiên. Starvation là hệ thống nói chung vẫn tiến, nhưng một thread cụ thể mãi không được cấp tài nguyên, thường do lock unfair; chữa bằng fair lock hoặc thiết kế lại.
+
+**Hỏi: Làm sao phát hiện deadlock trong production mà không cần SSH vào máy?**
+Gọi `ThreadMXBean.findDeadlockedThreads()` định kỳ trong một health indicator hoặc một job giám sát; nếu kết quả khác `null` thì log `ThreadInfo` và báo động. Spring Boot Actuator cũng có endpoint `/actuator/threaddump` để lấy thread dump qua HTTP (nếu đã bật và có bảo vệ endpoint).
+
+**Hỏi: Lock ordering khi object không có id thì sao?**
+Dùng `System.identityHashCode(obj)` làm khóa sắp xếp. Vì hai object khác nhau vẫn có thể trùng hash, cần thêm một lock thứ ba dùng chung ("tie-breaking lock"), chỉ lấy khi hai hash bằng nhau, để ngay cả trường hợp hiếm này cũng có thứ tự xác định.
+
+**Hỏi: Gọi một callback/listener bên trong `synchronized` nguy hiểm thế nào?**
+Đó là gọi **alien method** ("method lạ"), tức code mà bạn không kiểm soát nó làm gì. Nếu callback lấy một lock khác, trong khi một thread khác đang giữ lock đó và chờ lock của bạn, bạn có deadlock mà không ai nhìn thấy được thứ tự khóa nếu chỉ đọc một file. Quy tắc: trong lock chỉ chụp lại dữ liệu cần thiết, nhả lock, rồi mới gọi callback. Cách gọi này gọi là "open call".
+
+**Hỏi: Có thể treo chỉ với một lock không?**
+Monitor cho phép vào lại nên một thread không tự deadlock khi vào lại lock của mình. Nhưng vẫn treo được trong hai trường hợp. Một là thread giữ lock rồi chờ một việc mà thread khác cần chính lock đó mới làm được, ví dụ `get()` một `Future` của task cũng cần lock này. Hai là `ReentrantReadWriteLock` nâng cấp từ read lên write: write lock phải chờ mọi read lock nhả, kể cả read lock của chính thread đang chờ.
+
+**Hỏi: Deadlock khởi tạo class là gì?**
+Hai class có static initializer phụ thuộc vòng vào nhau (trong `static {}` của A dùng B, của B dùng A), và được khởi tạo cùng lúc từ hai thread. Mỗi thread giữ khóa khởi tạo của một class và chờ class kia. Cách sửa: bỏ phụ thuộc vòng trong khởi tạo static.
+
+### 5.6. Trả lời mẫu
+
+**Bản 30 giây.** *"Deadlock là khi các thread giữ lock và chờ lock của nhau thành một vòng. Nó cần đủ bốn điều kiện Coffman: loại trừ, giữ và chờ, không giành lại được, chờ vòng tròn. Với bài chuyển tiền, tôi luôn khóa tài khoản có id nhỏ trước để phá vòng tròn; ở chỗ có SLA thì dùng `tryLock` có timeout kèm lùi lại ngẫu nhiên. JVM không tự phá deadlock, chỉ phát hiện được qua `jstack` hay `ThreadMXBean`."*
+
+**Bản 2 phút.** *"Lấy ví dụ A chuyển cho B và B chuyển cho A cùng lúc, mỗi bên khóa tài khoản nguồn rồi khóa tài khoản đích. Thread dump sẽ cho thấy hai thread `BLOCKED`, mỗi thread `locked` một tài khoản và `waiting to lock` tài khoản kia, và cuối dump có dòng 'Found one Java-level deadlock'.*
+
+*Bốn điều kiện Coffman phải cùng đúng, nên chỉ cần phá một. Cách phổ biến nhất là phá vòng tròn bằng một thứ tự khóa toàn cục, ví dụ id nhỏ trước; khi đó giao dịch ngược chiều bị chặn ngay ở lock đầu tiên trong lúc chưa giữ gì. Cách thứ hai là phá điều kiện 'không giành lại' bằng `tryLock(timeout)`: hết hạn thì nhả lock đang giữ và ngủ một khoảng ngẫu nhiên để tránh livelock. JVM không rollback được thread như DB rollback transaction, nên đã deadlock là phải restart.*
+
+*Tôi cũng cảnh giác với loại deadlock không hiện trong dump: task trong pool chờ task con của cùng pool; sửa bằng pool riêng hoặc pipeline không chặn. Và trong thực tế, chuyển tiền nên để DB khóa theo thứ tự id trong một transaction."*
 
 ▶ Chạy thử: [`deadlock/TransferDeadlockDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/deadlock/TransferDeadlockDemo.java) — tạo deadlock A↔B, phát hiện bằng `ThreadMXBean` giống `jstack`, rồi sửa bằng thứ tự khóa và `tryLock` + lùi ngẫu nhiên.
 
-📖 Chi tiết: [Phần 7 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-7-deadlock-livelock-starvation)
+📖 Bản full: [Phần 7 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-7-deadlock-livelock-starvation)
 
 ---
 
-## 9. ThreadPoolExecutor
+## 6. ThreadPoolExecutor
 
-**Vấn đề.** `new Thread(...)` cho mỗi việc: tạo thread tốn kém, số thread không giới hạn (downstream chậm là hàng chục nghìn thread, chết với `OutOfMemoryError: unable to create native thread`), và không quản lý được. **Thread pool** tạo sẵn một số thread, tái sử dụng chúng; việc đến mà chưa có thread rảnh thì xếp hàng. Bản chất là producer–consumer: code gọi `submit` là producer, worker là consumer, ở giữa là `BlockingQueue`.
+**Interviewer muốn kiểm tra gì.** Gần như chắc chắn bạn sẽ gặp: *"Khi submit một task vào `ThreadPoolExecutor`, chuyện gì xảy ra?"*, *"vì sao không dùng `Executors.newFixedThreadPool`?"*, *"pool nên có bao nhiêu thread?"*. Ba tầng câu trả lời:
 
-**Bảy tham số** của constructor: `corePoolSize` (số thread thường trực, tạo lười khi có task), `maximumPoolSize` (số thread tối đa), `keepAliveTime` + `unit` (thread vượt core rảnh quá lâu thì bị hủy), `workQueue` (hàng đợi), `threadFactory` (tạo thread: đặt tên, daemon, exception handler), `handler` (chính sách khi quá tải).
+- Tầng "dùng được": kể được 7 tham số.
+- Tầng "hiểu cơ chế": đi đúng thứ tự core → queue → max → reject, và chỉ ra hệ quả phản trực giác khi dùng queue không giới hạn.
+- Tầng "production": từng thấy OOM vì queue phình, biết chọn reject policy và tính số thread dựa trên tài nguyên phía sau (downstream).
 
-**Luồng xử lý khi submit (phải thuộc lòng):**
+### 6.1. Bài toán cụ thể
 
-1. Số thread < core: **tạo thread mới**, kể cả khi đang có thread core rảnh.
-2. Đủ core: **đưa vào queue**.
-3. Queue đầy: số thread < max thì **tạo thread mới** chạy chính task này.
-4. Đã đạt max: gọi **`RejectedExecutionHandler`**.
+Service gửi thông báo khớp lệnh: với mỗi lệnh khớp, cần gọi API SMS của đối tác, mất khoảng 200 ms. Phiên bản đầu viết `new Thread(() -> sendSms(o)).start()` cho mỗi lệnh. Giờ cao điểm nó tạo ra hàng chục nghìn thread và chết với `OutOfMemoryError: unable to create native thread`.
 
-Ví dụ `core = 2, max = 4, queue = ArrayBlockingQueue(2)`, submit 7 task chạy lâu:
+Phiên bản hai chuyển sang `Executors.newFixedThreadPool(20)` và chạy ổn định, cho tới hôm API đối tác chậm từ 200 ms lên 5 giây. 20 thread không xả kịp, task dồn trong queue tới hàng triệu cái, heap đầy dần trong 30 phút rồi OOM, và **không có một lỗi reject nào báo trước**. Muốn tránh chuyện này, bạn phải hiểu chính xác pool xử lý một task mới như thế nào.
+
+### 6.2. Bên trong hoạt động thế nào — đi từng bước
+
+**Bảy tham số của constructor, và mỗi cái dùng để làm gì:**
+
+- `corePoolSize`: số thread "thường trực". Chúng được tạo lười, tức chỉ khi có task đến mới tạo.
+- `maximumPoolSize`: trần số thread tối đa.
+- `keepAliveTime` và `unit`: thread vượt quá số core mà rảnh lâu hơn khoảng này thì bị hủy.
+- `workQueue`: hàng đợi chứa task chưa có thread chạy.
+- `threadFactory`: cách tạo thread, dùng để đặt tên, chọn daemon hay không, gắn exception handler.
+- `handler`: một `RejectedExecutionHandler`, tức chính sách xử lý khi pool quá tải và phải từ chối task.
+
+Biết tên các tham số chưa đủ; điều interviewer thật sự muốn nghe là **thứ tự** pool dùng chúng khi có task mới. Thứ tự đó nằm trong method `execute`. (`submit` mà bạn hay dùng, định nghĩa ở `AbstractExecutorService`, chỉ bọc task thành một `FutureTask` rồi gọi `execute`.) Mã nguồn thật của `ThreadPoolExecutor.execute`, đã bỏ dòng kiểm tra null và comment:
+
+```java
+public void execute(Runnable command) {
+    int c = ctl.get();                                  // ctl: 3 bit trạng thái pool + 29 bit số worker
+    if (workerCountOf(c) < corePoolSize) {              // (1) chưa đủ core
+        if (addWorker(command, true))                   //     → tạo thread MỚI, task này là việc đầu tiên
+            return;
+        c = ctl.get();
+    }
+    if (isRunning(c) && workQueue.offer(command)) {     // (2) đủ core → thử đưa vào queue (không chặn)
+        int recheck = ctl.get();
+        if (! isRunning(recheck) && remove(command))    //     pool vừa shutdown → rút task ra, reject
+            reject(command);
+        else if (workerCountOf(recheck) == 0)           //     không còn worker nào → tạo một worker rỗng
+            addWorker(null, false);
+    }
+    else if (!addWorker(command, false))                // (3) queue đầy → thử tạo thread vượt core (≤ max)
+        reject(command);                                // (4) đã đạt max → reject
+}
+```
+
+Trước khi đọc các nhánh, cần biết `ctl` là gì. Pool phải theo dõi hai thông tin: trạng thái của pool (đang chạy, đang shutdown...) và số worker hiện có. Để đọc và cập nhật cả hai một cách nguyên tử bằng một CAS duy nhất, JDK gói chúng vào **một** số nguyên `AtomicInteger`: 3 bit cao chứa trạng thái, 29 bit thấp chứa số worker. `workerCountOf(c)` và `isRunning(c)` chỉ là các phép tách bit từ số nguyên đó.
+
+Bây giờ đọc `execute` như bốn câu hỏi được hỏi lần lượt:
+
+1. **Nhánh (1): "đã đủ số thread core chưa?"** Nếu chưa, `addWorker(command, true)` tạo một thread mới và giao luôn task này làm việc đầu tiên của nó. Tham số `true` nghĩa là "so với giới hạn core". Lưu ý: pool tạo thread mới **kể cả khi đang có thread core khác rảnh**. Pool ưu tiên "đủ biên chế" trước đã.
+2. **Nhánh (2): "đủ core rồi, queue còn chỗ không?"** Pool gọi `workQueue.offer(command)`. `offer` là thao tác **không chặn**: còn chỗ thì thêm vào và trả `true`, hết chỗ thì trả `false` ngay. Nếu thêm được, pool kiểm tra lại hai tình huống hiếm: pool vừa bị shutdown trong tích tắc đó (thì rút task ra và reject), hoặc số worker vừa về 0 (thì tạo một worker rỗng để có người lấy task ra chạy).
+3. **Nhánh (3): "queue đầy rồi, còn được tạo thêm thread không?"** Chỉ khi `offer` thất bại mới tới bước này. `addWorker(command, false)` thử tạo thread mới, lần này so với giới hạn `maximumPoolSize` (tham số `false`). Thread mới chạy ngay task vừa đến.
+4. **Nhánh (4): "đã chạm max rồi"** thì `addWorker` trả `false` và pool gọi `reject`, giao task cho reject handler.
+
+Bên trong, `addWorker(task, core)` chỉ làm một việc: nếu `workerCount >= (core ? corePoolSize : maximumPoolSize)` thì trả `false`; ngược lại nó CAS tăng số worker trong `ctl` và start một thread mới.
+
+**Ví dụ với giá trị thật.** Pool có `core = 2, max = 4, queue = ArrayBlockingQueue(2)`, ta submit 7 task chạy lâu. Bảng dưới đúng với output của demo trong repo:
+
+| Task | Nhánh trong `execute` | Số thread | Queue | Giải thích |
+|---|---|---|---|---|
+| T1 | (1) 0 < 2 | 1 | `[]` | Tạo thread 1 chạy T1. |
+| T2 | (1) 1 < 2 | 2 | `[]` | Tạo thread 2 chạy T2. |
+| T3 | (2) offer ✓ | 2 | `[T3]` | Đủ core, vào queue. |
+| T4 | (2) offer ✓ | 2 | `[T3, T4]` | Queue đầy (sức chứa 2). |
+| T5 | (3) offer ✗, 2 < 4 | 3 | `[T3, T4]` | Tạo thread 3 chạy **ngay T5**, chen trước T3, T4. |
+| T6 | (3) offer ✗, 3 < 4 | 4 | `[T3, T4]` | Tạo thread 4 chạy T6. |
+| T7 | (4) offer ✗, 4 = max | 4 | `[T3, T4]` | Reject, dù T3, T4 vẫn đang chờ. |
+
+Thứ tự **bắt đầu chạy** thực tế mà demo in ra là `T1, T2, T5, T6, T3, T4`. Có hai điểm phản trực giác. Thứ nhất, pool **xếp hàng trước, tăng thread sau**: chỉ khi queue đầy nó mới chịu tạo thêm thread. Thứ hai, T5 và T6 đến sau nhưng lại chạy trước T3, T4, vì chúng được giao thẳng cho thread mới tạo, còn T3, T4 vẫn nằm chờ trong queue.
+
+**Điều gì xảy ra với queue không giới hạn?** `new LinkedBlockingQueue<>()` không truyền tham số có sức chứa `Integer.MAX_VALUE`, coi như vô hạn. Khi đó nhánh (2) **luôn** thành công, nên nhánh (3) không bao giờ được chạy tới. Hệ quả nối tiếp nhau: pool không bao giờ vượt số core, `maximumPoolSize` trở nên vô nghĩa, pool không bao giờ reject, và task cứ dồn vào queue cho tới khi OOM. Đó chính là sự cố ở 6.1.
+
+**Worker lấy việc và tự hủy thế nào.** Mỗi worker chạy một vòng lặp: làm task đầu tiên được giao, rồi gọi `getTask()` để lấy task tiếp theo từ queue. Chính `getTask` quyết định thread nào sống, thread nào chết. Trích mã nguồn (JDK, `ThreadPoolExecutor.getTask`, rút gọn):
+
+```java
+boolean timed = allowCoreThreadTimeOut || wc > corePoolSize;   // thread vượt core thì có hạn chờ
+...
+Runnable r = timed ?
+    workQueue.poll(keepAliveTime, TimeUnit.NANOSECONDS) :      // chờ tối đa keepAlive
+    workQueue.take();                                          // thread core: chờ vô hạn
+if (r != null)
+    return r;
+timedOut = true;            // vòng sau: nếu vẫn vượt core → giảm workerCount, trả null → thread kết thúc
+```
+
+Đọc từng dòng:
+
+- Dòng đầu tính `timed`: nếu số worker hiện tại (`wc`) lớn hơn số core, thread này phải chờ "có hạn".
+- Thread có hạn gọi `poll(keepAliveTime)`: chờ tối đa `keepAliveTime`, hết hạn mà không có việc thì nhận `null`. Thread không có hạn gọi `take()`: chờ vô hạn cho tới khi có task.
+- Nhận được `null` thì đánh dấu `timedOut`, và ở vòng sau thread giảm số worker rồi kết thúc.
+
+Một điểm tinh tế: không có thread nào được gắn nhãn cố định "thread core" hay "thread vượt core". Bất kỳ thread nào gọi `getTask` vào lúc số worker đang lớn hơn core thì dùng `poll` có hạn, và hết hạn mà không có việc thì tự kết thúc. Nhờ vậy pool tự co về đúng số core khi rảnh.
+
+**Bốn reject policy có sẵn.** Khi tới nhánh (4), handler bạn chọn quyết định số phận của task:
+
+| Policy | Hành vi | Khi nào dùng |
+|---|---|---|
+| `AbortPolicy` (**mặc định**) | Ném `RejectedExecutionException` | Muốn caller biết để trả 503 hoặc retry sau |
+| `CallerRunsPolicy` | Thread gọi `execute` tự chạy task (nếu pool chưa shutdown) | **Backpressure**: caller bận chạy task nên không đổ thêm việc được |
+| `DiscardPolicy` | Lặng lẽ bỏ task mới | Chỉ cho việc thật sự không quan trọng (lấy mẫu metrics) |
+| `DiscardOldestPolicy` | Bỏ task cũ nhất trong queue rồi thử lại | Dữ liệu mới quan trọng hơn cũ (cập nhật giá); nguy hiểm với `PriorityBlockingQueue` |
+
+**Backpressure** (áp lực ngược) trong dòng `CallerRunsPolicy` nghĩa là: khi pool quá tải, chính thread đang đổ việc vào bị bắt chạy task, nên nó tự chậm lại và không đổ thêm việc được nữa. Tốc độ đầu vào tự giảm theo tốc độ xử lý.
+
+**Một pool đúng chuẩn production** trông như sau, mỗi tham số đều được chọn có chủ đích:
+
+```java
+ThreadPoolExecutor smsPool = new ThreadPoolExecutor(
+        20, 40,                                        // core, max
+        60, TimeUnit.SECONDS,                          // keepAlive cho thread vượt core
+        new ArrayBlockingQueue<>(1_000),               // CÓ giới hạn
+        Thread.ofPlatform().name("sms-", 0).factory(), // tên thread dễ đọc trong thread dump (Java 21)
+        new ThreadPoolExecutor.CallerRunsPolicy());    // quá tải → backpressure
+```
+
+### 6.3. Vì sao thiết kế như vậy — trade-off
+
+- **Vì sao xếp hàng trước, tăng thread sau?** Thread là tài nguyên đắt (stack native khoảng 1 MB, chi phí chuyển ngữ cảnh), còn một chỗ trong queue gần như miễn phí. Thiết kế này coi `corePoolSize` là kích thước "bình thường", queue để hấp thụ các đợt tăng đột biến ngắn, và thread vượt core chỉ là phương án cuối cùng khi queue đã đầy. Cái giá là task trong queue phải chờ lâu hơn trước khi pool chịu mở rộng, và queue không giới hạn vô hiệu hóa hoàn toàn `max`.
+
+  Có phương án ngược lại. Tomcat dùng một queue riêng tên `TaskQueue`, mà `offer` trả `false` chừng nào pool còn tạo thêm thread được. Nhờ vậy `execute` rơi vào nhánh (3), và Tomcat tăng thread lên max trước rồi mới xếp hàng. Bạn có thể làm tương tự, hoặc đơn giản hơn là đặt core = max kèm `allowCoreThreadTimeOut(true)`.
+- **Vì sao các factory `Executors.newXxx` nguy hiểm?** Không phải vì chúng sai, mà vì chúng **giấu** các quyết định về giới hạn. Mở ra xem cấu hình thật:
+
+| Factory | Cấu hình thật | Rủi ro |
+|---|---|---|
+| `newFixedThreadPool(n)` | core = max = n, `LinkedBlockingQueue` không giới hạn | Queue phình tới OOM, không có tín hiệu reject |
+| `newSingleThreadExecutor()` | 1 thread, queue không giới hạn | Như trên |
+| `newCachedThreadPool()` | core = 0, max = `Integer.MAX_VALUE`, `SynchronousQueue`, keepAlive 60 giây | `SynchronousQueue` không có sức chứa nên mỗi task không có thread rảnh là tạo thread mới: tải đột biến tạo hàng nghìn thread |
+| `newScheduledThreadPool(n)` | `DelayedWorkQueue` không giới hạn | Queue không giới hạn |
+
+- **Pool nên có bao nhiêu thread?** Điểm khởi đầu là công thức trong *Java Concurrency in Practice*: `N_threads = N_cpu × U_cpu × (1 + W/C)`. Trong đó `U_cpu` là mức CPU bạn muốn dùng (0 tới 1), còn W/C là tỷ lệ giữa thời gian chờ (W, wait) và thời gian tính toán (C, compute) của một task.
+  - Với việc CPU-bound (gần như không chờ), W/C ≈ 0 nên số thread xấp xỉ số core.
+  - Với việc IO-bound: máy 8 core, mỗi task chờ 90 ms và tính 10 ms, nhắm 100% CPU, thì 8 × 1 × (1 + 90/10) = 8 × 10 = 80 thread.
+
+  Nhưng giới hạn thật thường nằm ở **downstream**, tức hệ thống phía sau mà các thread gọi tới. Pool 200 thread gọi DB trong khi connection pool chỉ có 10 connection thì 190 thread chỉ ngồi chờ connection. Một công cụ hữu ích khác là **Little's Law**: số việc đang chạy đồng thời = throughput × latency. Muốn đạt 500 request/giây với latency 200 ms thì cần khoảng 500 × 0,2 = 100 việc chạy đồng thời. Từ con số khởi điểm đó, load test rồi chỉnh. Ngoài ra nên tách pool theo loại việc, kỹ thuật gọi là **bulkhead** (vách ngăn, như các khoang kín trong tàu thủy), để một đối tác chậm không làm cạn thread của cả hệ thống.
+
+> 💡 Liên hệ .NET: `ThreadPool` của .NET tự điều chỉnh số thread (hill-climbing, tự bơm thêm thread khi starvation). `ThreadPoolExecutor` của Java không tự điều chỉnh: đặt bao nhiêu là bấy nhiêu, nên việc tính số thread là trách nhiệm của bạn.
+
+### 6.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: OOM vì queue không giới hạn.** Triệu chứng: heap tăng đều theo một đường thẳng, GC chạy liên tục, cuối cùng ra `OutOfMemoryError: Java heap space`; độ trễ gửi SMS tăng lên hàng chục phút. Chẩn đoán: `jcmd <pid> GC.class_histogram | head` cho thấy hàng triệu object `java.util.concurrent.LinkedBlockingQueue$Node` và `FutureTask` (hoặc lambda task); heap dump chỉ ra queue của pool là thứ đang giữ chúng. Cách sửa: queue có giới hạn, reject policy rõ ràng, timeout ở HTTP client, và metric cho `queue.size()`, `getActiveCount()` kèm cảnh báo.
+
+**Sự cố 2: `RejectedExecutionException` lúc cao điểm.** Log thật có dạng:
 
 ```
- Task  Diễn biến                                   Thread   Queue
- ────  ──────────────────────────────────────────  ──────   ─────
-  T1   thread < core(2) → tạo thread 1 chạy T1      1        []
-  T2   thread < core(2) → tạo thread 2 chạy T2      2        []
-  T3   đủ core → vào queue                          2        [T3]
-  T4   đủ core → vào queue                          2        [T3,T4]
-  T5   queue đầy, thread < max(4) → tạo thread 3    3        [T3,T4]   (T5 chạy ngay, chen trước T3, T4!)
-  T6   queue đầy, thread < max(4) → tạo thread 4    4        [T3,T4]
-  T7   queue đầy, thread = max → REJECT             4        [T3,T4]
+java.util.concurrent.RejectedExecutionException: Task java.util.concurrent.FutureTask@1b6d3586[Not completed,
+task = ...] rejected from java.util.concurrent.ThreadPoolExecutor@4554617c[Running, pool size = 4,
+active threads = 4, queued tasks = 2, completed tasks = 0]
 ```
 
-Điểm phản trực giác: pool **xếp hàng trước, tăng thread sau**. T3, T4 đến trước nhưng phải chờ, trong khi T5, T6 đến sau lại chạy ngay. Hệ quả quan trọng nhất: với queue **không giới hạn** (`new LinkedBlockingQueue<>()` có capacity `Integer.MAX_VALUE`), queue không bao giờ đầy, nên pool **không bao giờ** vượt core, `maximumPoolSize` vô nghĩa, không bao giờ reject, và task dồn đến OOM.
+Phần trong ngoặc vuông cuối cùng là ảnh chụp trạng thái pool ngay lúc reject: `pool size = 4` (đã đủ max thread), `active threads = 4` (thread nào cũng bận), `queued tasks = 2` (queue đầy). Đây là hệ thống **đang báo quá tải đúng như thiết kế**, không phải bug. Cách xử lý: bắt exception ở biên (controller) và trả 503 kèm header `Retry-After`; hoặc dùng `CallerRunsPolicy` nếu caller chịu được chậm; hoặc tăng sức chứa dựa trên số liệu đo chứ không phải đoán.
 
-**Bốn reject policy có sẵn:** `AbortPolicy` (**mặc định**, ném `RejectedExecutionException`); `CallerRunsPolicy` (thread gọi `submit` tự chạy task, tạo **backpressure** tự nhiên vì trong lúc bận chạy task nó không submit thêm được; lưu ý nếu caller là thread HTTP thì request đó chậm theo); `DiscardPolicy` (lặng lẽ bỏ task mới, mất dữ liệu im lặng); `DiscardOldestPolicy` (bỏ task cũ nhất trong queue rồi thử lại).
+**Sự cố 3: exception biến mất.** Triệu chứng: SMS không được gửi nhưng log sạch trơn. Nguyên nhân: task được gửi bằng `submit`, nên exception bị giữ lại bên trong `Future` mà không ai gọi `get()`. (Nếu dùng `execute` thì khác: exception làm worker chết và được `UncaughtExceptionHandler` in ra, rồi pool tạo worker mới thay thế.) Cách sửa: bọc thân task bằng `try/catch` có log, hoặc override `afterExecute`, hoặc luôn xử lý kết quả của `Future`.
 
-**Vì sao không dùng `Executors.newXxx` trong production?** `newFixedThreadPool` và `newSingleThreadExecutor` dùng queue không giới hạn: downstream chậm thì task dồn tới OOM mà không có tín hiệu reject nào. `newCachedThreadPool` có max = `Integer.MAX_VALUE` với `SynchronousQueue` (không có sức chứa): tải đột biến là tạo hàng nghìn thread. Vấn đề không phải `Executors` sai, mà là nó **giấu** các quyết định về giới hạn và quá tải. Hãy tạo `ThreadPoolExecutor` tường minh (queue có giới hạn, reject policy, tên thread), hoặc trong Spring dùng `ThreadPoolTaskExecutor` làm bean.
+### 6.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
-**Sizing.** Công thức khởi điểm (JCIP): `N_threads = N_cpu × U_cpu × (1 + W/C)` với W/C là tỷ lệ thời gian chờ trên thời gian tính. CPU-bound thì xấp xỉ số core; IO-bound thì nhiều hơn (8 core, chờ 90 ms tính 10 ms → 80 thread). Nhưng thực tế bị chặn bởi tài nguyên downstream: pool 200 thread gọi DB mà HikariCP chỉ có 10 connection thì 190 thread ngồi chờ. Dùng **Little's Law** (concurrency = throughput × latency) để ước lượng, rồi load test. Tách pool theo loại việc (**bulkhead**) để một downstream chậm không làm cạn thread của cả hệ thống.
+**Hỏi: Pool vừa tạo xong có bao nhiêu thread?**
+Không có thread nào, vì thread core được tạo lười khi task đến (nhánh 1 của `execute`). Muốn tạo sẵn thì gọi `prestartAllCoreThreads()`.
 
-**Shutdown:** `shutdown()` ngừng nhận task mới, cho task hiện có chạy hết, **không chờ**; `shutdownNow()` gửi interrupt cho worker và trả về danh sách task chưa chạy; `awaitTermination(timeout)` chặn chờ. Mẫu chuẩn: `shutdown()`, chờ có timeout, hết kiên nhẫn mới `shutdownNow()`. Từ Java 19, `close()` gộp shutdown và chờ, dùng được với try-with-resources.
+**Hỏi: Thread core có bao giờ chết không?**
+Mặc định thì không, chúng chờ `take()` vô hạn. Nếu gọi `allowCoreThreadTimeOut(true)` thì thread core cũng tự hủy sau `keepAliveTime` rảnh. Ngoài ra, thread nào ném exception từ một task chạy bằng `execute` cũng chết và được thay bằng một worker mới.
 
-**Trả lời phỏng vấn:** *"`ThreadPoolExecutor` có 7 tham số: core, max, keepAlive kèm đơn vị, queue, thread factory và reject handler. Khi submit, nó tạo thread nếu chưa đủ core, rồi đưa vào queue, queue đầy mới tạo thêm tới max, đạt max thì reject. Vì xếp hàng trước tăng thread sau, queue không giới hạn làm max vô nghĩa và dồn task tới OOM, đó là bẫy của `newFixedThreadPool`. Tôi luôn dùng queue có giới hạn, đặt tên thread, và thường chọn `CallerRunsPolicy` để có backpressure."*
+**Hỏi: `execute` khác `submit` thế nào?**
+`execute(Runnable)` không trả gì; exception trong task làm worker chết và được giao cho `UncaughtExceptionHandler`. `submit` bọc task thành `FutureTask` và trả về `Future`; exception bị bắt và lưu trong `Future`, chỉ lộ ra khi bạn gọi `get()` (bọc trong `ExecutionException`).
+
+**Hỏi: `CallerRunsPolicy` có nhược điểm gì?**
+Caller thường là thread HTTP của Tomcat, nên request đó chậm thêm đúng bằng thời gian chạy task; nếu task rất lâu thì thread HTTP bị chiếm lâu. Nếu pool đã shutdown thì task bị bỏ im lặng. Thứ tự thực hiện cũng không còn là FIFO. Policy này phù hợp khi task ngắn và bạn muốn tự động giảm tốc nguồn đổ việc.
+
+**Hỏi: `shutdown()` và `shutdownNow()` khác nhau thế nào? Tắt đúng cách ra sao?**
+`shutdown()` ngừng nhận task mới, để task đang chạy và đang chờ chạy hết, và **trả về ngay** chứ không chờ. `shutdownNow()` interrupt các worker và trả về danh sách task chưa chạy; task nào không phản hồi interrupt thì vẫn chạy tiếp. Mẫu chuẩn: gọi `shutdown()`, rồi `awaitTermination(30s)`, hết hạn thì gọi `shutdownNow()` và chờ thêm. Từ Java 19 có `close()` gộp việc shutdown và chờ, dùng được với try-with-resources. Trong Spring, hãy dùng `ThreadPoolTaskExecutor` làm bean để container lo vòng đời.
+
+**Hỏi: Muốn pool tăng thread lên max trước rồi mới xếp hàng (như Tomcat) thì làm sao?**
+Viết một lớp queue con override `offer` để trả `false` khi `pool.getPoolSize() < pool.getMaximumPoolSize()`, nhờ vậy `execute` rơi vào nhánh tạo thread. Kèm theo một reject handler thử `queue.put` lần nữa khi pool đã đạt max. Đó chính là cách `TaskQueue` của Tomcat làm.
+
+**Hỏi: Có nên dùng một pool chung cho mọi việc?**
+Không. Một đối tác chậm sẽ chiếm hết thread và làm treo cả những việc không liên quan. Hãy tách pool theo từng downstream (bulkhead), mỗi pool có giới hạn và metric riêng.
+
+### 6.6. Trả lời mẫu
+
+**Bản 30 giây.** *"`ThreadPoolExecutor` có 7 tham số: core, max, keepAlive kèm đơn vị, queue, thread factory và reject handler. Khi submit, pool hỏi lần lượt: chưa đủ core thì tạo thread mới; đủ core thì đưa vào queue; queue đầy mới tạo thêm thread tới max; chạm max thì reject. Vì pool xếp hàng trước rồi mới tăng thread, một queue không giới hạn làm max vô nghĩa và dồn task tới OOM; đó là cái bẫy của `newFixedThreadPool`. Tôi luôn dùng queue có giới hạn, đặt tên thread và chọn reject policy rõ ràng."*
+
+**Bản 2 phút.** *"Trong `execute`, nhánh thứ nhất là nếu số worker nhỏ hơn core thì `addWorker` tạo thread mới chạy luôn task, kể cả khi đang có thread rảnh. Nhánh thứ hai là `workQueue.offer`, không chặn. Chỉ khi `offer` thất bại mới tới `addWorker` với giới hạn max, và thất bại nữa thì gọi reject handler. Ví dụ core 2, max 4, queue 2, submit 7 task: T1, T2 tạo thread; T3, T4 vào queue; T5, T6 tạo thread vượt core và chạy trước T3, T4; T7 bị reject.*
+
+*Vì vậy với `LinkedBlockingQueue` không giới hạn, pool không bao giờ vượt core và không bao giờ reject; khi downstream chậm, heap đầy `FutureTask` rồi OOM mà không có tín hiệu nào. Thread vượt core tự hủy nhờ `getTask` dùng `poll(keepAlive)` thay vì `take`.*
+
+*Trong thực tế tôi tạo pool tường minh: queue có giới hạn, đặt tên thread, dùng `CallerRunsPolicy` để tạo backpressure hoặc `AbortPolicy` rồi trả 503. Số thread tôi bắt đầu từ công thức N_cpu × (1 + W/C), nhưng chặn trên bởi connection pool và rate limit của downstream. Tôi tách pool theo từng downstream và theo dõi queue size, active count."*
 
 ▶ Chạy thử: [`executor/ThreadPoolSubmitFlowDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/executor/ThreadPoolSubmitFlowDemo.java) — submit đúng 7 task vào pool core=2/max=4/queue=2, in ra RUN / QUEUE / RUN vượt core / REJECT khớp bảng trên; thử đổi queue sang `new LinkedBlockingQueue<>()` để thấy pool không bao giờ vượt 2 thread.
 
-📖 Chi tiết: [Phần 2](../03-concurrency/03-executor-completablefuture.md#phần-2-threadpoolexecutor--tham-số-và-luồng-xử-lý-khi-submit), [Phần 3](../03-concurrency/03-executor-completablefuture.md#phần-3-vì-sao-không-dùng-executorsnewxxx-trong-production), [Phần 4](../03-concurrency/03-executor-completablefuture.md#phần-4-sizing-thread-pool) và [Phần 5 của file 3.3](../03-concurrency/03-executor-completablefuture.md#phần-5-shutdown-exception-giám-sát)
+📖 Bản full: [Phần 2](../03-concurrency/03-executor-completablefuture.md#phần-2-threadpoolexecutor--tham-số-và-luồng-xử-lý-khi-submit), [Phần 3](../03-concurrency/03-executor-completablefuture.md#phần-3-vì-sao-không-dùng-executorsnewxxx-trong-production), [Phần 4](../03-concurrency/03-executor-completablefuture.md#phần-4-sizing-thread-pool) và [Phần 5 của file 3.3](../03-concurrency/03-executor-completablefuture.md#phần-5-shutdown-exception-giám-sát)
 
 ---
 
-## 10. CompletableFuture
+## 7. CompletableFuture
 
-**Vấn đề.** `Future` chỉ cho lấy kết quả bằng cách chặn ở `get()` hoặc hỏi `isDone()`: không callback, không nối chuỗi, không kết hợp nhiều future, không xử lý lỗi theo pipeline. Trang chi tiết đơn hàng cần lấy order (300 ms), rồi lấy customer và shipping song song: với `Future` bạn phải tự `get()` từng bước, chặn thread. **`CompletableFuture`** (CF, Java 8) cho phép mô tả pipeline "lấy order, rồi thì lấy customer và shipping song song, rồi thì ghép lại", thư viện tự chạy bước sau khi bước trước xong.
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"Gọi song song 3 service rồi ghép kết quả thế nào?"*, *"`thenApply` khác `thenCompose` ra sao?"*, *"callback chạy trên thread nào?"*. Ba tầng câu trả lời:
 
-> 💡 Liên hệ .NET: CF gần nhất với `Task<T>`, nhưng Java không có `async/await` nên bạn nối callback bằng `thenApply`, `thenCompose`...
+- Tầng "dùng được": viết được một pipeline.
+- Tầng "hiểu cơ chế": biết lỗi lan truyền qua pipeline ra sao, `CompletionException` từ đâu ra, và callback không có hậu tố Async chạy trên thread nào.
+- Tầng "production": biết common pool có thể bị cạn, và biết `orTimeout` không dừng task thật.
 
-**Các phép biến đổi chính:**
+### 7.1. Bài toán cụ thể
 
-- `thenApply(fn)`: biến đổi kết quả (giống `map`).
-- `thenCompose(fn)`: khi bước sau **cũng là async** và trả về CF (giống `flatMap`). Dùng `thenApply` ở đây sẽ ra `CF<CF<U>>` lồng hai lớp.
-- `thenCombine(other, fn)`: chờ hai future chạy song song rồi gộp kết quả.
-- `allOf(...)`: hoàn thành khi tất cả xong nhưng trả `CF<Void>`, **không trả kết quả**; phải `join()` từng future sau đó. `anyOf(...)` lấy future xong đầu tiên, kể cả khi nó xong bằng lỗi.
-- `orTimeout` (hoàn thành bằng `TimeoutException`) và `completeOnTimeout` (hoàn thành bằng giá trị mặc định), từ Java 9.
+Trang chi tiết đơn hàng cần ba thứ. Đầu tiên lấy order (300 ms). Sau khi có order, lấy customer theo `order.customerId()` (200 ms) và shipping theo `order.id()` (400 ms), hai việc này chạy **song song**. Cuối cùng ghép cả ba lại. Tổng thời gian mong muốn là khoảng 300 + 400 = 700 ms, chứ không phải 300 + 200 + 400 = 900 ms nếu làm tuần tự. Thêm một yêu cầu: shipping chậm quá 500 ms thì hiển thị "đang cập nhật" thay vì làm hỏng cả trang.
+
+`Future` cổ điển không làm được điều này một cách gọn gàng: nó chỉ có `get()` (chặn thread để chờ) và `isDone()`, không có callback, không nối chuỗi, không gộp được nhiều future. **`CompletableFuture`** (viết tắt CF, Java 8) cho phép bạn mô tả cả pipeline ngay từ đầu, rồi thư viện tự chạy bước sau khi bước trước xong.
+
+> 💡 Liên hệ .NET: CF gần nhất với `Task<T>`, nhưng Java không có `async/await` nên bạn nối các bước bằng callback như `thenApply`, `thenCompose`...
+
+### 7.2. Bên trong hoạt động thế nào — đi từng bước
+
+Phần này trả lời bốn câu theo thứ tự: viết pipeline thế nào, callback chạy trên thread nào, lỗi đi qua pipeline ra sao, và vì sao timeout không dừng được task.
+
+**Bước 1: viết pipeline cho bài toán 7.1.** Comment cuối mỗi dòng ghi mốc thời gian dự kiến:
 
 ```java
-CompletableFuture<Order> orderF = CompletableFuture.supplyAsync(() -> fetchOrder(id), ioPool);
-CompletableFuture<Customer> customerF = orderF.thenCompose(o ->
-        CompletableFuture.supplyAsync(() -> fetchCustomer(o.customerId()), ioPool));
-CompletableFuture<Shipping> shippingF = orderF.thenApplyAsync(o -> fetchShipping(o.id()), ioPool)
-        .completeOnTimeout(new Shipping("UNKNOWN"), 500, TimeUnit.MILLISECONDS); // chậm thì degrade
-OrderPage page = CompletableFuture.allOf(customerF, shippingF)
-        .thenApply(v -> new OrderPage(orderF.join(), customerF.join(), shippingF.join()))
+ExecutorService ioPool = ...;  // pool riêng cho I/O, có giới hạn
+
+CompletableFuture<Order> orderF =
+        CompletableFuture.supplyAsync(() -> orderClient.get(id), ioPool);           // 0 → 300 ms
+
+CompletableFuture<Customer> customerF = orderF.thenCompose(o ->                      // bước sau CŨNG async → thenCompose
+        CompletableFuture.supplyAsync(() -> customerClient.get(o.customerId()), ioPool)); // 300 → 500 ms
+
+CompletableFuture<Shipping> shippingF = orderF
+        .thenApplyAsync(o -> shippingClient.get(o.id()), ioPool)                     // 300 → 700 ms
+        .completeOnTimeout(Shipping.UNKNOWN, 500, TimeUnit.MILLISECONDS);           // chậm thì degrade
+
+OrderPage page = customerF
+        .thenCombine(shippingF, (c, s) -> new OrderPage(orderF.join(), c, s))       // chờ cả hai, không chặn thread
         .orTimeout(2, TimeUnit.SECONDS)
         .join();
 ```
 
-**Xử lý lỗi.** Khi một stage lỗi, các stage "đường vui" phía sau (`thenApply`, `thenCompose`...) bị **bỏ qua**, lỗi chảy thẳng tới stage xử lý lỗi đầu tiên. Exception ở đó thường bị bọc trong **`CompletionException`**, phải `getCause()` trước khi kiểm tra kiểu.
+Các method trong pipeline này đóng vai trò khác nhau:
+
+- **`thenApply`** giống `map`: nhận kết quả của bước trước và biến đổi đồng bộ thành giá trị khác.
+- **`thenCompose`** giống `flatMap`: dùng khi hàm của bạn **cũng trả về một CF** (bước sau cũng bất đồng bộ). Nếu dùng `thenApply` ở chỗ lấy customer, bạn sẽ nhận về `CF<CF<Customer>>`, một future lồng trong future. `thenCompose` "làm phẳng" nó thành `CF<Customer>`.
+- **`thenCombine`** gộp hai CF độc lập: khi cả hai xong, nó gọi hàm của bạn với hai kết quả. Ở đây customer và shipping đều phụ thuộc order nhưng độc lập với nhau, nên chúng chạy song song và được gộp ở cuối.
+- **`allOf(...)`** (không dùng ở đây) hoàn thành khi tất cả CF xong, nhưng trả về `CF<Void>`, nên sau đó bạn phải `join()` từng cái để lấy kết quả.
+
+Một chi tiết dễ khiến người đọc lo: gọi `orderF.join()` bên trong lambda của `thenCombine` có chặn thread không? Không, vì `customerF` và `shippingF` đều phụ thuộc vào `orderF`, nên khi lambda này chạy thì `orderF` chắc chắn đã xong và `join()` trả về ngay.
+
+**Bước 2: callback chạy trên thread nào?** Câu này hay bị hỏi vì câu trả lời phụ thuộc vào **thời điểm** bạn đăng ký callback. Kết quả chạy thử trên JDK 26:
+
+| Biến thể | Thread chạy callback | Kết quả chạy thử |
+|---|---|---|
+| `thenApply(fn)` khi CF **đã xong** lúc đăng ký | Thread đang gọi `thenApply` | `A (đã xong) chạy trên main` |
+| `thenApply(fn)` khi CF **chưa xong** | Thread hoàn thành CF (thread gọi `complete`) | `B (chưa xong) chạy trên io-...` (thread của pool chạy `supplyAsync`) |
+| `supplyAsync(fn)` / `thenApplyAsync(fn)` không truyền executor | Executor mặc định: `ForkJoinPool.commonPool()` | `supplyAsync mặc định: ForkJoinPool.commonPool-worker-1` |
+| `thenApplyAsync(fn, executor)` | `executor` chỉ định | |
+
+Hai dòng đầu là chỗ dễ nhầm. Với bản không Async, CF không đưa callback đi đâu cả; nó chỉ ghi callback vào danh sách. Ai là người "hoàn thành" CF thì người đó chạy luôn các callback đang chờ. Nếu lúc đăng ký mà CF đã xong rồi, thì không cần chờ ai, thread đang đăng ký chạy luôn. Sơ đồ cho trường hợp CF chưa xong:
+
+```
+ Thread main                               Thread io-1
+ ─────────────────────────────────────     ──────────────────────────────────────
+ cf = supplyAsync(fetch, ioPool)   ──────▶ bắt đầu fetch() (300 ms)
+ cf.thenApply(parse) → chỉ ĐĂNG KÝ
+ (main đi làm việc khác)                   fetch() xong → complete(result)
+                                           → chạy luôn parse(result) TRÊN io-1
+```
+
+Hệ quả thực tế: nếu CF được hoàn thành bởi thread event loop của một HTTP client bất đồng bộ (như Netty), một `thenApply` có gọi DB sẽ chạy ngay trên event loop đó, chặn nó lại và làm treo mọi request khác đang dùng chung event loop.
+
+> ⚠️ Phụ thuộc phiên bản: trên **JDK 21**, nếu `ForkJoinPool.getCommonPoolParallelism() < 2` (container 1–2 CPU, vì parallelism = số CPU − 1), CF không dùng common pool mà dùng một `ThreadPerTaskExecutor` nội bộ: **mỗi task một thread mới**. Mã nguồn JDK 26 đã đổi: `ASYNC_POOL = ForkJoinPool.asyncCommonPool()`, luôn dùng common pool và chỉ ép parallelism lên 2 khi nó bằng 0. Dù phiên bản nào, kết luận giống nhau: đừng để I/O chạy trên executor mặc định.
+
+**Bước 3: lỗi lan truyền qua pipeline thế nào?** Xét một pipeline nhỏ có lỗi ngay ở bước đầu (đã chạy thử):
+
+```java
+CompletableFuture<Integer> cf = CompletableFuture
+        .<Integer>supplyAsync(() -> { throw new IllegalStateException("boom"); })
+        .thenApply(x -> x + 1)                       // KHÔNG chạy
+        .exceptionally(ex -> {                       // ex là CompletionException, cause = IllegalStateException("boom")
+            log.warn("Lỗi: {}", ex.getCause().getMessage());
+            return -1;
+        });
+cf.join();                                           // -1
+```
+
+Đi qua từng stage (mỗi bước trong pipeline là một stage):
+
+| Stage | Trạng thái nhận vào | Hành động | Trạng thái ra |
+|---|---|---|---|
+| `supplyAsync` | | Ném `IllegalStateException` | Hoàn thành **bằng lỗi** (`AltResult` chứa `CompletionException` bọc lỗi gốc) |
+| `thenApply` | Lỗi | Hàm **bị bỏ qua**, lỗi chuyển tiếp nguyên vẹn | Lỗi |
+| `exceptionally` | Lỗi | Hàm chạy, nhận `CompletionException` | Hoàn thành **bình thường** với `-1` |
+| `join()` | Giá trị | Trả `-1` | |
+
+Đọc bảng như đọc một khối `try/catch`. Khi `supplyAsync` ném lỗi, CF không lưu giá trị mà lưu một object bọc lỗi (trong mã nguồn tên là `AltResult`, "kết quả thay thế"). Các stage thường như `thenApply` thấy đầu vào là lỗi thì không chạy hàm, chỉ chuyển lỗi đi tiếp, giống như các dòng code sau chỗ `throw` bị bỏ qua. Tới `exceptionally`, đóng vai `catch`, hàm mới được chạy và trả về giá trị thay thế, nên từ đó pipeline trở lại bình thường. Lưu ý lỗi bạn nhận trong `exceptionally` là `CompletionException` bọc lỗi gốc, nên phải gọi `getCause()` mới thấy `IllegalStateException`.
+
+CF có ba cách xử lý lỗi, khác nhau ở chỗ khi nào chạy và có đổi kết quả không:
 
 | Method | Khi nào chạy | Đổi kết quả? | Giống |
 |---|---|---|---|
@@ -379,342 +1425,647 @@ OrderPage page = CompletableFuture.allOf(customerF, shippingF)
 | `handle((r, ex) -> v)` | Luôn chạy | Có | `catch` kèm xử lý nhánh thành công |
 | `whenComplete((r, ex) -> {})` | Luôn chạy | Không, lỗi vẫn lan tiếp | `finally` |
 
-`get()` ném checked `ExecutionException`; `join()` ném unchecked `CompletionException`, tiện hơn trong lambda.
+Khi lấy kết quả cuối, `join()` ném `CompletionException` (unchecked), còn `get()` ném `ExecutionException` (checked). Cả hai đều bọc lỗi gốc, nên luôn `getCause()` trước khi kiểm tra kiểu, ví dụ trước khi viết `instanceof TimeoutException`.
 
-**Chọn executor (câu hỏi senior).** Bản `*Async` không truyền executor chạy trên **`ForkJoinPool.commonPool()`**, dùng chung cho cả JVM (parallel stream cũng dùng nó) và có số thread ≈ số core trừ 1. Đặt việc chặn I/O vào đó sẽ làm cạn common pool, kéo chậm mọi thứ khác. Trên pod 1–2 CPU, khi parallelism của common pool nhỏ hơn 2, CF còn chuyển sang tạo **một thread mới cho mỗi task**. Vì vậy với I/O **luôn truyền executor riêng**. Callback không có hậu tố Async (`thenApply`) chạy trên thread đã hoàn thành future (hoặc ngay trên thread gọi nếu future đã xong), nên nếu thread đó là event loop của HTTP client thì đừng làm việc chặn trong callback. Thread của pool cũng **không mang ThreadLocal context** (MDC, SecurityContext).
+**Bước 4: timeout không hủy task thật.** Đây là điều nhiều người không ngờ. Thử nghiệm: một task ngủ 1 giây, gắn `orTimeout(200 ms)`. Kết quả chạy thật: sau 200 ms, `join()` ném `CompletionException` với cause là `TimeoutException`, đúng như mong đợi. Nhưng dòng log "task gốc VẪN chạy xong lúc ~1s" vẫn được in ra từ thread của pool. Timeline:
 
-> ⚠️ Bẫy: `cf.cancel(true)` và `orTimeout` **không dừng task thật**; chúng chỉ hoàn thành CF bằng exception, code bên dưới vẫn chạy và vẫn chiếm thread. Muốn giải phóng tài nguyên thật thì đặt timeout ở tầng client (connect/read timeout của HTTP client, query timeout của JDBC). Thêm một anti-pattern nguy hiểm: gọi `cf2.join()` bên trong một stage của cùng pool có thể gây thread-starvation deadlock; hãy dùng `thenCombine`.
+```
+ Thread main                                Thread io-2
+ ───────────────────────────────────────    ───────────────────────────────────────
+ cf = supplyAsync(slowCall, ioPool)   ───▶  bắt đầu gọi HTTP (1 giây)
+ cf.orTimeout(200 ms)
+ (200 ms) cf hoàn thành bằng TimeoutException
+ → người gọi nhận lỗi, đi tiếp               vẫn chờ HTTP... (thread bị chiếm thêm 800 ms)
+                                            HTTP trả về → kết quả bị vứt bỏ
+```
 
-**Trả lời phỏng vấn:** *"`CompletableFuture` mô tả pipeline bất đồng bộ: `thenApply` là map, `thenCompose` là flatMap khi bước sau cũng async, `thenCombine` gộp hai future song song, `allOf` chờ tất cả nhưng không trả kết quả. Lỗi bỏ qua các stage thường cho tới `exceptionally` hoặc `handle`, và bị bọc trong `CompletionException` nên phải unwrap. Bản Async mặc định chạy trên common pool dùng chung toàn JVM, nên với I/O tôi luôn truyền executor riêng. Và `cancel` hay `orTimeout` không dừng task thật, phải đặt timeout ở HTTP client hay JDBC."*
+Điều `orTimeout` làm chỉ là đánh dấu CF "xong bằng lỗi timeout" để người gọi không phải chờ nữa. Nó không động gì tới thread `io-2`, nên thread đó vẫn bị chiếm cho tới khi lời gọi HTTP tự kết thúc. `cancel(true)` cũng vậy: Javadoc của CF nói rõ tham số `mayInterruptIfRunning` *"has no effect in this implementation because interrupts are not used to control processing"* (không có tác dụng gì, vì CF không dùng interrupt để điều khiển việc xử lý).
+
+### 7.3. Vì sao thiết kế như vậy — trade-off
+
+- **Vì sao callback không Async chạy luôn trên thread hoàn thành?** Để tránh một lần chuyển thread (đưa vào queue, đánh thức worker) cho những bước nhẹ như map dữ liệu; đây là một tối ưu hiệu năng. Cái giá là bạn không kiểm soát được thread nào sẽ chạy callback. Quy tắc: bước nhẹ, thuần tính toán thì dùng bản không Async; bước có I/O hoặc nặng thì dùng bản `*Async(fn, executor)`.
+- **Vì sao mặc định là common pool?** Vì tiện: viết ví dụ đơn giản không cần tạo pool. Nhưng common pool được thiết kế cho việc tính toán CPU-bound (parallel stream, fork/join), chỉ có số thread xấp xỉ số core trừ một, và dùng chung cho toàn JVM. Đặt I/O chặn vào đó sẽ làm cạn pool, kéo chậm mọi parallel stream và mọi CF khác. Với I/O, hãy luôn truyền executor riêng (hoặc executor virtual thread trên Java 21).
+- **Vì sao hủy không dừng được task?** CF tách "kết quả" khỏi "việc tính ra kết quả": bất kỳ ai cũng có thể gọi `complete` lên một CF, và CF không biết thread nào đang tính nó, nên không có gì để interrupt. Cái giá là hủy chỉ là hủy "lời hứa". Muốn giải phóng tài nguyên thật thì phải đặt timeout ở chính tầng tài nguyên: connect/read timeout của HTTP client, query timeout của JDBC.
+- **Vì sao lỗi bị bọc trong `CompletionException`?** Để một stage phụ thuộc phân biệt được lỗi phát sinh ở chính nó với lỗi lan từ stage trước, và để `join()` ném được exception unchecked. Cái giá là bạn phải unwrap.
+
+> 💡 Liên hệ .NET: `CancellationToken` của .NET được truyền xuyên suốt tới tầng I/O nên hủy là hủy thật. CF không có mô hình hủy chuẩn như vậy; nói rõ điểm này khi phỏng vấn là một điểm cộng.
+
+### 7.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: common pool bị cạn.** Triệu chứng: sau khi ai đó thêm `supplyAsync(() -> restTemplate.get(...))` mà không truyền executor, mọi API dùng parallel stream hoặc CF khác đều chậm hẳn. Thread dump cho thấy toàn bộ `ForkJoinPool.commonPool-worker-*` đều `RUNNABLE` trong `socketRead`/`SocketInputStream.read` hoặc `WAITING` chờ HTTP. Cách sửa: truyền executor riêng có giới hạn cho mọi việc I/O, và thêm quy tắc review "cấm `*Async` không có executor".
+
+**Sự cố 2: đã timeout nhưng thread vẫn bị chiếm.** Triệu chứng: API trả lỗi timeout sau 2 giây đúng như cấu hình, nhưng pool `ioPool` vẫn đầy và queue vẫn tăng, vì các lời gọi HTTP chậm vẫn chạy ngầm (bước 4). Cách sửa: đặt `connectTimeout`/`readTimeout` cho HTTP client nhỏ hơn timeout của pipeline; còn `orTimeout` chỉ để bảo vệ người gọi.
+
+**Sự cố 3: lỗi biến mất và mất context.** Triệu chứng: `runAsync(this::sendEmail)` thỉnh thoảng không gửi được mà không có dòng log nào; còn log của các task async thì không có `traceId`. Có hai nguyên nhân. Một là không ai `join` CF đó và cũng không có stage xử lý lỗi, nên lỗi nằm im trong CF. Hai là thread của pool không mang theo các `ThreadLocal` của thread gọi (MDC, `SecurityContext`). Cách sửa: luôn gắn `whenComplete`/`exceptionally` có log; và truyền context bằng một executor có decorator (Spring `TaskDecorator`, Micrometer context propagation).
+
+### 7.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: `allOf` và `anyOf` khác nhau thế nào? Có bẫy gì?**
+`allOf` hoàn thành khi tất cả xong và trả `CF<Void>`, nên phải `join()` từng future để lấy kết quả. Nếu một future lỗi thì `allOf` cũng hoàn thành bằng lỗi, nhưng **chỉ sau khi tất cả đã xong** chứ không dừng sớm. `anyOf` hoàn thành theo future xong đầu tiên, **kể cả khi future đó xong bằng lỗi**, và trả `CF<Object>` nên mất thông tin kiểu.
+
+**Hỏi: `orTimeout` khác `completeOnTimeout` thế nào?**
+Cả hai có từ Java 9. `orTimeout` hoàn thành CF bằng `TimeoutException` nếu chưa xong trong hạn. `completeOnTimeout(value, ...)` hoàn thành bằng một giá trị mặc định, dùng để giảm chất lượng một cách êm (degrade) như ví dụ shipping. Cả hai đều không dừng task gốc.
+
+**Hỏi: Gọi `join()` bên trong một stage có vấn đề gì?**
+Nó chặn thread của pool. Nếu future được `join` lại cần chính pool đó để chạy, và mọi thread của pool đều đang `join`, thì không ai chạy nó: đó là thread-starvation deadlock (Phần 5). Hãy dùng `thenCombine`/`thenCompose` để mô tả quan hệ phụ thuộc mà không chặn thread.
+
+**Hỏi: `handle` và `whenComplete` khác nhau ở đâu?**
+`handle` trả về giá trị mới, nên có thể "nuốt" lỗi và phục hồi. `whenComplete` chỉ quan sát (để log, ghi metric), kết quả hoặc lỗi gốc đi tiếp nguyên vẹn. Có một ngoại lệ: nếu chính hàm trong `whenComplete` ném exception trong khi stage trước thành công, thì exception đó trở thành lỗi của stage.
+
+**Hỏi: `CompletableFuture` hay virtual thread cho bài toán gọi song song nhiều nơi?**
+Trên Java 21, với I/O chặn thông thường, virtual thread cho code tuần tự dễ đọc hơn: mỗi lời gọi chạy trong một virtual thread, và bạn dùng `Future.get()` bình thường. CF vẫn hữu ích khi cần kết hợp phức tạp (`thenCombine`, `anyOf`, timeout riêng cho từng nhánh) hoặc khi làm việc với API vốn đã trả về CF (HTTP client bất đồng bộ). Hai thứ kết hợp được với nhau: truyền `Executors.newVirtualThreadPerTaskExecutor()` làm executor cho CF.
+
+**Hỏi: Làm sao dừng thật một task CF?**
+Có ba cách. Task tự kiểm tra một cờ hủy, hoặc `isCancelled()` của CF, ở những điểm hợp lý. Hoặc dùng `executor.submit` để lấy `Future` rồi gọi `cancel(true)`; với `FutureTask` thì lệnh này interrupt thread thật. Hoặc tốt nhất là đặt timeout ở tầng client để I/O tự kết thúc.
+
+### 7.6. Trả lời mẫu
+
+**Bản 30 giây.** *"`CompletableFuture` mô tả một pipeline bất đồng bộ: `thenApply` giống map, `thenCompose` giống flatMap khi bước sau cũng async, `thenCombine` gộp hai future chạy song song, `allOf` chờ tất cả. Lỗi khiến các stage thường bị bỏ qua cho tới `exceptionally` hoặc `handle`, và bị bọc trong `CompletionException`. Các method Async mặc định chạy trên common pool dùng chung toàn JVM, nên với I/O tôi luôn truyền executor riêng. Và tôi nhớ rằng `orTimeout` hay `cancel` không dừng task thật."*
+
+**Bản 2 phút.** *"Lấy ví dụ trang đơn hàng: `supplyAsync` lấy order trên một pool I/O riêng, `thenCompose` lấy customer, `thenApplyAsync` lấy shipping kèm `completeOnTimeout` để degrade, `thenCombine` ghép kết quả, và `orTimeout` bảo vệ tổng thể.*
+
+*Về thread: callback không Async chạy ngay trên thread đang gọi nếu CF đã xong; nếu chưa xong thì chạy trên thread hoàn thành CF, mà đó có thể là event loop của HTTP client, nên không được chặn. Bản Async không truyền executor chạy trên common pool, vốn dành cho tính toán và chỉ có khoảng số core trừ một thread, nên đặt I/O vào đó làm cạn pool của cả JVM; trên JDK 21 với container ít CPU thì còn có thể tạo mỗi task một thread mới.*
+
+*Về lỗi: một stage lỗi khiến các stage thường phía sau bị bỏ qua, `exceptionally` nhận `CompletionException` cần unwrap, còn `whenComplete` chỉ quan sát. Về hủy: CF không biết ai đang tính nó, nên `cancel` và `orTimeout` chỉ hoàn thành lời hứa, task vẫn chạy và chiếm thread. Vì vậy tôi luôn đặt timeout ở HTTP client và JDBC."*
 
 ▶ Chạy thử: [`executor/CompletableFutureDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/executor/CompletableFutureDemo.java) — xem `supplyAsync` rơi vào commonPool, các phép `thenCompose`/`thenCombine`/`allOf`, xử lý lỗi và callback chạy ở thread nào.
 
-📖 Chi tiết: [Phần 8 của file 3.3](../03-concurrency/03-executor-completablefuture.md#phần-8-completablefuture-chuyên-sâu)
+📖 Bản full: [Phần 8 của file 3.3](../03-concurrency/03-executor-completablefuture.md#phần-8-completablefuture-chuyên-sâu)
 
 ---
 
-## 11. ConcurrentHashMap
+## 8. ConcurrentHashMap
 
-**Vấn đề.** `HashMap` không có đồng bộ: hai thread cùng `put` vào một bin rỗng, cả hai cùng thấy rỗng, node ghi sau đè mất node ghi trước. Ở Java 7, hai thread cùng resize còn có thể tạo vòng lặp trong linked list khiến `get()` lặp vô hạn, CPU 100%. `Hashtable` và `Collections.synchronizedMap` an toàn nhưng khóa cả map, mỗi lúc chỉ một thread đọc hoặc ghi.
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"`ConcurrentHashMap` Java 8 khác Java 7 thế nào? `put` hoạt động ra sao?"*, hoặc *"vì sao CHM cấm null?"*. Ba tầng câu trả lời:
 
-**Cơ chế của CHM Java 8+.** Bỏ hẳn Segment của Java 7 (16 segment, mỗi segment một `ReentrantLock`), đẩy khóa xuống **từng bin**:
+- Tầng "dùng được": biết CHM thread-safe còn `HashMap` thì không.
+- Tầng "hiểu cơ chế": mô tả được việc chèn vào bin rỗng bằng CAS, khóa `synchronized` trên node đầu của bin, resize có nhiều thread cùng giúp, `get` không khóa, và `size` được đếm theo kiểu `LongAdder`.
+- Tầng "production": biết thao tác ghép (đọc rồi ghi) vẫn không nguyên tử, và biết cái bẫy của `computeIfAbsent`.
 
-1. Bin rỗng: chèn bằng **CAS**, không khóa gì.
-2. Bin có dữ liệu: `synchronized` **chỉ trên node đầu** của bin đó. Hai thread ghi vào hai bin khác nhau chạy song song hoàn toàn.
-3. Bin dài (từ 8 node, mảng từ 64 ô): chuyển thành cây đỏ-đen để tìm `O(log n)`.
-4. Đang resize: thread đến `put` sẽ **đi giúp** chuyển dữ liệu sang mảng mới thay vì đứng chờ.
-5. `get()` **không khóa**, dựa vào đọc volatile.
-6. Đếm size theo ý tưởng `LongAdder`; `size()` chỉ là ước lượng khi có cập nhật đồng thời.
+### 8.1. Bài toán cụ thể
 
-**Vì sao CHM cấm `null`?** Trong môi trường đồng thời, `get(key) == null` là mơ hồ: không có key, hay có key với value null? Với `HashMap` bạn gọi thêm `containsKey`, nhưng với CHM thread khác có thể chen vào giữa hai lời gọi. Cấm `null` để `null` luôn có nghĩa duy nhất là "không có".
-
-**Pitfall lớn nhất: mỗi method thread-safe, nhưng ghép hai lời gọi thì không.**
+Hệ thống cần đếm số lệnh theo từng mã chứng khoán, và bộ đếm này được 16 thread khớp lệnh cùng cập nhật:
 
 ```java
-// SAI: get-then-put, hai thread cùng đọc 5, cùng ghi 6
-map.put("a", map.getOrDefault("a", 0) + 1);
-// ĐÚNG: đọc, tính, ghi trong khi giữ khóa của bin
-map.merge("a", 1, Integer::sum);
-counts.computeIfAbsent("a", k -> new LongAdder()).increment();
+Map<String, Integer> counts = new ConcurrentHashMap<>();
+counts.put(symbol, counts.getOrDefault(symbol, 0) + 1);      // mỗi lệnh khớp
 ```
 
-Hàm truyền vào `compute*`/`merge` chạy **trong khi giữ khóa bin**, nên phải ngắn: không I/O, không gọi network, và không được sửa chính map bên trong (Java 9+ ném `IllegalStateException("Recursive update")`, Java 8 có thể treo). Iterator của CHM là **weakly consistent**: không bao giờ ném `ConcurrentModificationException`.
+Cuối ngày, tổng số lệnh theo mã lại ít hơn tổng số lệnh thật. Team đã đổi từ `HashMap` sang CHM rồi mà vẫn sai. Còn nếu dùng `HashMap` thì còn tệ hơn: hai thread cùng `put` vào một bin rỗng có thể ghi đè mất node của nhau; và trên Java 7, hai thread cùng resize có thể tạo ra một vòng lặp trong linked list, khiến `get()` lặp vô hạn và đẩy CPU lên 100%.
 
-**Trả lời phỏng vấn:** *"`HashMap` mất cập nhật khi hai thread ghi cùng bin, Java 7 còn có thể lặp vô hạn khi resize. CHM Java 8 bỏ segment: bin rỗng chèn bằng CAS, bin có dữ liệu thì `synchronized` trên node đầu, bin dài thành cây đỏ-đen, resize thì nhiều thread cùng giúp, `get` không khóa. CHM cấm null vì `get` trả null sẽ mơ hồ. Thao tác ghép như kiểm tra rồi put phải dùng `computeIfAbsent` hay `merge`, và hàm truyền vào phải ngắn vì chạy khi giữ khóa bin."*
+### 8.2. Bên trong hoạt động thế nào — đi từng bước
+
+Để hiểu vì sao CHM nhanh mà vẫn an toàn, ta xem nó cất dữ liệu ra sao, rồi đi theo `put` qua từng nhánh, sau đó tới `get`, resize và cách đếm `size`.
+
+**Cấu trúc: một mảng các "bin".** Giống `HashMap`, CHM là một mảng; mỗi ô của mảng gọi là một **bin** (ngăn). Key được băm ra một chỉ số để biết nó thuộc bin nào. Mỗi bin có thể rỗng, chứa một node, chứa một danh sách node (khi nhiều key rơi vào cùng bin, gọi là va chạm), hoặc chứa một cây khi danh sách quá dài. Sơ đồ dưới cho thấy các dạng bin có thể gặp:
+
+```
+ConcurrentHashMap (Java 8+)
+ volatile Node<K,V>[] table          (mặc định 16 bin, resize khi đạt 75%: ngưỡng 12)
+   [0]  Node("Aa") → Node("BB")      linked list (bin có va chạm)
+   [4]  Node("VNM")
+   [11] null                         bin rỗng
+   [x]  TreeBin                      cây đỏ-đen khi bin ≥ 8 node và table ≥ 64
+   [y]  ForwardingNode (hash=MOVED)  bin đã chuyển sang table mới khi resize
+ volatile int sizeCtl                âm = đang khởi tạo/resize; dương = ngưỡng resize kế tiếp
+ volatile long baseCount + CounterCell[]   đếm size theo ý tưởng LongAdder
+```
+
+Ngoài các bin chứa dữ liệu, có hai loại node đặc biệt cần biết trước khi đọc mã nguồn:
+
+- **`TreeBin`**: khi một bin có quá nhiều node, danh sách được chuyển thành cây đỏ-đen để tìm kiếm nhanh hơn.
+- **`ForwardingNode`**: trong lúc resize, bin nào đã được chép sang table mới thì được thay bằng node này, như một tấm biển "đã chuyển nhà, sang table mới mà tìm". Hash của nó là hằng số âm `MOVED`.
+
+Còn `sizeCtl` là một biến điều khiển: số âm nghĩa là đang có thread khởi tạo hoặc resize table, số dương là ngưỡng mà khi số phần tử vượt qua thì phải resize.
+
+**Đọc mã nguồn `put`.** Mã nguồn thật (JDK, `ConcurrentHashMap.spread` và `ConcurrentHashMap.putVal`, đã rút gọn phần duyệt list/tree):
+
+```java
+static final int spread(int h) {
+    return (h ^ (h >>> 16)) & HASH_BITS;        // HASH_BITS = 0x7fffffff: bit dấu luôn 0
+}
+
+final V putVal(K key, V value, boolean onlyIfAbsent) {
+    if (key == null || value == null) throw new NullPointerException();
+    int hash = spread(key.hashCode());
+    int binCount = 0;
+    for (Node<K,V>[] tab = table;;) {
+        Node<K,V> f; int n, i, fh; K fk; V fv;
+        if (tab == null || (n = tab.length) == 0)
+            tab = initTable();                                       // (a) khởi tạo lười
+        else if ((f = tabAt(tab, i = (n - 1) & hash)) == null) {
+            if (casTabAt(tab, i, null, new Node<K,V>(hash, key, value)))
+                break;                   // no lock when adding to empty bin   ← (b) CAS
+        }
+        else if ((fh = f.hash) == MOVED)
+            tab = helpTransfer(tab, f);                              // (c) đang resize → đi giúp
+        else if (onlyIfAbsent // check first node without acquiring lock
+                 && fh == hash
+                 && ((fk = f.key) == key || (fk != null && key.equals(fk)))
+                 && (fv = f.val) != null)
+            return fv;                                               // (d) putIfAbsent đường tắt
+        else {
+            V oldVal = null;
+            synchronized (f) {                                       // (e) khóa CHỈ node đầu của bin
+                if (tabAt(tab, i) == f) {                            //     kiểm tra lại: bin có thể đã đổi
+                    if (fh >= 0) { /* duyệt list: trùng key → thay value; hết list → nối node mới */ }
+                    else if (f instanceof TreeBin) { /* putTreeVal */ }
+                    else if (f instanceof ReservationNode)
+                        throw new IllegalStateException("Recursive update");
+                }
+            }
+            if (binCount != 0) {
+                if (binCount >= TREEIFY_THRESHOLD)                   // 8
+                    treeifyBin(tab, i);                              // table < 64 thì resize thay vì treeify
+                if (oldVal != null)
+                    return oldVal;
+                break;
+            }
+        }
+    }
+    addCount(1L, binCount);                                          // (f) đếm size, kiểm tra cần resize
+    return null;
+}
+```
+
+Bắt đầu với `spread`. Chỉ số bin được tính bằng `(n - 1) & hash`, tức chỉ dùng vài **bit thấp** của hash (table 16 bin thì chỉ dùng 4 bit thấp). Nếu hai hashCode chỉ khác nhau ở bit cao, chúng sẽ luôn rơi vào cùng một bin. `h ^ (h >>> 16)` lấy 16 bit cao trộn (XOR) xuống 16 bit thấp, để bit cao cũng ảnh hưởng tới việc chọn bin. Phép `& HASH_BITS` xóa bit dấu, để hash của node thường luôn là số không âm; các giá trị âm được dành riêng cho node đặc biệt (như `MOVED` của `ForwardingNode`). Nhờ đó chỉ cần nhìn dấu của hash là biết node thường hay node đặc biệt.
+
+Sau đó `putVal` chạy trong một vòng `for (;;)`, mỗi vòng xét trạng thái của bin và đi vào đúng một nhánh. Một số nhánh (như đi giúp resize) xong thì quay lại vòng sau để thử lại:
+
+- **(a) Table chưa có:** `initTable()` tạo table lần đầu. CHM cũng khởi tạo lười như `ArrayList`.
+- **(b) Bin rỗng:** `tabAt` đọc bin (đọc volatile, nên thấy được giá trị mới nhất). Nếu bin là `null`, `casTabAt` dùng một lệnh CAS: "nếu bin vẫn là `null` thì đặt node mới vào". Thành công là xong, **không cần khóa gì**. Comment gốc của JDK nói đúng điều này: *"no lock when adding to empty bin"*. Nếu CAS thất bại, nghĩa là thread khác vừa đặt node vào bin đó, vòng lặp chạy lại và lần này sẽ rơi vào nhánh khác.
+- **(c) Bin là `ForwardingNode`:** table đang được resize. Thay vì đứng chờ, thread này gọi `helpTransfer` để **đi giúp** chép dữ liệu sang table mới, rồi thử lại trên table mới.
+- **(d) Đường tắt cho `putIfAbsent`:** nếu chỉ cần "thêm khi chưa có" và node đầu bin chính là key cần tìm, trả về giá trị hiện có mà không cần khóa.
+- **(e) Bin đã có dữ liệu:** lúc này mới khóa, và chỉ khóa **node đầu tiên của bin** bằng `synchronized (f)`. Các bin khác vẫn hoàn toàn tự do. Ngay sau khi lấy được khóa, code kiểm tra lại `tabAt(tab, i) == f`, vì trong lúc chờ khóa, bin có thể đã bị thread khác thay đổi (ví dụ đã bị chuyển đi khi resize). Nếu node đầu vẫn là `f` thì mới duyệt danh sách (trùng key thì thay value, hết danh sách thì nối node mới vào cuối) hoặc chèn vào cây. Nếu gặp `ReservationNode` (node giữ chỗ trong lúc `computeIfAbsent` đang chạy) thì nghĩa là có cập nhật đệ quy, ném `IllegalStateException` (xem sự cố 2 ở 8.4).
+- **Sau khi chèn vào list:** nếu bin đã dài từ 8 node (`TREEIFY_THRESHOLD`) thì gọi `treeifyBin` để chuyển thành cây; nhưng nếu table còn nhỏ hơn 64 bin, nó resize table thay vì chuyển thành cây.
+- **(f) Cuối cùng:** `addCount` tăng bộ đếm số phần tử và kiểm tra xem đã vượt ngưỡng cần resize chưa.
+
+**Chạy thử với giá trị thật.** Table có 16 bin, nên chỉ số bin = `spread(hash) & 15`. Các con số dưới đây đã được tính bằng một chương trình Java:
+
+| Key | `hashCode()` | `spread` | Bin | Nhánh | Giải thích |
+|---|---|---|---|---|---|
+| `"VNM"` | 85141 | 85140 | 4 | (b) CAS | Bin rỗng: một lệnh CAS, không khóa. |
+| `"FPT"` | 69834 | 69835 | 11 | (b) CAS | Bin khác, rỗng: chạy song song hoàn toàn với `"VNM"`. |
+| `"Aa"` | 2112 | 2112 | 0 | (b) CAS | Bin 0 rỗng. |
+| `"BB"` | 2112 | 2112 | 0 | (e) `synchronized` | Trùng hashCode với `"Aa"` (2112): bin 0 đã có node, khóa node `"Aa"` rồi nối `"BB"` vào cuối list. |
+
+Ở hai dòng `"VNM"` và `"FPT"`, `spread` làm đổi giá trị vì hai hash này lớn hơn 65535, nên `h >>> 16` bằng 1, và XOR với 1 làm đổi bit thấp nhất (85141 thành 85140, 69834 thành 69835). Với `"Aa"` và `"BB"`, hash nhỏ hơn 65536 nên `h >>> 16` bằng 0 và `spread` giữ nguyên.
+
+Bây giờ cho ba thread chạy cùng lúc để thấy hai thread chỉ phải chờ nhau khi đụng cùng một bin:
+
+| Thời điểm | Thread A: `put("Aa")` lần hai | Thread B: `put("FPT")` | Thread C: `put("BB")` | Giải thích |
+|---|---|---|---|---|
+| t1 | bin 0 có dữ liệu → `synchronized(nodeAa)` ✓ | bin 11 rỗng → CAS ✓, xong | bin 0 → `synchronized(nodeAa)` → chờ | A và B không đụng nhau. |
+| t2 | thay value, nhả khóa | | lấy khóa, nối node, nhả | Chỉ A và C (cùng bin) phải chờ nhau. |
+
+**`get` hoàn toàn không khóa.** Đi theo `ConcurrentHashMap.get` (rút gọn): nó tính `spread(hash)`, đọc bin bằng `tabAt` (một lần đọc volatile), rồi so node đầu với key cần tìm. Nếu node đầu có `hash < 0`, tức là `TreeBin` hoặc `ForwardingNode`, nó gọi `e.find(h, key)` để node đặc biệt đó tự tìm (trong cây, hoặc trong table mới). Nếu không, nó duyệt theo `next`. Vì `Node.val` và `Node.next` đều là field `volatile`, `get` luôn thấy được cập nhật mới nhất mà không cần lock.
+
+**Resize có nhiều thread cùng làm.** Khi số phần tử vượt ngưỡng, CHM tạo một table mới gấp đôi và chép dữ liệu sang. Thay vì để một thread làm hết, công việc được chia thành từng đoạn (tối thiểu 16 bin mỗi đoạn). Thread nào đang `put` mà gặp `ForwardingNode` thì nhận một đoạn và chép giúp (`helpTransfer`, nhánh (c) ở trên). Vì table mới gấp đôi, mỗi bin cũ ở chỉ số `i` được tách thành hai danh sách: danh sách "low" giữ nguyên chỉ số `i`, danh sách "high" sang chỉ số `i + n` (với `n` là kích thước table cũ). Trong lúc đó, `get` gặp `ForwardingNode` thì tự tìm tiếp trong table mới.
+
+**Đếm `size` theo kiểu `LongAdder`.** Nếu mọi lần `put` đều CAS vào một biến đếm chung, biến đó sẽ thành điểm nóng giống bộ đếm ở Phần 3. CHM dùng lại đúng ý tưởng của `LongAdder`. Mã nguồn thật (JDK, `ConcurrentHashMap.sumCount`):
+
+```java
+final long sumCount() {
+    CounterCell[] cs = counterCells;
+    long sum = baseCount;
+    if (cs != null) {
+        for (CounterCell c : cs)
+            if (c != null)
+                sum += c.value;
+    }
+    return sum;
+}
+```
+
+Đoạn này gần như giống hệt `LongAdder.sum()`: lấy `baseCount` cộng với giá trị từng `CounterCell`. Ở phía ghi, `addCount` trước hết CAS vào `baseCount`; nếu thất bại (có tranh chấp) thì cộng vào một `CounterCell`. Hệ quả là `size()` chỉ là ước lượng khi đang có cập nhật. Method `mappingCount()` trả về `long` (không bị giới hạn bởi `int`) và được khuyên dùng thay cho `size()`.
+
+### 8.3. Vì sao thiết kế như vậy — trade-off
+
+- **Vì sao bỏ Segment của Java 7?** CHM Java 7 chia map thành 16 **segment** (phân đoạn) cố định, mỗi segment có một `ReentrantLock` riêng. Như vậy tối đa chỉ 16 thread ghi song song được, và mỗi segment tốn một object lock. Java 8 đẩy khóa xuống từng bin: số luồng ghi song song bằng số bin, còn bin rỗng thì không cần khóa luôn.
+- **Vì sao dùng `synchronized` thay vì `ReentrantLock`?** Vì khóa trên monitor của chính node đầu bin thì không tốn thêm object lock nào cho mỗi bin. Tranh chấp trên một bin cụ thể thường thấp, nên thin lock (chỉ một CAS, Phần 1) đã đủ rẻ.
+- **Vì sao cấm `null`?** Trong môi trường đồng thời, `get(k) == null` sẽ mơ hồ: không có key đó, hay có key với value là null? Với `HashMap`, bạn gọi thêm `containsKey` để phân biệt, nhưng với CHM, thread khác có thể chen vào giữa hai lời gọi đó. Doug Lea cấm `null` để `null` luôn chỉ có một nghĩa duy nhất là "không có". Các method như `computeIfAbsent`, `merge` cũng dùng `null` làm tín hiệu "xóa entry".
+- **Cái giá của việc không có khóa toàn cục.** `size()`, `isEmpty()` và iterator đều chỉ là ảnh chụp gần đúng. Iterator của CHM là **weakly consistent** (nhất quán yếu): nó có thể thấy hoặc không thấy các thay đổi xảy ra sau khi tạo, không bao giờ ném `ConcurrentModificationException`, và mỗi phần tử được trả về tối đa một lần. Nếu cần một ảnh chụp nhất quán tuyệt đối thì phải khóa ở tầng trên.
+
+### 8.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: mất cập nhật dù đã dùng CHM.** Chính là bài toán 8.1. `put(k, getOrDefault(k, 0) + 1)` gồm hai lời gọi riêng biệt: một lần đọc và một lần ghi. Mỗi lời gọi thì an toàn, nhưng ghép lại thì giữa chúng có khoảng hở, cùng bản chất với `count++`. Cách sửa là dùng các thao tác nguyên tử mà CHM chạy toàn bộ "đọc, tính, ghi" trong lúc giữ khóa bin:
+
+```java
+counts.merge(symbol, 1, Integer::sum);                               // chưa có → 1, có rồi → cộng
+ConcurrentHashMap<String, LongAdder> adders = new ConcurrentHashMap<>();
+adders.computeIfAbsent(symbol, k -> new LongAdder()).increment();    // tốt hơn khi tranh chấp cao
+```
+
+Dòng đầu dùng `merge`: nếu chưa có key thì đặt giá trị 1, có rồi thì cộng dồn bằng `Integer::sum`, tất cả trong khóa bin. Dòng thứ ba tốt hơn khi một mã chứng khoán bị cập nhật rất dày: mỗi mã có một `LongAdder` riêng, `computeIfAbsent` chỉ tạo nó lần đầu, còn các lần tăng sau không đụng tới khóa bin nữa.
+
+**Sự cố 2: `computeIfAbsent` làm nghẽn hoặc treo.** Triệu chứng: một cache viết dạng `cache.computeIfAbsent(sku, k -> priceClient.fetch(k))` khiến request của **các key khác** cũng chậm theo. Nguyên nhân: hàm bạn truyền vào chạy trong lúc đang giữ khóa của bin. Một lời gọi I/O 2 giây trong đó làm mọi key cùng bin, và cả việc resize đi qua bin đó, phải chờ 2 giây.
+
+Tệ hơn, nếu hàm lại gọi `computeIfAbsent` trên chính map đó (ví dụ khi tính đệ quy), Java 9 trở lên sẽ ném `IllegalStateException("Recursive update")` (chính là nhánh `ReservationNode` trong `putVal` ở trên), còn Java 8 có thể treo vĩnh viễn. Cách sửa: hàm phải ngắn, thuần, và không đụng tới map. Với cache cần tải dữ liệu chậm, lưu một `CompletableFuture` làm value (`computeIfAbsent(k, key -> CompletableFuture.supplyAsync(() -> fetch(key), ioPool))`), để hàm trong khóa chỉ tạo future rồi thoát ngay; hoặc dùng thư viện cache như Caffeine.
+
+**Sự cố 3: `HashMap` bị dùng chung giữa các thread.** Triệu chứng trên Java 7: một thread `RUNNABLE` chiếm 100% CPU, thread dump đứng mãi ở `HashMap.get`/`transfer`. Trên Java 8 trở lên không còn vòng lặp vô hạn, nhưng dữ liệu mất một cách im lặng, đôi khi có `ClassCastException` liên quan tới `TreeNode`. Cách sửa: dùng CHM, hoặc dùng một map bất biến được publish an toàn.
+
+### 8.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: `get` không khóa thì làm sao thấy dữ liệu mới?**
+Table được đọc qua `tabAt`, tức một lần đọc volatile trên phần tử mảng, còn `Node.val` và `Node.next` đều là `volatile`. Lệnh ghi trong `put` (bằng CAS hoặc ghi bên trong `synchronized`) tạo quan hệ happens-before với lần đọc volatile sau đó, nên `get` thấy được node đã được publish đầy đủ.
+
+**Hỏi: `putIfAbsent` và `computeIfAbsent` khác nhau thế nào?**
+`putIfAbsent(k, v)` nhận sẵn value, nghĩa là value đã được tạo ra dù có cần dùng hay không. `computeIfAbsent(k, fn)` chỉ gọi `fn` khi key chưa có, và việc gọi `fn` cộng với chèn kết quả là nguyên tử trong khóa bin, nên `fn` chạy tối đa một lần cho mỗi key vắng mặt. Đổi lại, `fn` chạy trong lúc giữ khóa nên phải ngắn.
+
+**Hỏi: Khi nào bin chuyển thành cây? Vì sao cần ngưỡng 64?**
+Khi một bin có từ 8 node trở lên **và** table có ít nhất 64 bin. Nếu table nhỏ hơn 64, nhiều va chạm thường là do table quá nhỏ, nên resize hiệu quả hơn chuyển sang cây. Cây đỏ-đen cho tìm kiếm `O(log n)` thay vì `O(n)`, và chống được cả kiểu tấn công gửi thật nhiều key trùng hash.
+
+**Hỏi: `Collections.synchronizedMap` và `Hashtable` khác CHM thế nào?**
+Hai cái đầu khóa toàn bộ map cho mọi thao tác, kể cả đọc, nên tại một thời điểm chỉ một thread làm việc với map. Iterator của chúng cũng không an toàn nếu bạn không tự khóa map trong lúc duyệt. CHM khóa từng bin, đọc không khóa, và iterator weakly consistent.
+
+**Hỏi: Cần một map vừa có thứ tự vừa đồng thời thì sao?**
+Dùng `ConcurrentSkipListMap`: sắp xếp theo key, lock-free dựa trên cấu trúc skip list, các thao tác là `O(log n)`; đây là phiên bản đồng thời của `TreeMap`. Còn nếu cần một set đồng thời dựa trên CHM thì dùng `ConcurrentHashMap.newKeySet()`.
+
+### 8.6. Trả lời mẫu
+
+**Bản 30 giây.** *"CHM Java 8 bỏ segment. Chèn vào bin rỗng chỉ cần một CAS; bin đã có dữ liệu thì `synchronized` trên node đầu của bin; bin từ 8 node và table từ 64 bin thì chuyển thành cây đỏ-đen; resize thì nhiều thread cùng giúp; `get` không khóa nhờ volatile; `size` đếm theo kiểu `LongAdder`. CHM cấm null vì nếu không, `get` trả null sẽ mơ hồ. Thao tác ghép đọc rồi ghi phải dùng `merge` hoặc `compute*`, và hàm truyền vào phải ngắn vì nó chạy trong lúc giữ khóa bin."*
+
+**Bản 2 phút.** *"`putVal` tính `spread(hash)` bằng `h ^ (h >>> 16)` để trộn bit cao xuống, rồi lấy bin bằng `(n - 1) & hash`. Nếu bin rỗng thì `casTabAt` từ null sang node mới, không khóa. Nếu bin là `ForwardingNode` thì table đang resize và thread này đi giúp chép. Còn lại thì `synchronized` trên node đầu, kiểm tra lại node đầu chưa đổi, rồi duyệt list hoặc cây.*
+
+*Ví dụ `\"Aa\"` và `\"BB\"` có cùng hashCode 2112 nên cùng rơi vào bin 0, thread thứ hai phải khóa node đầu; trong khi đó `\"FPT\"` vào bin 11 bằng CAS, chạy song song không chờ ai. Sau khi chèn, `addCount` CAS vào `baseCount`, nếu tranh chấp thì dùng counter cell. `get` không khóa vì table, `next` và `val` đều volatile. Cái giá là `size` và iterator chỉ gần đúng.*
+
+*Lỗi hay gặp nhất là ghép `get` rồi `put`, mất cập nhật y như `count++`. Tôi dùng `merge` hoặc `computeIfAbsent(k, x -> new LongAdder()).increment()`, và không bao giờ gọi I/O hay sửa chính map bên trong hàm compute."*
 
 ▶ Chạy thử: [`collections/ConcurrentHashMapDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/collections/ConcurrentHashMapDemo.java) — cả `HashMap` lẫn CHM kiểu "get rồi put" đều mất cập nhật; `merge`/`compute`/`LongAdder` cho kết quả đúng.
 
-📖 Chi tiết: [Phần 1 của file 3.4](../03-concurrency/04-concurrent-collections-virtual-threads.md#phần-1-concurrenthashmap-internals)
+📖 Bản full: [Phần 1 của file 3.4](../03-concurrency/04-concurrent-collections-virtual-threads.md#phần-1-concurrenthashmap-internals)
 
 ---
 
-## 12. CountDownLatch và Semaphore
+## 9. Virtual threads
 
-**`CountDownLatch`: chờ N sự kiện, dùng một lần.** Bài toán: ứng dụng khởi động 3 service con song song, thread chính phải chờ cả 3 sẵn sàng mới mở cổng. Latch là bộ đếm lùi khởi tạo bằng N; các thread gọi `countDown()` (không bị chặn); thread gọi `await()` chờ tới khi bộ đếm về 0. Bộ đếm **không reset được**.
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"Virtual thread là gì, khác platform thread thế nào?"*, *"có nên pool virtual thread không?"*, *"pinning là gì?"*. Ba tầng câu trả lời:
+
+- Tầng "dùng được": biết bật bằng `spring.threads.virtual.enabled=true`.
+- Tầng "hiểu cơ chế": giải thích được continuation, mount/unmount, và vì sao chặn I/O không chiếm carrier thread.
+- Tầng "production": biết hiện tượng pinning trên JDK 21–23, và biết bật virtual thread có thể dồn tải xuống DB.
+
+### 9.1. Bài toán cụ thể
+
+Service tra cứu danh mục đầu tư chạy Spring MVC trên Tomcat với 200 thread. Mỗi request mất 200 ms, trong đó 190 ms là chờ DB và API giá. Theo Little's Law, server phục vụ tối đa khoảng 200 thread / 0,2 giây = 1.000 request/giây, trong khi CPU chỉ bận 5%. Nói cách khác, server bị giới hạn bởi **số thread**, không phải bởi CPU.
+
+Các lối thoát truyền thống đều có giá. Tăng lên 5.000 platform thread thì mỗi thread giữ một stack native khoảng 1 MB, và hệ điều hành phải lập lịch hàng nghìn thread. Chuyển sang reactive (WebFlux) thì phải viết lại toàn bộ code thành chuỗi callback, stack trace khó đọc. Virtual thread (chính thức ở **Java 21**, JEP 444) đưa ra lối thứ ba: giữ nguyên code chặn tuần tự, nhưng làm thread rẻ tới mức tạo được hàng triệu cái.
+
+### 9.2. Bên trong hoạt động thế nào — đi từng bước
+
+Câu hỏi cốt lõi là: làm sao một thread "chặn" mà không chiếm thread hệ điều hành? Ta đi từ khái niệm continuation, xem mã nguồn của lúc chặn, theo dõi một timeline, rồi tới trường hợp cơ chế này thất bại (pinning).
+
+**Bước 1: virtual thread được xây trên continuation.** Virtual thread là một `Thread` thật (`isVirtual()` trả `true`), bạn dùng nó như mọi thread khác. Nhưng bên dưới, nó được hiện thực bằng một **continuation** (lớp nội bộ `jdk.internal.vm.Continuation`): một đoạn tính toán có thể **tạm dừng** giữa chừng (yield) và **tiếp tục** từ đúng chỗ đó sau này (run).
+
+Để chạy các continuation này, JVM có một scheduler riêng, là một `ForkJoinPool` (không phải common pool) với số thread mặc định bằng số CPU. Các thread hệ điều hành thật của pool này gọi là **carrier thread** (thread "chở"). Hai thao tác cơ bản:
+
+- **Mount** (gắn lên): carrier gọi `continuation.run()`, tức bắt đầu hoặc tiếp tục chạy virtual thread đó.
+- **Unmount** (gỡ xuống): khi virtual thread chặn, continuation yield. Các stack frame của nó được chép ra heap thành một object gọi là "stack chunk", và carrier rảnh tay để chạy một virtual thread khác.
+
+**Bước 2: chuyện gì xảy ra khi virtual thread chặn?** Để việc unmount xảy ra tự động, các API chặn của JDK đã được viết lại trong dự án Loom. Socket, `BlockingQueue.take`, `ReentrantLock`... khi phải chờ đều đi qua `LockSupport.park()`, còn `Thread.sleep` đi qua `parkNanos`. Nếu thread đang chạy là virtual thread, các lời gọi này rơi vào `VirtualThread.park()`/`parkNanos()`. Mã nguồn thật (JDK 26, `java.lang.VirtualThread.park`, đã bỏ assert; JDK 21 có cùng cấu trúc chính):
 
 ```java
-CountDownLatch ready = new CountDownLatch(3);
-// mỗi service: try { start(); } finally { ready.countDown(); }   // luôn trong finally
-if (!ready.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Khởi động quá lâu");
-```
+void park() {
+    // complete immediately if parking permit available or interrupted
+    if (getAndSetParkPermit(false) || interrupted)
+        return;
 
-Use case hay gặp khác: "cổng xuất phát" trong test (latch count 1 để thả tất cả thread cùng lúc nhằm tái hiện race condition). Nếu cần các thread **chờ lẫn nhau** qua nhiều vòng thì dùng `CyclicBarrier` (tự reset, có barrier action).
+    // park the thread
+    boolean yielded = false;
+    setState(PARKING);
+    try {
+        yielded = yieldContinuation();         // → Continuation.yield(VTHREAD_SCOPE): UNMOUNT
+    } catch (OutOfMemoryError e) {
+        // park on carrier
+    } finally {
+        if (!yielded) setState(RUNNING);
+    }
 
-**`Semaphore`: giới hạn số truy cập đồng thời.** Bài toán: API đối tác chỉ cho tối đa 10 kết nối đồng thời, trong khi bạn có 200 thread. Semaphore quản lý một số "giấy phép": `acquire()` lấy một cái (hết thì chờ), `release()` trả lại.
-
-```java
-private final Semaphore permits = new Semaphore(10);
-
-if (!permits.tryAcquire(500, TimeUnit.MILLISECONDS)) throw new IllegalStateException("Quá tải");
-try {
-    return doHttpCall(req);
-} finally {
-    permits.release();   // chỉ release khi đã acquire thành công
+    // park on the carrier thread when pinned
+    if (!yielded) {
+        parkOnCarrierThread(false, 0);         // không yield được (bị PIN) → chặn luôn carrier
+    }
 }
 ```
 
-Semaphore **không có owner**: thread nào cũng `release` được, nên `release` thừa sẽ làm số permit tăng vượt con số ban đầu, một lỗi rất khó phát hiện. Semaphore chính là công cụ để **giới hạn concurrency tới downstream khi dùng virtual thread** (Phần 13).
+Đọc theo thứ tự:
 
-**Trả lời phỏng vấn:** *"`CountDownLatch` là bộ đếm lùi dùng một lần: thread `countDown` không bị chặn, thread `await` chờ tới khi về 0, tôi dùng để chờ khởi tạo hoặc làm cổng xuất phát trong test; luôn `countDown` trong finally và `await` có timeout. `CyclicBarrier` thì các thread chờ lẫn nhau và dùng lại được. `Semaphore` giới hạn số truy cập đồng thời, không có owner nên phải `release` trong finally và chỉ khi đã acquire thành công."*
+1. **Hai dòng đầu là đường tắt.** Nếu đã có sẵn "giấy phép" (ai đó đã gọi `unpark` trước) hoặc thread đã bị interrupt, thì không cần ngủ, trả về luôn.
+2. **Khối `try` là đường bình thường.** `yieldContinuation()` cố gắng yield continuation, tức unmount virtual thread khỏi carrier. Nếu thành công, `yielded = true`, carrier được giải phóng để chạy việc khác. Dòng code này sẽ "tiếp tục" về sau, khi virtual thread được mount lại.
+3. **Khối `if (!yielded)` cuối là đường thất bại.** Nếu không yield được, virtual thread đang bị **pin** (ghim) vào carrier, vì lý do sẽ nói ở bước 5. Khi đó `parkOnCarrierThread` cho nó ngủ **ngay trên** carrier, nghĩa là carrier bị chặn y như một platform thread bình thường. (Nhánh `catch (OutOfMemoryError)` cũng rơi vào đường này khi không đủ bộ nhớ để chép stack ra heap.)
 
-▶ Chạy thử: [`synchronizers/SynchronizersDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/synchronizers/SynchronizersDemo.java) — `CountDownLatch` chờ 3 nguồn dữ liệu, `CyclicBarrier` theo vòng, `Semaphore` tối đa 3 phiên; thử bỏ `release()` để thấy rò permit làm các thread sau bị chặn.
+Như vậy đoạn mã cho thấy cả hai số phận của một virtual thread khi chặn: yield được thì carrier tự do, không yield được thì carrier bị chặn theo.
 
-📖 Chi tiết: [Phần 4 của file 3.4](../03-concurrency/04-concurrent-collections-virtual-threads.md#phần-4-synchronizers--countdownlatch-cyclicbarrier-semaphore-phaser-exchanger)
+**Bước 3: theo dõi 2 carrier chạy 3 virtual thread.** Giả sử máy có 2 carrier và 3 virtual thread A, B, C:
 
----
+| Thời điểm | Carrier 1 | Carrier 2 | Heap (đang chờ) | Giải thích |
+|---|---|---|---|---|
+| t0 | VT-A tính toán | VT-B tính toán | VT-C sẵn sàng | |
+| t1 | VT-A gọi DB → unmount | VT-B tính toán | VT-A (chờ DB) | Stack của VT-A ra heap. |
+| t2 | VT-C mount, chạy | VT-B `socket.read` → unmount | VT-A, VT-B | Carrier 1 không phí thời gian chờ DB. |
+| t3 | VT-C chạy | rảnh | VT-A, VT-B | |
+| t4 | VT-C chạy | VT-A mount lại, chạy tiếp từ dòng sau lời gọi DB | VT-B | Poller báo socket của VT-A sẵn sàng; VT-A **đổi carrier**, code không hề biết. |
 
-## 13. Virtual threads
+Điểm đáng chú ý là ở t4: VT-A bắt đầu trên carrier 1 nhưng chạy tiếp trên carrier 2, và code của VT-A hoàn toàn không biết điều đó. Với nó, lời gọi DB chỉ là một lời gọi chặn bình thường.
 
-**Vấn đề.** Mô hình thread-per-request (Servlet, Spring MVC) dễ viết và dễ debug, nhưng mỗi platform thread ánh xạ 1-1 với thread hệ điều hành, stack cố định cỡ 1 MB, nên server chỉ chạy được vài nghìn thread. Khi request dành phần lớn thời gian chờ I/O, server bị giới hạn bởi **số thread** chứ không phải CPU: Tomcat 200 thread, mỗi request 200 ms (190 ms chờ DB) thì tối đa khoảng 1000 request/giây trong khi CPU gần như rảnh. Giải pháp cũ là async/reactive, nhưng code thành chuỗi callback khó đọc, stack trace vô nghĩa.
+Ai báo cho VT-A biết dữ liệu đã đến? Với network I/O, JDK chuyển socket sang chế độ non-blocking và đăng ký nó với một **poller** nội bộ, là một thread chuyên theo dõi các socket. Khi dữ liệu đến, poller đưa virtual thread tương ứng trở lại hàng đợi của scheduler để được mount lại. Còn file I/O thì trên nhiều hệ điều hành vẫn là system call chặn thật; khi đó JDK **bù** bằng cách tạm thời tăng thêm carrier.
 
-**Virtual thread** (final ở **Java 21**, JEP 444) giữ nguyên code chặn tuần tự nhưng làm thread **rẻ đến mức tạo được hàng triệu**. Cơ chế mount/unmount:
+**Bước 4: số liệu cho thấy khác biệt.** Chạy 100.000 task, mỗi task `Thread.sleep(1 giây)`. Với `Executors.newVirtualThreadPerTaskExecutor()`, tất cả xong trong khoảng hơn 1 giây, vì 100.000 virtual thread cùng ngủ mà không chiếm carrier nào. Với `newFixedThreadPool(200)`, mỗi đợt chỉ 200 task chạy, nên mất khoảng 100.000 / 200 = 500 giây. Mỗi virtual thread chỉ tốn từ vài trăm byte đến vài KB, tùy độ sâu stack.
 
-1. Virtual thread là một `Thread` thật, được JVM **mount** lên một số ít **carrier thread** (platform thread do một `ForkJoinPool` riêng quản lý, số lượng mặc định bằng số core).
-2. Khi gặp thao tác chặn mà JDK hỗ trợ (socket I/O, `sleep`, `BlockingQueue.take`, `ReentrantLock`...), JDK **unmount** nó: stack frame được lưu ra heap, carrier đi chạy virtual thread khác.
-3. Khi I/O sẵn sàng, virtual thread được mount lại, **có thể trên carrier khác**, và chạy tiếp từ đúng chỗ đã dừng.
+**Bước 5: pinning — khi virtual thread không gỡ ra được.** **Pinning** là tình huống virtual thread không unmount được lúc chặn, tức rơi vào nhánh `if (!yielded)` ở bước 2. Có hai nguyên nhân chính:
 
-```java
-try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-    IntStream.range(0, 100_000).forEach(i -> executor.submit(() -> {
-        Thread.sleep(Duration.ofSeconds(1));   // unmount, không chiếm carrier
-        return i;
-    }));
-}   // ~1 giây cho 100.000 task; pool 200 platform thread sẽ mất ~500 giây
+1. **Chặn bên trong `synchronized`** (kể cả gọi `Object.wait()`) trên **JDK 21 tới 23**. Lý do: monitor của HotSpot ghi nhận owner là thread hệ điều hành, tức là carrier. Nếu gỡ virtual thread ra rồi sau đó gắn lên một carrier khác, owner ghi trong monitor sẽ sai. Vì vậy JVM không cho gỡ. **JDK 24 (JEP 491)** đã sửa: virtual thread unmount được cả khi chặn trong `synchronized`.
+2. **Đang chạy native method hoặc foreign function** (JNI, FFM): vẫn bị pin ở mọi phiên bản.
+
+Pinning nguy hiểm vì số carrier rất ít. Hình dung một máy 4 core:
+
+```
+ Máy 4 core → 4 carrier. 4 virtual thread chặn I/O bên trong synchronized (JDK 21–23):
+ Carrier 1: VT-1 [pinned, chờ DB]   Carrier 2: VT-2 [pinned, chờ DB]
+ Carrier 3: VT-3 [pinned, chờ DB]   Carrier 4: VT-4 [pinned, chờ DB]
+ Hàng đợi: VT-5 ... VT-10000 sẵn sàng nhưng KHÔNG CÒN CARRIER NÀO → ứng dụng gần như treo
 ```
 
-**Khi nào dùng:** server thread-per-request phần lớn thời gian chờ I/O, fan-out nhiều lời gọi I/O song song, thay code reactive phức tạp. **Không có lợi:** tác vụ CPU-bound (số carrier bằng số core, virtual thread không làm CPU nhanh hơn). Virtual thread **tăng throughput, không giảm latency** của từng request.
+Chỉ cần 4 virtual thread bị pin cùng lúc là toàn bộ 10.000 virtual thread còn lại không có chỗ chạy. Lưu ý là chỉ bị pin khi **chặn bên trong** `synchronized`. Một khối `synchronized` ngắn chỉ tính toán trong bộ nhớ, không chờ I/O, thì không đáng ngại.
 
-**Pinning** là khi virtual thread **không thể unmount** lúc chặn, nên carrier bị chặn theo. Nhiều virtual thread cùng bị pin là toàn bộ carrier (chỉ bằng số core) bị chiếm hết, ứng dụng gần như treo. Nguyên nhân chính: **chặn bên trong `synchronized` trên JDK 21–23** (monitor gắn với carrier nên không tách ra được); **JDK 24 (JEP 491) đã sửa** điểm này. Gọi native/JNI vẫn gây pin ở mọi phiên bản. Phát hiện bằng JFR event `jdk.VirtualThreadPinned` (hoặc `-Djdk.tracePinnedThreads=full` trên JDK 21–23). Giảm thiểu trên Java 21: thay `synchronized` bao quanh I/O bằng `ReentrantLock`, nâng cấp driver/thư viện, hoặc lên JDK 24+.
+### 9.3. Vì sao thiết kế như vậy — trade-off
 
-**Quy tắc vàng:**
-1. **Không pool virtual thread.** Pool tồn tại để chia sẻ tài nguyên đắt; virtual thread không đắt, hãy tạo mới cho mỗi task.
-2. **Giới hạn tài nguyên, không giới hạn thread.** Muốn tối đa 50 lời gọi tới DB/API thì dùng `Semaphore(50)` hoặc connection pool.
-3. **Downstream bị dồn tải.** Trước đây pool 200 thread của Tomcat vô tình giới hạn concurrency; bật virtual thread là 10.000 request cùng xếp hàng ở HikariCP và timeout lấy connection hàng loạt.
+- **Giải ở runtime thay vì ở compiler.** .NET giải bài toán I/O bằng `async/await`: compiler biến method thành một state machine, và `async` phải lan khắp call stack (hiện tượng gọi là "function coloring", hàm bị "tô màu" async hay không). Java chọn giải ở runtime: code chặn viết bình thường, JVM tự tạm dừng và tiếp tục. Lợi ích là không phải viết lại code, thư viện cũ (JDBC, `RestTemplate`) vẫn chạy, stack trace và debugger vẫn bình thường. Cái giá là JDK phải viết lại mọi điểm chặn để chúng biết yield, và chỗ nào chưa yield được (`synchronized` trước JDK 24, native) thì thành pinning.
+- **Tăng throughput, không giảm latency.** Virtual thread không làm một request chạy nhanh hơn. Nó cho phép nhiều request cùng chờ một lúc mà không tốn thread hệ điều hành. Việc CPU-bound thì không được lợi gì, vì số carrier chỉ bằng số core.
+- **Không pool virtual thread.** Pool tồn tại để chia sẻ một tài nguyên đắt, mà virtual thread thì không đắt. Pool virtual thread chỉ thêm độ phức tạp và phá vỡ giả định "mỗi task một thread" (ví dụ `ThreadLocal` bị task sau dùng lại). Muốn giới hạn số việc chạy đồng thời thì hãy giới hạn **tài nguyên**: `Semaphore`, connection pool, rate limiter.
 
-Spring Boot 3.2+ bật bằng `spring.threads.virtual.enabled=true`: Tomcat/Jetty xử lý request trên virtual thread, `@Async` và `@Scheduled` cũng dùng virtual thread.
+Tóm lại khi nào nên dùng:
 
-> ⚠️ Bẫy: nói "`synchronized` luôn gây pinning" là sai; chỉ khi **chặn bên trong** `synchronized` và chỉ trên JDK 21–23. Khối `synchronized` ngắn chỉ tính toán trong bộ nhớ thì không đáng ngại.
->
-> 💡 Liên hệ .NET: .NET giải bài toán I/O bằng compiler (`async/await`, phải đánh dấu async lan khắp call stack); Java giải bằng runtime, code chặn bình thường.
+| Nên dùng | Không có lợi / cẩn thận |
+|---|---|
+| Server thread-per-request chủ yếu chờ I/O (HTTP, DB, broker) | Tác vụ CPU-bound |
+| Fan-out nhiều lời gọi I/O song song | Code dày đặc `synchronized` quanh I/O trên JDK 21–23 |
+| Thay code reactive phức tạp bằng code tuần tự | Cache object lớn trong `ThreadLocal` (nhân với hàng triệu thread) |
+| | Gọi native/JNI kéo dài |
 
-**Trả lời phỏng vấn:** *"Virtual thread, final ở Java 21, là thread nhẹ do JVM quản lý, chạy M:N trên vài carrier thread. Khi chặn I/O, nó unmount: stack lưu ra heap, carrier đi chạy virtual thread khác, rồi mount lại sau, có thể trên carrier khác. Nhờ vậy giữ code chặn tuần tự mà vẫn có hàng triệu thread cho việc I/O-bound; nó không giúp CPU-bound và không giảm latency. Trên JDK 21–23, chặn trong `synchronized` gây pinning, JDK 24 đã sửa. Tôi không pool virtual thread mà giới hạn downstream bằng `Semaphore` hay connection pool."*
+### 9.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: bật virtual thread xong, lỗi lấy connection DB hàng loạt.** Triệu chứng: sau khi đặt `spring.threads.virtual.enabled=true` (Spring Boot 3.2 trở lên), log đầy `SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms`. Nguyên nhân: trước đây 200 thread của Tomcat vô tình đóng vai trò giới hạn số request đồng thời; giờ giới hạn đó biến mất, và hàng nghìn request cùng đổ xuống một pool chỉ có 10 connection.
+
+Cách sửa là đặt giới hạn có chủ đích: `Semaphore` quanh phần gọi DB, `spring.task.execution.simple.concurrency-limit` cho executor async, rate limit ở gateway; đồng thời chỉnh `connectionTimeout` và giám sát pool. Nút thắt đã chuyển xuống DB, và đó là điều bình thường; việc của bạn là quản lý nó chứ không phải ngạc nhiên vì nó.
+
+**Sự cố 2: pinning trên JDK 21.** Triệu chứng: throughput sụp khi tải cao. Thread dump (dùng `jcmd <pid> Thread.dump_to_file -format=json dump.json` để thấy được cả virtual thread) cho thấy mọi carrier `ForkJoinPool-1-worker-*` đều đang chở một virtual thread đứng yên trong một khối `synchronized` có I/O, thường nằm trong driver JDBC cũ hoặc code tự viết. Cách phát hiện: JFR event `jdk.VirtualThreadPinned` (mặc định ghi lại khi bị pin quá 20 ms), hoặc trên JDK 21–23 chạy với `-Djdk.tracePinnedThreads=full` để in stack mỗi lần bị pin. Cách sửa: thay `synchronized` quanh I/O bằng `ReentrantLock`, nâng cấp driver, hoặc lên JDK 24 trở lên.
+
+**Sự cố 3: ứng dụng chỉ có job `@Scheduled` tự thoát ngay sau khi khởi động.** Virtual thread luôn là daemon thread, mà JVM sẽ thoát khi không còn thread non-daemon nào. Nếu mọi việc đều chạy trên virtual thread, JVM không còn lý do để sống. Spring Boot 3.2 có `spring.main.keep-alive=true` cho đúng trường hợp này.
+
+### 9.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: Virtual thread có nhanh hơn platform thread không?**
+Không. Mỗi đoạn code chạy với tốc độ như nhau; chỉ có việc tạo và chuyển đổi virtual thread là rẻ hơn nhiều. Lợi ích là phục vụ được rất nhiều việc đang **chờ** cùng lúc. Với việc CPU-bound thì dùng pool cỡ số core.
+
+**Hỏi: `ThreadLocal` có dùng được với virtual thread không?**
+Có. Mỗi virtual thread có `ThreadLocal` riêng, nên MDC và `SecurityContext` vẫn hoạt động bình thường (mỗi request một thread). Nhưng đừng dùng `ThreadLocal` để cache object đắt như formatter hay buffer. Với pool, thread sống lâu nên cache có ích; với virtual thread, mỗi task là một thread mới nên cache vô dụng và tốn bộ nhớ nhân với số thread, có thể tới hàng triệu. `ScopedValue` (chính thức từ JDK 25) là phương án thay thế cho việc truyền context bất biến.
+
+**Hỏi: Vì sao `ReentrantLock` không gây pinning còn `synchronized` thì có (trên JDK 21–23)?**
+`ReentrantLock` chờ bằng `LockSupport.park()`, mà park của virtual thread chính là yield continuation (bước 2), nên nó unmount bình thường. Còn monitor của `synchronized` được HotSpot cài đặt bằng C++ và ghi owner là thread hệ điều hành; nếu gỡ virtual thread ra rồi gắn lên carrier khác, owner sẽ sai. JEP 491 sửa bằng cách cho monitor ghi nhận chính virtual thread làm owner.
+
+**Hỏi: Có nên đổi từ WebFlux sang Spring MVC + virtual thread?**
+Nếu team đang vật lộn với độ phức tạp của reactive và workload là I/O thông thường, virtual thread cho throughput tương đương với code đơn giản hơn nhiều. WebFlux vẫn có ưu thế với streaming, backpressure xuyên suốt từ đầu tới cuối, và các stack đã reactive hoàn toàn. Không cần bật virtual thread cho WebFlux vì vốn dĩ nó không chặn thread.
+
+**Hỏi: Muốn giới hạn tối đa 50 lời gọi đồng thời tới đối tác khi dùng virtual thread thì làm thế nào?**
+Dùng `Semaphore(50)`: gọi `acquire()` trước khi gọi đối tác, `release()` trong `finally`. Virtual thread chờ ở `acquire()` sẽ unmount, nên việc chờ rất rẻ. Không dùng kiểu "pool 50 virtual thread".
+
+### 9.6. Trả lời mẫu
+
+**Bản 30 giây.** *"Virtual thread, chính thức từ Java 21, là thread nhẹ do JVM quản lý, nhiều virtual thread chạy trên một số ít carrier thread. Khi nó chặn I/O, continuation của nó yield: stack được chép ra heap, carrier đi chạy virtual thread khác, rồi sau đó nó được gắn lại, có thể trên một carrier khác. Nhờ vậy tôi giữ được code chặn tuần tự mà vẫn có hàng triệu thread cho việc I/O-bound; nó không giúp gì cho việc CPU-bound và không giảm latency. Trên JDK 21–23, chặn bên trong `synchronized` gây pinning, JDK 24 đã sửa. Tôi không pool virtual thread mà giới hạn downstream bằng `Semaphore` hoặc connection pool."*
+
+**Bản 2 phút.** *"Mô hình mỗi request một thread bị giới hạn bởi số platform thread: 200 thread, mỗi request 200 ms mà phần lớn là chờ DB, thì trần khoảng 1.000 request/giây trong khi CPU còn rảnh. Virtual thread là một `Thread` thật nhưng chạy bằng continuation trên một ForkJoinPool riêng có cỡ bằng số core.*
+
+*Các API chặn của JDK đều dẫn tới park, và park của virtual thread chính là `Continuation.yield`: các frame được chép ra heap, carrier được giải phóng; khi poller báo socket sẵn sàng, virtual thread được xếp lại hàng đợi và gắn lên một carrier bất kỳ. Nếu không yield được, ví dụ chặn trong `synchronized` trên JDK 21–23 hoặc trong code native, thì virtual thread ngủ luôn trên carrier. Đó là pinning, và chỉ cần số thread bị pin bằng số core là ứng dụng treo. Tôi phát hiện nó bằng JFR event `jdk.VirtualThreadPinned` và sửa bằng `ReentrantLock` hoặc lên JDK 24.*
+
+*Khi bật trong Spring Boot 3.2 trở lên, nút thắt chuyển xuống DB, nên tôi chủ động giới hạn bằng `Semaphore` và theo dõi Hikari. Tôi không pool virtual thread và không cache object đắt trong `ThreadLocal`."*
 
 ▶ Chạy thử: [`virtualthreads/VirtualThreadsDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/virtualthreads/VirtualThreadsDemo.java) — 10.000 tác vụ chặn: pool 200 platform thread mất khoảng 6 giây, virtual thread dưới 1 giây; thử thay `sleep` bằng vòng lặp CPU để thấy ưu thế biến mất.
 
-📖 Chi tiết: [Phần 5 của file 3.4](../03-concurrency/04-concurrent-collections-virtual-threads.md#phần-5-virtual-threads-project-loom-java-21)
+📖 Bản full: [Phần 5 của file 3.4](../03-concurrency/04-concurrent-collections-virtual-threads.md#phần-5-virtual-threads-project-loom-java-21)
 
 ---
 
-## 14. ThreadLocal và memory leak trong thread pool
+## 10. ThreadLocal và memory leak trong thread pool
 
-**Vấn đề.** Một request đi qua controller, service, repository, logger, và ở tầng nào cũng cần biết "user hiện tại", "traceId". Truyền qua tham số mọi method thì rườm rà. Trong mô hình servlet, một request chạy trọn trên một thread, nên ta gắn context vào thread: `ThreadLocal<T>` là biến mà **mỗi thread thấy một giá trị riêng**. Spring dùng nó rất nhiều: `SecurityContextHolder`, `TransactionSynchronizationManager` (lý do `@Transactional` không lan sang thread khác), `MDC` của logging.
+**Interviewer muốn kiểm tra gì.** Câu mở thường là *"`ThreadLocal` hoạt động thế nào? Vì sao nó gây memory leak?"*. Ba tầng câu trả lời:
 
-**Cơ chế.** Dữ liệu không nằm trong `ThreadLocal`, mà nằm trong **`ThreadLocalMap` của từng object `Thread`**; `ThreadLocal` chỉ đóng vai trò **key**. Key là **weak reference** (không ngăn GC thu hồi `ThreadLocal`), còn **value là strong reference**: nó sống tới khi thread chết, hoặc bạn tự `remove()`.
+- Tầng "dùng được": biết phải gọi `remove()`.
+- Tầng "hiểu cơ chế": biết dữ liệu nằm trong `ThreadLocalMap` của từng `Thread`, key là weak reference còn value là strong reference.
+- Tầng "production": biết hậu quả tệ nhất không phải tốn bộ nhớ mà là **rò dữ liệu giữa các request**, và biết context không tự đi theo sang `@Async`.
 
-**Vì sao leak trong thread pool?** Thread của pool (Tomcat khoảng 200 thread) sống bằng tuổi thọ ứng dụng, nên value không `remove()` cũng sống mãi. Thêm nữa, `ThreadLocal` thường khai báo `static` nên key luôn được class giữ, cơ chế weak key không giúp gì. Hậu quả tệ nhất **không phải bộ nhớ mà là bảo mật**:
+### 10.1. Bài toán cụ thể
 
-```
- Thread "http-nio-8080-exec-7" (tái sử dụng)
- Request 1 (admin):  UserContext.set("admin"), exception → bỏ qua dòng clear()
- Request 2 (ẩn danh): không set gì, UserContext.get() → "admin"   ← lộ quyền admin!
-```
+Hệ thống giao dịch cần biết "user hiện tại" ở mọi tầng: controller, service, audit log. Thay vì truyền tham số qua mọi method, team viết một class `UserContext` dùng `static ThreadLocal<String>`: filter gọi `set` để gán user khi request vào, và cuối method thì gọi `clear()`. Một ngày nọ, một khách hàng chưa đăng nhập lại xem được danh mục của tài khoản admin. Trong log không có lỗi nào.
 
-Khi redeploy trên Tomcat, value còn giữ ClassLoader của webapp cũ, sau vài lần redeploy là `OutOfMemoryError: Metaspace`. Mẫu bắt buộc: **`remove()` trong `finally`** ngay tại nơi đã `set`.
+### 10.2. Bên trong hoạt động thế nào — đi từng bước
+
+Để hiểu vì sao dữ liệu của admin "lọt" sang request khác, ta cần biết dữ liệu của `ThreadLocal` thật ra được cất ở đâu và ai giữ nó sống.
+
+**Bước 1: dữ liệu không nằm trong `ThreadLocal`, mà nằm trong `Thread`.** Nhiều người tưởng bên trong `ThreadLocal` là một `Map<Thread, Value>`. Thực tế thì ngược lại: mỗi object `Thread` có một field tên `threadLocals`, kiểu `ThreadLocal.ThreadLocalMap`, và object `ThreadLocal` chỉ đóng vai **key** để tra trong map đó. Mã nguồn thật (JDK, `ThreadLocal.get` và `ThreadLocal.set`; bản JDK 26 tách thêm tham số `Thread t` để hỗ trợ carrier thread, logic giống JDK 21):
 
 ```java
-try {
-    UserContext.set(extractUser(req));
-    chain.doFilter(req, res);
-} finally {
-    UserContext.clear();   // ThreadLocal.remove(), chạy cả khi có exception
-    MDC.clear();
+private T get(Thread t) {                       // t = Thread.currentThread()
+    ThreadLocalMap map = getMap(t);             // = t.threadLocals
+    if (map != null) {
+        ThreadLocalMap.Entry e = map.getEntry(this);   // dùng CHÍNH object ThreadLocal làm key
+        if (e != null) {
+            @SuppressWarnings("unchecked")
+            T result = (T) e.value;
+            return result;
+        }
+    }
+    return setInitialValue(t);                  // chưa có → initialValue() (mặc định null)
+}
+
+private void set(Thread t, T value) {
+    ThreadLocalMap map = getMap(t);
+    if (map != null) {
+        map.set(this, value);
+    } else {
+        createMap(t, value);
+    }
 }
 ```
 
-**Với code bất đồng bộ:** `@Async`, `CompletableFuture.supplyAsync` chạy trên thread khác nên **không có** context của thread gọi (mất SecurityContext, mất traceId). Phải chủ động copy bằng Spring `TaskDecorator` hoặc context propagation của Micrometer. Đừng dùng `InheritableThreadLocal` với pool: worker được tạo một lần và giữ giá trị của task đã kích hoạt việc tạo nó, các task sau nhận nhầm context.
+Đọc `get` theo từng bước: lấy map của thread hiện tại (`t.threadLocals`); nếu có map thì tra với key là `this`, tức chính object `ThreadLocal` đang được gọi; tìm thấy thì trả value, không thấy thì khởi tạo giá trị ban đầu (mặc định `null`). `set` cũng vậy: lấy map của thread hiện tại, chưa có thì tạo, rồi ghi cặp (`this`, value) vào.
 
-**Trả lời phỏng vấn:** *"Dữ liệu của `ThreadLocal` nằm trong `ThreadLocalMap` của từng thread, `ThreadLocal` chỉ là key; key là weak reference nhưng value là strong reference. Trong thread pool thread sống mãi nên value sống mãi, và `ThreadLocal` thường là static nên weak key vô dụng. Hậu quả tệ nhất là request sau đọc được dữ liệu của request trước, nên tôi luôn `remove()` trong `finally`. Context cũng không đi theo sang `@Async` hay `CompletableFuture`; phải truyền bằng `TaskDecorator`, không dùng `InheritableThreadLocal` với pool."*
+Hệ quả quan trọng: mỗi thread chỉ chạm vào map của chính nó, nên không cần lock. Bên trong, `ThreadLocalMap` là một bảng băm kiểu **open addressing**: khi ô cần ghi đã bị chiếm thì thử ô kế tiếp, thay vì nối danh sách như `HashMap`.
+
+**Bước 2: key là weak reference, value là strong reference.** Mỗi ô trong map là một `Entry`. Mã nguồn thật (JDK, `ThreadLocal.ThreadLocalMap.Entry`):
+
+```java
+static class Entry extends WeakReference<ThreadLocal<?>> {
+    /** The value associated with this ThreadLocal. */
+    Object value;                               // STRONG reference
+
+    Entry(ThreadLocal<?> k, Object v) {
+        super(k);                               // key: WEAK reference tới ThreadLocal
+        value = v;
+    }
+}
+```
+
+Trước hết cần phân biệt hai loại reference. Một **strong reference** là reference thông thường: chừng nào còn nó, GC không được thu hồi object. Một **weak reference** thì không giữ object sống: nếu ngoài nó ra không còn strong reference nào khác, GC được phép thu hồi object và weak reference trở thành `null`.
+
+Ở đây `Entry` kế thừa `WeakReference<ThreadLocal<?>>`, nên **key** (object `ThreadLocal`) được giữ bằng weak reference qua `super(k)`. Còn **value** được giữ bằng một field thường, tức strong reference. Vẽ lại chuỗi ai giữ ai trong bài toán 10.1:
+
+```
+ Thread "http-nio-8080-exec-7"  (sống bằng tuổi thọ ứng dụng)
+  └── threadLocals : ThreadLocalMap
+         └── Entry[] table
+               Entry ── key   ··(weak)··▶ UserContext.CURRENT (ThreadLocal, giữ bởi field static)
+                     └─ value ──(strong)──▶ "admin"
+```
+
+Ý nghĩa của weak key: nếu ngoài map ra không ai giữ object `ThreadLocal` nữa, GC thu hồi nó và key của entry thành `null`. Entry như vậy gọi là **stale entry** (entry ôi). Nhưng value vẫn còn đó, được entry giữ bằng strong reference, cho tới khi xảy ra một trong ba việc: thread chết; map tình cờ dọn stale entry trong một lần `get/set/remove` sau đó; hoặc bạn gọi `remove()`.
+
+**Bước 3: tái hiện sự cố ở 10.1 từng bước.** Theo dõi thread `exec-7` của Tomcat qua hai request:
+
+| Bước | Request | Hành động trên thread `exec-7` | Giá trị trong map | Giải thích |
+|---|---|---|---|---|
+| 1 | R1 (admin) | `UserContext.set("admin")` | `"admin"` | |
+| 2 | R1 | Service ném exception | `"admin"` | Dòng `clear()` ở cuối method bị bỏ qua. |
+| 3 | R1 | Tomcat trả 500, thread về pool | `"admin"` | Thread không chết nên map không chết. |
+| 4 | R2 (chưa đăng nhập) | Filter xác thực thất bại, **không gọi `set`** | `"admin"` | |
+| 5 | R2 | `UserContext.get()` | → `"admin"` | Lộ quyền admin. |
+
+Mấu chốt ở bước 3: thread của pool không chết sau mỗi request, nên map của nó, và giá trị `"admin"` trong đó, sống sang request tiếp theo. Ở bước 4, request ẩn danh không ghi đè gì, nên ở bước 5 nó đọc được giá trị cũ.
+
+**Bước 4: vì sao weak key không cứu được tình huống này?** Weak key chỉ giúp khi object `ThreadLocal` không còn ai giữ. Nhưng `ThreadLocal` thường được khai báo `static final`, nên class luôn giữ strong reference tới nó. Kết quả là key không bao giờ bị GC, entry không bao giờ thành stale, và cơ chế tự dọn không bao giờ được kích hoạt.
+
+Còn một hậu quả về bộ nhớ khi redeploy webapp trên Tomcat. Value là object thuộc class do **ClassLoader** của webapp nạp. Thread của container (sống qua các lần redeploy) giữ value; value giữ class của nó; class giữ ClassLoader đã nạp nó; ClassLoader giữ toàn bộ class và biến static của phiên bản ứng dụng cũ. Vậy là cả phiên bản cũ không được GC dọn. Sau vài lần redeploy sẽ ra `OutOfMemoryError: Metaspace`. Tomcat có cảnh báo riêng cho tình huống này: "created a ThreadLocal ... but failed to remove it".
+
+**Cách sửa bắt buộc:** gọi `remove()` trong `finally`, ngay tại chỗ đã `set`, để dọn dẹp chạy bất kể có exception hay không:
+
+```java
+public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain)
+        throws IOException, ServletException {
+    try {
+        UserContext.set(extractUser(req));
+        MDC.put("traceId", traceIdOf(req));
+        chain.doFilter(req, res);
+    } finally {
+        UserContext.clear();         // ThreadLocal.remove(), chạy cả khi có exception
+        MDC.clear();
+    }
+}
+```
+
+### 10.3. Vì sao thiết kế như vậy — trade-off
+
+- **Vì sao map nằm trong `Thread`?** Nếu là một `Map<Thread, Value>` toàn cục thì mọi truy cập đều phải đồng bộ, và thread đã chết vẫn bị map giữ lại. Đặt map trong `Thread` thì truy cập không cần lock, và khi thread chết, toàn bộ map chết theo. Cái giá là thread sống lâu (như thread của pool) sẽ giữ value lâu.
+- **Vì sao key weak mà value strong?** Key weak để khi code không còn dùng một `ThreadLocal` nữa (object bị bỏ), entry có thể được nhận ra là rác và dọn dần. Value thì không thể weak, vì khi đó GC có thể thu hồi value trong lúc `ThreadLocal` vẫn đang được dùng, và `get()` trả về `null` một cách bất ngờ. Cái giá là value sống cho tới khi có người dọn, nên trách nhiệm gọi `remove()` thuộc về bạn.
+- **`ThreadLocal` hay truyền tham số?** `ThreadLocal` tiện cho context xuyên qua nhiều tầng (security, transaction, traceId). Nhưng thực chất nó là một "biến toàn cục ẩn": khó test, dễ rò, và gắn chặt với giả định "một request chạy trên một thread". Giả định này gãy ngay khi có `@Async`, `CompletableFuture` hay reactive.
+
+### 10.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
+
+**Sự cố 1: rò dữ liệu giữa các request.** Triệu chứng: thỉnh thoảng người dùng thấy dữ liệu của người khác, không tái hiện được, và thường xuất hiện ngay sau một lỗi 500. Chẩn đoán: tìm mọi chỗ gọi `ThreadLocal.set` và kiểm tra xem có `remove()` trong `finally` không; thêm log giá trị context ở đầu request (trước khi `set`) để bắt trường hợp đã có giá trị sẵn từ request trước. Cách sửa: dùng `try/finally` ở filter hoặc interceptor. Nếu dùng `HandlerInterceptor`, hãy dọn trong `afterCompletion` (luôn chạy), không dọn ở `postHandle` (không chạy khi có exception).
+
+**Sự cố 2: mất context trong `@Async`.** Triệu chứng: method `@Async` gửi email xác nhận lệnh ghi log không có `traceId`, `SecurityContextHolder.getContext().getAuthentication()` trả về `null`, và method không tham gia transaction của người gọi. Nguyên nhân: task chạy trên một thread khác, mà `ThreadLocal` thì gắn với thread cũ. Cách sửa: cấu hình một `TaskDecorator` cho `ThreadPoolTaskExecutor` để chụp context ở thread gọi rồi set/clear nó ở thread chạy; hoặc dùng context propagation của Micrometer; riêng Spring Security có sẵn `DelegatingSecurityContextExecutor`.
+
+**Sự cố 3: Metaspace OOM sau nhiều lần redeploy.** Triệu chứng: mỗi lần redeploy WAR trên Tomcat, Metaspace tăng mà không giảm, và log Tomcat có cảnh báo "failed to remove it ... memory leak". Cách phát hiện: lấy heap dump, tìm các `WebappClassLoader` cũ và xem đường đi từ chúng tới GC root, sẽ thấy đi qua `Thread.threadLocals`. Cách sửa: `remove()` đúng chỗ. Với Spring Boot fat jar, mỗi JVM chạy một ứng dụng và không redeploy nóng, nên vấn đề này ít gặp.
+
+### 10.5. Chuỗi follow-up interviewer hay hỏi tiếp
+
+**Hỏi: Leak là vì key là strong reference, đúng không?**
+Ngược lại: key là weak, value mới là strong. Leak xảy ra vì value sống theo thread, mà thread của pool thì sống mãi. Thêm nữa, với `static ThreadLocal`, key không bao giờ bị GC, nên cơ chế dọn stale entry cũng không giúp được gì.
+
+**Hỏi: `InheritableThreadLocal` có giải quyết được việc truyền context sang thread pool không?**
+Không. Nó chỉ sao chép giá trị từ thread cha sang thread con **tại thời điểm tạo thread con**. Worker của pool chỉ được tạo một lần, mang theo context của đúng cái task đã kích hoạt việc tạo nó, rồi mọi task sau chạy trên worker đó đều nhận nhầm context cũ này. Với pool, phải truyền context theo **task** (bằng decorator), không phải theo thread.
+
+**Hỏi: `remove()` khác `set(null)` thế nào?**
+`set(null)` vẫn giữ entry trong map, chỉ là value bằng null, và key vẫn chiếm chỗ. `remove()` xóa hẳn entry, và còn dọn các stale entry ở gần đó. Luôn dùng `remove()`.
+
+**Hỏi: `SecurityContextHolder` và `@Transactional` liên quan gì tới `ThreadLocal`?**
+`SecurityContextHolder` mặc định dùng chiến lược `MODE_THREADLOCAL`, tức lưu thông tin đăng nhập trong `ThreadLocal`. `TransactionSynchronizationManager` lưu connection và trạng thái transaction hiện tại cũng trong `ThreadLocal`. Đó là lý do transaction không lan sang thread khác, và method `@Async` chạy bên ngoài transaction của người gọi.
+
+**Hỏi: Có gì thay được `ThreadLocal` khi dùng virtual thread?**
+`ScopedValue` (preview ở Java 21, chính thức từ JDK 25). Giá trị của nó bất biến và gắn với một phạm vi thực thi, ví dụ `ScopedValue.where(USER, u).run(...)`. Ra khỏi phạm vi đó thì giá trị tự hết hiệu lực, nên không thể rò. Nó cũng được chia sẻ rất rẻ cho các thread con trong structured concurrency.
+
+### 10.6. Trả lời mẫu
+
+**Bản 30 giây.** *"Dữ liệu của `ThreadLocal` nằm trong `ThreadLocalMap` của từng `Thread`; bản thân `ThreadLocal` chỉ là key. Key được giữ bằng weak reference nhưng value thì bằng strong reference. Trong thread pool, thread sống mãi nên value sống mãi, và vì `ThreadLocal` thường là static nên weak key cũng vô dụng. Hậu quả tệ nhất là request sau đọc được dữ liệu của request trước, nên tôi luôn `remove()` trong `finally`. Context cũng không tự đi theo sang `@Async`, phải truyền bằng `TaskDecorator`."*
+
+**Bản 2 phút.** *"`get()` lấy `Thread.currentThread().threadLocals` rồi dùng chính object `ThreadLocal` làm key để tra trong một bảng băm riêng của thread đó, nên không cần lock. `Entry` kế thừa `WeakReference<ThreadLocal>` còn value là một field thường. Thiết kế này nhằm để khi thread chết thì map chết theo, và khi một `ThreadLocal` bị bỏ thì entry của nó dần được dọn.*
+
+*Nhưng Tomcat có 200 thread sống suốt đời ứng dụng, và `ThreadLocal` thường là static nên key không bao giờ bị GC: value nằm đó cho tới khi có ai gọi `remove`. Kịch bản thật: request của admin `set` user rồi ném exception, bỏ qua lệnh `clear`; request ẩn danh sau đó chạy trên cùng thread, không `set` gì, và `get` ra admin. Khi redeploy WAR, value còn giữ ClassLoader cũ, gây Metaspace OOM.*
+
+*Vì vậy tôi luôn set và remove trong cùng một `try/finally` ở filter hoặc trong `afterCompletion`, không dùng `InheritableThreadLocal` với pool, và truyền context sang `@Async` bằng `TaskDecorator`."*
 
 ▶ Chạy thử: [`threadlocal/ThreadLocalLeakDemo.java`](../03-concurrency/examples/src/main/java/com/tutorial/concurrency/threadlocal/ThreadLocalLeakDemo.java) — quên `remove()` trong pool, request ẩn danh thấy tài khoản của request trước.
 
-📖 Chi tiết: [Phần 8 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-8-threadlocal-và-memory-leak-trong-thread-pool)
+📖 Bản full: [Phần 8 của file 3.1](../03-concurrency/01-thread-co-ban-va-dong-bo.md#phần-8-threadlocal-và-memory-leak-trong-thread-pool)
 
 ---
 
-## Câu hỏi phỏng vấn hay gặp nhất
+## Các câu hỏi nhanh
 
-**Q1. `synchronized` đảm bảo điều gì?**
-<details><summary>Đáp án</summary>
+**1. `Runnable` khác `Callable` thế nào? Vì sao nên giao task cho `ExecutorService` thay vì `extends Thread`?**
+`Runnable.run()` không trả kết quả và không được ném checked exception; `Callable<V>.call()` trả về `V` và được ném `Exception`. Giao task cho `ExecutorService` có ba lợi ích. Một là tách "công việc" khỏi "cách chạy nó": hôm nay chạy trên pool, mai đổi sang virtual thread mà không phải sửa logic. Hai là không chiếm mất suất kế thừa duy nhất của class (Java chỉ cho `extends` một class). Ba là tái sử dụng thread, vì platform thread rất đắt: mỗi cái có stack native khoảng 1 MB và phải nhờ hệ điều hành tạo ra.
 
-Hai điều: mutual exclusion (một thread trong critical section tại một thời điểm) và visibility (thay đổi trước khi nhả lock được thread lấy cùng lock sau đó nhìn thấy). Nhiều người chỉ nói vế đầu. Vế thứ hai giải thích vì sao getter cũng phải đồng bộ. Lock còn reentrant, nên method synchronized gọi method synchronized khác trên cùng object không tự deadlock.
+**2. `start()` khác `run()` thế nào?**
+`start()` yêu cầu JVM tạo một thread mới; thread mới đó gọi `run()`, còn thread hiện tại đi tiếp ngay lập tức. Gọi `run()` trực tiếp chỉ là gọi một method bình thường trên thread hiện tại, không có gì chạy song song cả. Gọi `start()` lần thứ hai trên cùng một object sẽ ném `IllegalThreadStateException`.
 
-</details>
+**3. Sáu trạng thái của thread là gì? Thread đang chờ đọc socket ở trạng thái nào?**
+Sáu trạng thái là `NEW`, `RUNNABLE`, `BLOCKED`, `WAITING`, `TIMED_WAITING`, `TERMINATED`. `BLOCKED` chỉ dành cho thread chờ vào `synchronized`; thread chờ `ReentrantLock` là `WAITING` vì nó dùng `park`. Thread đang đọc socket lại là `RUNNABLE`, vì từ góc nhìn của JVM nó đang ở trong một lời gọi native. Điều này quan trọng khi đọc thread dump: 200 thread `RUNNABLE` cùng dừng ở `socketRead` nghĩa là chúng đang chờ downstream, chứ không phải CPU đang bận.
 
-**Q2. Static synchronized method và instance synchronized method có chặn nhau không?**
-<details><summary>Đáp án</summary>
+**4. Interrupt hoạt động thế nào? Xử lý `InterruptedException` ra sao?**
+Interrupt là cơ chế hủy **hợp tác**: `t.interrupt()` chỉ bật một cờ trên thread `t`, còn `t` tự quyết định khi nào dừng. Nếu `t` đang chặn ở `sleep`, `wait`, `join`, `BlockingQueue.take`... thì nó bị đánh thức bằng `InterruptedException`, và **cờ bị xóa** ngay lúc exception được ném. Vì cờ đã bị xóa, exception là dấu vết duy nhất còn lại, nên bạn chỉ có hai lựa chọn đúng: ném tiếp nó, hoặc gọi `Thread.currentThread().interrupt()` để bật lại cờ rồi thoát. Nuốt im lặng (chỉ `e.printStackTrace()`) sẽ làm `shutdownNow()` không tắt được task. Còn `Thread.stop()` bị loại bỏ vì nó dừng thread ở một điểm bất kỳ và để state dở dang; từ Java 20 nó ném `UnsupportedOperationException`.
 
-Không. Instance method khóa trên `this`, static method khóa trên object `Class`, đó là hai lock khác nhau. Hệ quả: nếu cả hai cùng sửa một field static thì vẫn có race condition dù cả hai đều có `synchronized`.
+**5. Daemon thread là gì?**
+Là thread mà JVM không chờ khi thoát: JVM kết thúc ngay khi mọi thread non-daemon kết thúc, lúc đó các daemon thread bị dừng đột ngột và khối `finally` của chúng không được đảm bảo chạy. Vì thế đừng dùng daemon thread để ghi dữ liệu. Thread của `Executors.newFixedThreadPool` là non-daemon, nên quên gọi `shutdown()` thì chương trình không thoát. Virtual thread thì luôn là daemon.
 
-</details>
+**6. `CountDownLatch` khác `CyclicBarrier` thế nào?**
+`CountDownLatch(N)` là một bộ đếm lùi chỉ dùng được một lần. Thread gọi `countDown()` không bị chặn; thread gọi `await()` chờ tới khi bộ đếm về 0. Nó dùng để chờ N sự kiện (ví dụ chờ 3 service con khởi động xong), hoặc làm "cổng xuất phát" cho nhiều thread trong test. Luôn gọi `countDown()` trong `finally` và `await` có timeout. Còn `CyclicBarrier(N)` là N thread **chờ lẫn nhau** tại một điểm hẹn; khi đủ N thread thì tất cả cùng đi tiếp, barrier tự reset để dùng cho vòng sau, và có thể chạy một "barrier action" mỗi khi đủ người.
 
-**Q3. `sleep()` và `wait()` khác nhau thế nào?**
-<details><summary>Đáp án</summary>
+**7. `Semaphore` dùng khi nào? Có bẫy gì?**
+Dùng để giới hạn số truy cập đồng thời vào một tài nguyên, ví dụ API đối tác chỉ cho 10 kết nối cùng lúc: `tryAcquire(500, MILLISECONDS)` rồi `try { call(); } finally { release(); }`. Bẫy nằm ở chỗ semaphore **không có owner**: thread nào cũng `release` được, kể cả thread chưa từng `acquire`. Vì vậy một lần `release` thừa (ví dụ vẫn `release` khi `acquire` đã thất bại) làm số permit tăng vượt con số ban đầu, và giới hạn của bạn âm thầm bị nới ra. Đây cũng là công cụ giới hạn downstream khi dùng virtual thread.
 
-`sleep()` là static method của `Thread`, không cần giữ lock và **không nhả** lock đang giữ. `wait()` là method của `Object`, phải giữ monitor của object đó và **nhả** nó trong lúc chờ, thức dậy khi được `notify` (hoặc interrupt, timeout, spurious wakeup) rồi phải giành lại monitor. Điểm cộng: nhắc `wait()` luôn đặt trong vòng `while`.
+**8. `BlockingQueue` có những method nào và khác nhau ra sao?**
+Có bốn nhóm, khác nhau ở cách phản ứng khi không làm được ngay (queue đầy khi thêm, rỗng khi lấy): ném exception (`add`, `remove`); trả về giá trị đặc biệt (`offer` trả `false`, `poll` trả `null`); chặn chờ (`put`, `take`); chặn có thời hạn (`offer(e, timeout)`, `poll(timeout)`). Về các cài đặt: `ArrayBlockingQueue` có giới hạn và dùng một lock; `LinkedBlockingQueue` mặc định gần như vô hạn và dùng hai lock tách riêng cho đầu ghi và đầu đọc; `SynchronousQueue` không có sức chứa, mỗi `put` phải chờ một `take`. Để dừng consumer một cách gọn gàng, dùng "poison pill" (một phần tử đặc biệt báo hiệu kết thúc) hoặc interrupt.
 
-</details>
+**9. `CopyOnWriteArrayList` dùng khi nào?**
+Mỗi lần ghi, nó chép toàn bộ mảng sang một mảng mới, sửa trên mảng mới rồi đổi reference (volatile) sang mảng đó. Nhờ vậy đọc và duyệt không cần khóa, và iterator duyệt trên một ảnh chụp cố định nên không bao giờ ném `ConcurrentModificationException`. Nó hợp với danh sách đọc rất nhiều, ghi rất ít, như danh sách listener. Ghi nhiều thì cực kỳ tốn kém, vì mỗi lần ghi tốn `O(n)` cả bộ nhớ lẫn thời gian.
 
-**Q4. Thread đang chờ `ReentrantLock` và thread đang đọc socket có trạng thái gì?**
-<details><summary>Đáp án</summary>
+**10. `@Async` trong Spring có những bẫy gì?**
+`@Async` hoạt động qua proxy, nên gọi từ chính class đó (`this.sendEmail()`) sẽ không đi qua proxy và chạy đồng bộ. Method phải là `public` và bean phải do Spring quản lý. Exception từ một method `void` không quay về caller, nên cần cấu hình `AsyncUncaughtExceptionHandler`. Task chạy trên thread khác nên mất các context lưu trong `ThreadLocal` (security, MDC, transaction). Cuối cùng, hãy khai báo một executor riêng có giới hạn thay vì phụ thuộc vào executor mặc định.
 
-Chờ `ReentrantLock` là `WAITING` (hoặc `TIMED_WAITING` với `tryLock` có timeout), vì bên trong dùng `LockSupport.park()`; `BLOCKED` chỉ dành cho chờ vào `synchronized`. Thread đọc socket là `RUNNABLE`, vì nó đang trong lời gọi native. Điều này quan trọng khi đọc thread dump: nhiều thread `RUNNABLE` ở `socketRead0` nghĩa là đang chờ downstream, không phải CPU bận.
+**11. Vì sao exception trong task gửi bằng `submit` "biến mất"?**
+`submit` bọc task thành `FutureTask`, và `FutureTask.run` bắt mọi `Throwable` rồi lưu vào kết quả. Nó chỉ ném lại (bọc trong `ExecutionException`) khi có người gọi `get()`. Không ai gọi `get()` thì không có dòng log nào. Với `execute` thì khác: exception thoát ra khỏi worker, được `UncaughtExceptionHandler` in ra, và worker đó chết rồi được thay bằng worker mới. Cách phòng: luôn xử lý kết quả của `Future`, bọc thân task bằng `try/catch` có log, hoặc override `afterExecute`.
 
-</details>
+**12. `ForkJoinPool` và work stealing là gì?**
+Trong `ForkJoinPool`, mỗi worker có một hàng đợi hai đầu (deque) riêng. Worker tự đẩy và lấy task con ở một đầu theo kiểu LIFO, để tận dụng dữ liệu còn nóng trong cache. Worker nào rảnh thì "ăn trộm" task từ đầu kia của deque worker khác theo kiểu FIFO; task ở đầu này thường là task lớn, nên trộm một lần được nhiều việc. Mô hình này hợp với bài toán chia để trị (`RecursiveTask`) và parallel stream. Common pool có số thread khoảng số CPU trừ một và dùng chung toàn JVM, nên đừng đặt việc chặn I/O vào đó.
 
-**Q5. Xử lý `InterruptedException` thế nào cho đúng?**
-<details><summary>Đáp án</summary>
+**13. Safe publication là gì? Kể vài cách.**
+Là cách đưa một object sang thread khác sao cho thread đó chắc chắn thấy object ở trạng thái đã khởi tạo đầy đủ, không phải dở dang như ví dụ DCL ở Phần 2. Các cách: khởi tạo trong static initializer; gán vào field `volatile` hoặc `AtomicReference`; gán vào field `final` của một object đã khởi tạo đúng; gán trong khối được bảo vệ bởi một lock mà bên đọc cũng dùng; đưa qua concurrent collection hoặc `BlockingQueue`. Riêng object immutable (mọi field là `final`, không rò `this` trong constructor) thì an toàn ngay cả khi được publish qua data race.
 
-Ném tiếp nếu method được phép khai báo `throws`; nếu không thì gọi `Thread.currentThread().interrupt()` để khôi phục cờ rồi thoát. Lý do: khi exception được ném, cờ interrupt đã bị xóa, nuốt exception là xóa luôn yêu cầu dừng, khiến `shutdownNow()` không tắt được task.
-
-</details>
-
-**Q6. Vì sao `volatile int count; count++` không thread-safe?**
-<details><summary>Đáp án</summary>
-
-Vì `count++` là ba bước đọc, cộng, ghi; `volatile` chỉ đảm bảo mỗi lần đọc/ghi đơn lẻ được nhìn thấy và có thứ tự, không ngăn thread khác chen vào giữa lần đọc và lần ghi. Sửa bằng `AtomicInteger.incrementAndGet()`, `LongAdder` hoặc `synchronized`.
-
-</details>
-
-**Q7. Happens-before là gì? Kể vài quy tắc.**
-<details><summary>Đáp án</summary>
-
-Là quan hệ trong JMM: nếu A happens-before B thì B thấy mọi kết quả của A. Nó không phải thứ tự thời gian thật. Các quy tắc: program order trong một thread, unlock monitor trước lần lock sau, ghi volatile trước lần đọc sau, `start()` trước mọi việc trong thread, mọi việc trong thread trước `join()` trả về, và transitivity. Điểm cộng: nhắc DRF-SC, chương trình không có data race thì chạy như tuần tự nhất quán.
-
-</details>
-
-**Q8. Giải thích vì sao double-checked locking cần `volatile`.**
-<details><summary>Đáp án</summary>
-
-`new Singleton()` gồm cấp phát, chạy constructor, gán reference, và JIT/CPU có thể gán reference trước khi constructor xong. Thread khác ở lần check đầu không lấy lock nên không có happens-before, có thể thấy reference khác null nhưng object dở dang. `volatile` tạo happens-before và cấm reorder đó (đúng từ Java 5). Điểm cộng: đề xuất holder idiom hoặc enum thay thế.
-
-</details>
-
-**Q9. `synchronized` vs `ReentrantLock`, chọn cái nào?**
-<details><summary>Đáp án</summary>
-
-Mặc định chọn `synchronized` vì đơn giản và không thể quên unlock; hiệu năng hai bên tương đương ở JDK hiện đại. Chọn `ReentrantLock` khi cần `tryLock` có timeout, `lockInterruptibly`, fairness hoặc nhiều `Condition`. Khi dùng phải `lock()` ngoài `try` và `unlock()` trong `finally`.
-
-</details>
-
-**Q10. `LongAdder` khác `AtomicLong` thế nào? Khi nào dùng?**
-<details><summary>Đáp án</summary>
-
-`AtomicLong` dùng một ô nhớ, tranh chấp cao thì CAS thất bại và retry liên tục. `LongAdder` chia ra nhiều cell, mỗi thread cộng vào cell riêng, `sum()` cộng lại. Dùng `LongAdder` cho counter metrics ghi nhiều đọc ít; dùng `AtomicLong` khi cần giá trị chính xác ngay hoặc sinh ID, vì `LongAdder` không có `incrementAndGet` và `sum()` không phải snapshot nguyên tử.
-
-</details>
-
-**Q11. Deadlock là gì? Thiết kế chuyển tiền giữa hai tài khoản không deadlock.**
-<details><summary>Đáp án</summary>
-
-Deadlock là các thread giữ lock và chờ lock của nhau thành vòng, cần đủ 4 điều kiện Coffman. Chuyển tiền: luôn khóa tài khoản có id nhỏ trước (lock ordering), nên hai giao dịch ngược chiều cùng khóa theo một thứ tự, không thể có vòng. Phương án khác là `tryLock` có timeout kèm random backoff. Phát hiện bằng `jstack` hoặc `ThreadMXBean.findDeadlockedThreads()`; JVM không tự phá deadlock.
-
-</details>
-
-**Q12. Khi submit một task, `ThreadPoolExecutor` xử lý ra sao?**
-<details><summary>Đáp án</summary>
-
-Chưa đủ core thì tạo thread mới; đủ core thì đưa vào queue; queue đầy thì tạo thêm thread tới max; đạt max thì gọi reject handler. Điểm phản trực giác: xếp hàng trước, tăng thread sau, nên với queue không giới hạn thì pool không bao giờ vượt core và `maximumPoolSize` vô nghĩa.
-
-</details>
-
-**Q13. Vì sao không nên dùng `Executors.newFixedThreadPool` và `newCachedThreadPool` trong production?**
-<details><summary>Đáp án</summary>
-
-`newFixedThreadPool` dùng `LinkedBlockingQueue` không giới hạn: downstream chậm thì task dồn tới OOM mà không có tín hiệu reject. `newCachedThreadPool` có max bằng `Integer.MAX_VALUE`: tải đột biến tạo hàng nghìn thread. Nên tạo `ThreadPoolExecutor` tường minh với queue có giới hạn, reject policy, thread factory đặt tên. Điểm cộng: kể ca thực tế "OOM, heap dump có hàng triệu `FutureTask`" chính là triệu chứng của queue không giới hạn.
-
-</details>
-
-**Q14. `CallerRunsPolicy` hoạt động thế nào và vì sao hay được chọn?**
-<details><summary>Đáp án</summary>
-
-Khi pool quá tải, thread gọi `submit` tự chạy task đó. Trong lúc bận chạy, nó không submit thêm được, nên tốc độ đổ việc tự giảm: đó là backpressure tự nhiên, thay vì mất task hay OOM. Cần lưu ý nếu caller là thread HTTP của Tomcat thì request đó bị chậm theo.
-
-</details>
-
-**Q15. `thenApply` vs `thenCompose`?**
-<details><summary>Đáp án</summary>
-
-`thenApply` biến đổi kết quả đồng bộ (giống `map`). `thenCompose` dùng khi hàm trả về một `CompletableFuture`, tức bước sau cũng async (giống `flatMap`). Dùng `thenApply` với hàm trả CF sẽ ra `CompletableFuture<CompletableFuture<T>>` lồng hai lớp.
-
-</details>
-
-**Q16. Executor mặc định của `supplyAsync` là gì? Có vấn đề gì?**
-<details><summary>Đáp án</summary>
-
-Là `ForkJoinPool.commonPool()`, dùng chung toàn JVM với số thread khoảng số core trừ 1. Đặt việc chặn I/O vào đó làm cạn common pool, kéo chậm parallel stream và các CF khác; trên container 1–2 CPU, CF còn chuyển sang tạo thread mới cho mỗi task. Vì vậy với I/O luôn truyền executor riêng. Điểm cộng: nhắc `cancel`/`orTimeout` không dừng task thật.
-
-</details>
-
-**Q17. `ConcurrentHashMap` Java 8 hoạt động thế nào? Vì sao cấm null?**
-<details><summary>Đáp án</summary>
-
-Bin rỗng chèn bằng CAS, bin có dữ liệu thì `synchronized` trên node đầu, bin dài thành cây đỏ-đen, resize nhiều thread cùng giúp, `get` không khóa. Cấm null vì trong môi trường đồng thời `get` trả null sẽ mơ hồ (không có key hay value là null) và không kiểm tra lại nguyên tử được. Thao tác ghép phải dùng `merge`/`compute*`.
-
-</details>
-
-**Q18. Virtual thread là gì? Có nên tạo pool virtual thread không?**
-<details><summary>Đáp án</summary>
-
-Là thread nhẹ do JVM quản lý (final ở Java 21), chạy M:N trên vài carrier thread, unmount khi chặn I/O nên tạo được hàng triệu thread cho việc I/O-bound. Không nên pool, vì pool để chia sẻ tài nguyên đắt mà virtual thread rất rẻ. Muốn giới hạn thì giới hạn tài nguyên downstream bằng `Semaphore` hoặc connection pool.
-
-</details>
-
-**Q19. Bật virtual threads trong Spring MVC xong thì lỗi timeout lấy connection DB hàng loạt. Vì sao?**
-<details><summary>Đáp án</summary>
-
-Trước đây pool 200 thread của Tomcat vô tình giới hạn số request đồng thời. Bật virtual thread thì hàng nghìn request cùng lúc đổ xuống HikariCP chỉ có vài chục connection, nên chờ connection quá hạn. Khắc phục bằng giới hạn concurrency (`Semaphore`, `spring.task.execution.simple.concurrency-limit`), rate limit, cấu hình timeout và giám sát pool. Ngoài ra kiểm tra pinning nếu đang ở JDK 21–23.
-
-</details>
-
-**Q20. Một service thỉnh thoảng trả về thông tin của user khác. Bạn nghi ngờ điều gì?**
-<details><summary>Đáp án</summary>
-
-Nghi ngờ đầu tiên là `ThreadLocal` không được `remove()`: thread của pool được tái sử dụng, request sau đọc được context của request trước (thường khi có exception làm bỏ qua dòng clear). Sửa bằng `remove()` trong `finally` ngay nơi `set`. Nghi ngờ thứ hai là state dùng chung trong bean singleton (field instance của bean bị nhiều request ghi).
-
-</details>
+**14. Làm sao in số chẵn, lẻ xen kẽ bằng hai thread?**
+Dùng một lock và một biến chung `n`. Mỗi thread lặp: `synchronized (lock) { while (n là lượt của thread kia) lock.wait(); in n; n++; lock.notifyAll(); }`. Interviewer sẽ chấm ba điểm: điều kiện được kiểm tra trong `while` chứ không phải `if`; `notifyAll` được gọi sau khi đã đổi state; và có điều kiện dừng để không thread nào bị bỏ lại chờ mãi ở lượt cuối. Phương án gọn hơn là dùng hai `Semaphore` chuyền lượt qua lại cho nhau, hoặc `ReentrantLock` với hai `Condition`.
 
 ---
 
-## Bẫy kinh điển (tóm tắt)
+## Tự kiểm tra
 
-1. **"`volatile` làm biến thread-safe."** Sai, vì `volatile` chỉ cho visibility và ordering, không làm thao tác ghép như `count++` hay check-then-act nguyên tử. Nói đúng: volatile cho cờ trạng thái và publish object immutable; đếm thì dùng atomic hoặc lock.
+Đọc từng câu, tự trả lời thành tiếng trong khoảng 1–2 phút, rồi mở mục tương ứng để đối chiếu.
 
-2. **"Thread chờ lock luôn ở trạng thái `BLOCKED`."** Chỉ đúng với `synchronized`. Thread chờ `ReentrantLock` là `WAITING` vì dùng `LockSupport.park()`, và thread chờ I/O socket là `RUNNABLE`. Đọc sai trạng thái thì chẩn đoán thread dump sai.
-
-3. **Nuốt `InterruptedException` bằng `e.printStackTrace()`.** Cờ interrupt đã bị xóa khi exception được ném, nên nuốt nó là mất luôn yêu cầu dừng và pool không tắt gọn được. Đúng: ném tiếp, hoặc `Thread.currentThread().interrupt()` rồi thoát.
-
-4. **"Pool tăng thread lên max trước rồi mới xếp hàng."** Ngược lại: `ThreadPoolExecutor` xếp hàng trước, queue đầy mới tạo thread vượt core. Vì vậy `newFixedThreadPool` với queue không giới hạn không bao giờ reject, chỉ âm thầm dồn tới OOM.
-
-5. **"`orTimeout` hay `cancel(true)` dừng được task của `CompletableFuture`."** Chúng chỉ hoàn thành CF bằng exception, task bên dưới vẫn chạy và chiếm thread. Đúng: đặt timeout ở tầng HTTP client hoặc JDBC để giải phóng tài nguyên thật.
-
-6. **"CHM thread-safe nên `if (!map.containsKey(k)) map.put(k, v)` là an toàn."** Mỗi method an toàn, nhưng ghép hai lời gọi thì thread khác chen vào giữa được. Đúng: dùng `putIfAbsent`, `computeIfAbsent`, `merge`, và giữ hàm truyền vào thật ngắn.
-
-7. **"Virtual thread nhanh hơn" và "pool virtual thread để giới hạn".** Virtual thread tăng throughput cho I/O-bound, không làm CPU-bound nhanh hơn, không giảm latency. Giới hạn đúng là giới hạn tài nguyên downstream bằng `Semaphore` hoặc connection pool, không phải pool thread.
-
-8. **"ThreadLocal leak vì key là strong reference."** Ngược lại: key là weak reference, value mới là strong reference; và với `static ThreadLocal` thì key không bao giờ bị GC nên weak key cũng không giúp gì. Cách duy nhất chắc chắn là `remove()` trong `finally`.
-
----
-
-## Checklist trước buổi phỏng vấn
-
-- [ ] Giải thích được 6 trạng thái thread, phân biệt `BLOCKED`/`WAITING`, và trạng thái của thread chờ `ReentrantLock` hay chờ socket.
-- [ ] Giải thích được vì sao `count++` gây race condition và `synchronized` đảm bảo cả mutual exclusion lẫn visibility.
-- [ ] Giải thích được JMM, happens-before (kể được 5 quy tắc), volatile đảm bảo gì và không đảm bảo gì, và vì sao DCL cần volatile.
-- [ ] Giải thích được CAS, vòng lặp retry, ABA và khi nào chọn `LongAdder` thay `AtomicLong`.
-- [ ] So sánh được `ReentrantLock` với `synchronized` và nêu mẫu `lock()` ngoài `try`, `unlock()` trong `finally`.
-- [ ] Kể được 4 điều kiện Coffman, viết được bài chuyển tiền không deadlock, và biết thread-starvation deadlock trong pool.
-- [ ] Đọc thuộc luồng submit của `ThreadPoolExecutor` qua ví dụ 7 task (core=2, max=4, queue=2) và giải thích vì sao `newFixedThreadPool` nguy hiểm.
-- [ ] Viết được pipeline `CompletableFuture` có `thenCompose`, `thenCombine`/`allOf`, xử lý lỗi, timeout, và giải thích vì sao phải truyền executor riêng.
-- [ ] Mô tả được `put` của `ConcurrentHashMap` Java 8 và vì sao CHM cấm null.
-- [ ] Giải thích được virtual thread mount/unmount, pinning (JDK 21–23 và JEP 491), khi nào dùng, và vì sao giới hạn bằng `Semaphore`.
-- [ ] Giải thích được vì sao `ThreadLocal` leak trong thread pool và hậu quả rò dữ liệu giữa các request.
+1. Vì sao `count++` không thread-safe? Viết ra ba lệnh bytecode và vẽ timeline mất cập nhật. → [Phần 1](#1-race-condition-synchronized-và-monitor)
+2. Monitor nằm ở đâu? Thin lock và inflated lock khác nhau thế nào? Entry set và wait set chứa thread ở trạng thái nào? → [Phần 1](#1-race-condition-synchronized-và-monitor)
+3. `synchronized` đảm bảo hai điều gì? Vì sao getter cũng phải đồng bộ? → [Phần 1](#1-race-condition-synchronized-và-monitor)
+4. Vì sao vòng `while (!stop)` có thể chạy mãi? JIT đã làm gì? → [Phần 2](#2-java-memory-model-visibility-reordering-happens-before-volatile)
+5. Kể các quy tắc happens-before và lập luận vì sao ghi volatile "chở theo" các ghi thường trước nó. → [Phần 2](#2-java-memory-model-visibility-reordering-happens-before-volatile)
+6. Vẽ timeline cho thấy vì sao DCL thiếu `volatile` trả về object dở dang. → [Phần 2](#2-java-memory-model-visibility-reordering-happens-before-volatile)
+7. Mô tả vòng CAS trong `getAndAddInt`. Vì sao lambda của `updateAndGet` không được có side effect? → [Phần 3](#3-cas-atomic-và-longadder)
+8. ABA là gì, khi nào gây hại, sửa thế nào? → [Phần 3](#3-cas-atomic-và-longadder)
+9. `LongAdder` hoạt động ra sao? Vì sao không dùng nó để sinh ID? → [Phần 3](#3-cas-atomic-và-longadder)
+10. Trace `state` và hàng đợi AQS khi T1 lock hai lần, T2 chờ, T3 chen hàng. Fair khác unfair ở dòng mã nào? → [Phần 4](#4-reentrantlock-aqs-và-so-sánh-với-synchronized)
+11. Vì sao `lock()` đặt ngoài `try`? Thread chờ `ReentrantLock` có trạng thái gì? → [Phần 4](#4-reentrantlock-aqs-và-so-sánh-với-synchronized)
+12. Đọc một thread dump có deadlock: dòng nào cho biết vòng tròn? Bốn điều kiện Coffman và cách phá từng điều kiện. → [Phần 5](#5-deadlock)
+13. Thread-starvation deadlock là gì và vì sao `jstack` không báo? → [Phần 5](#5-deadlock)
+14. Đi qua `ThreadPoolExecutor.execute` từng nhánh với 7 task, core 2, max 4, queue 2. Vì sao queue không giới hạn làm max vô nghĩa? → [Phần 6](#6-threadpoolexecutor)
+15. So sánh bốn reject policy. Pool nên có bao nhiêu thread và cái gì thật sự giới hạn con số đó? → [Phần 6](#6-threadpoolexecutor)
+16. Callback `thenApply` chạy trên thread nào trong hai trường hợp? Vì sao không đặt I/O lên common pool? → [Phần 7](#7-completablefuture)
+17. Lỗi lan qua pipeline CF thế nào? Vì sao `orTimeout` không giải phóng thread? → [Phần 7](#7-completablefuture)
+18. Trace `putVal` với `"FPT"` và `"BB"`: nhánh CAS và nhánh `synchronized`. Vì sao CHM cấm null? → [Phần 8](#8-concurrenthashmap)
+19. Mount/unmount và pinning: đoạn nào trong `VirtualThread.park` cho thấy pinning? Vì sao bật virtual thread làm lỗi Hikari? → [Phần 9](#9-virtual-threads)
+20. Vì sao `ThreadLocal` leak trong pool dù key là weak reference? Kể kịch bản rò dữ liệu giữa hai request. → [Phần 10](#10-threadlocal-và-memory-leak-trong-thread-pool)
