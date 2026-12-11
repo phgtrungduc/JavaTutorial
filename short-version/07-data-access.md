@@ -48,15 +48,21 @@ Sau khi method chạy xong, DB có số dư mới. Một đồng nghiệp copy �
 
 Cả bốn hiện tượng ở trên chỉ giải thích được khi bạn biết Hibernate đang giữ gì trong bộ nhớ trong lúc transaction chạy, và nó quyết định sinh SQL vào lúc nào. Ta đi lần lượt: cấu trúc dữ liệu trước, rồi tới cách nó phát hiện thay đổi, rồi tới thời điểm ghi xuống DB.
 
-**Persistence context là một cái map, không hơn.** Mỗi `EntityManager` (trong Hibernate gọi là `Session`) giữ riêng một persistence context. Bên trong, nó là một cái map: key là cặp **(class entity, id)**, value là object entity tương ứng. Người ta gọi kiểu cấu trúc này là **identity map**, vì nó đảm bảo mỗi row trong DB chỉ có một object đại diện. Bên cạnh map đó, Hibernate giữ thêm một chỗ ghi chú cho từng entity đang quản lý. Hai field dưới đây là khai báo thật trong Hibernate 6.6:
+**Cần nhớ:** persistence context, snapshot, dirty checking, flush, và một ý: khi flush, Hibernate chạy INSERT → UPDATE → DELETE, không theo thứ tự code.
+
+**Persistence context là một cái map, không hơn.** Mỗi `EntityManager` (trong Hibernate gọi là `Session`) giữ riêng một persistence context. Bên trong, nó là một cái map: key là cặp **(class entity, id)**, value là object entity tương ứng. Người ta gọi kiểu cấu trúc này là **identity map**, vì nó đảm bảo mỗi row trong DB chỉ có một object đại diện.
+
+Bên cạnh map đó, Hibernate giữ thêm cho mỗi entity đang quản lý một tờ "hồ sơ": entity đang ở trạng thái nào, version bao nhiêu, và quan trọng nhất là một mảng chép lại giá trị của mọi thuộc tính **ngay lúc entity được load lên**. Bản chép này gọi là **snapshot**, và nó là nguyên liệu cho mọi thứ "tự động" mà bạn thấy ở JPA.
+
+**Nếu muốn nhìn hai cấu trúc này trong mã nguồn:** đây là khai báo thật trong Hibernate 6.6, phần để đối chiếu, không cần nhớ:
 
 ```java
 // org.hibernate.engine.internal.StatefulPersistenceContext (Hibernate 6.6, rút gọn)
-private HashMap<EntityKey, EntityHolderImpl> entitiesByKey;   // (class, id) -> entity đang được quản lý
-private EntityEntryContext entityEntryContext;                // entity -> EntityEntry (trạng thái, loadedState = snapshot, version...)
+private HashMap<EntityKey, EntityHolderImpl> entitiesByKey;   // identity map: (class, id) -> entity đang được quản lý
+private EntityEntryContext entityEntryContext;                // entity -> "hồ sơ" (trạng thái, snapshot, version...)
 ```
 
-Đọc hai dòng này như sau. Dòng đầu là identity map: `EntityKey` chính là cặp (class, id) đã nói ở trên. Dòng thứ hai gắn cho mỗi entity một **`EntityEntry`**, tức "hồ sơ" của entity đó: nó đang ở trạng thái nào, version bao nhiêu, và quan trọng nhất là trường **`loadedState`**. `loadedState` là một mảng `Object[]` chép lại giá trị của mọi thuộc tính **ngay lúc entity được load lên**. Bản chép này gọi là **snapshot**, và nó là nguyên liệu cho mọi thứ "tự động" mà bạn thấy ở JPA.
+> 📎 **Để tra mã nguồn (không cần thuộc):** class giữ persistence context là `StatefulPersistenceContext`; key của map là `EntityKey`; "hồ sơ" là `EntityEntry`, snapshot nằm ở field `loadedState` (một `Object[]`). Trong heap dump bạn sẽ thấy đúng các tên này.
 
 Từ hai cấu trúc này, Hibernate có được bốn tính năng:
 1. **Identity guarantee (một row, một object).** Trong cùng một persistence context, một row chỉ ứng với đúng một object Java, nên `em.find(Account.class, 1L) == em.find(Account.class, 1L)` trả về `true`.
@@ -78,7 +84,7 @@ Từ hai cấu trúc này, Hibernate có được bốn tính năng:
 | Bước | Code | Persistence context | SQL thật |
 |---|---|---|---|
 | 1 | Transaction bắt đầu | Map rỗng | (Spring lấy connection, `setAutoCommit(false)`) |
-| 2 | `em.find(Account.class, 1L)` | Map có `(Account,1) → acc`; `loadedState = ["ACC-001", 1000.00, 0]` | `select a1_0.id,a1_0.account_no,a1_0.balance,a1_0.version from accounts a1_0 where a1_0.id=?` |
+| 2 | `em.find(Account.class, 1L)` | Map có `(Account,1) → acc`; snapshot = `["ACC-001", 1000.00, 0]` | `select a1_0.id,a1_0.account_no,a1_0.balance,a1_0.version from accounts a1_0 where a1_0.id=?` |
 | 3 | `acc.deposit(500)` | Object có balance 1500.00; snapshot vẫn 1000.00 | Không có SQL nào |
 | 4 | Method kết thúc, Spring gọi commit | Hibernate flush: so `[ACC-001, 1500.00, 0]` với `[ACC-001, 1000.00, 0]` → thuộc tính `balance` bẩn | `update accounts set account_no=?,balance=?,version=? where id=? and version=?` |
 | 5 | Commit JDBC | Context đóng, `acc` thành detached | `COMMIT` |
@@ -87,19 +93,21 @@ Câu UPDATE ở bước 4 có hai chi tiết đáng để ý:
 - **Nó cập nhật mọi cột**, kể cả `account_no` dù không đổi. Lý do là mặc định Hibernate dựng sẵn **một** câu UPDATE cố định cho mỗi loại entity lúc khởi động rồi dùng lại mãi, thay vì mỗi lần flush lại dựng câu mới chỉ chứa cột thay đổi. Nếu bảng rất rộng và bạn muốn chỉ update cột bị sửa, đặt annotation `@DynamicUpdate` lên entity.
 - **Nó có thêm `and version=?`**, vì `Account` có field `@Version`. Đây là optimistic locking, sẽ bàn ở [mục 6](#6-optimistic-vs-pessimistic-locking).
 
-Phép so sánh ở bước 4 thực sự trông thế nào? Nó nằm trong class `DefaultFlushEntityEventListener`, được gọi cho từng entity khi flush. Đoạn quan trọng chỉ có vài dòng:
+Phép so sánh ở bước 4 thực sự trông thế nào? Khi flush, với từng entity, Hibernate đọc ra hai mảng: giá trị các thuộc tính **ngay bây giờ** trên object, và snapshot lúc load. Nó so hai mảng từng phần tử và lấy ra danh sách vị trí các thuộc tính khác nhau. Nếu danh sách không rỗng, Hibernate ghi một "việc cần làm: UPDATE entity này" rồi xếp vào hàng đợi chờ thực thi. Có một ngoại lệ: entity không có snapshot (như entity read-only, sẽ gặp ngay bên dưới) thì bỏ qua hẳn bước so sánh.
+
+**Nếu muốn nhìn phép so sánh này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // org.hibernate.event.internal.DefaultFlushEntityEventListener#performDirtyCheck (Hibernate 6.6, rút gọn)
 final Object[] values = event.getPropertyValues();        // giá trị hiện tại đọc từ object
 final Object[] loadedState = entry.getLoadedState();      // snapshot lúc load
-if ( loadedState != null ) {
+if ( loadedState != null ) {                              // không có snapshot (read-only) thì bỏ qua
     // dirty check against the usual snapshot of the entity
-    dirtyProperties = persister.findDirty( values, loadedState, entity, session );
+    dirtyProperties = persister.findDirty( values, loadedState, entity, session );   // so từng phần tử
 }
 ```
 
-Đoạn này đọc ra hai mảng: `values` là giá trị các thuộc tính **ngay bây giờ** trên object, `loadedState` là snapshot lúc load. `findDirty` so hai mảng từng phần tử và trả về danh sách vị trí các thuộc tính khác nhau. Nếu danh sách không rỗng, Hibernate tạo một **`EntityUpdateAction`**, tức một "việc cần làm: UPDATE entity này", rồi xếp vào hàng đợi chờ thực thi. Để ý điều kiện `loadedState != null`: entity không có snapshot (như entity read-only, sẽ gặp ngay bên dưới) thì bỏ qua hẳn bước so sánh.
+> 📎 **Để tra mã nguồn (không cần thuộc):** phép so nằm trong `DefaultFlushEntityEventListener#performDirtyCheck` → `persister.findDirty`; "việc cần UPDATE" là một `EntityUpdateAction`.
 
 Điều quan trọng nhất cần rút ra: lúc flush, Hibernate **duyệt mọi entity managed** trong context chứ không chỉ cái bạn sửa, vì nó không có cách nào biết trước cái nào bị sửa. Load 50.000 entity thì mỗi lần flush là 50.000 lần so mảng. Bộ nhớ cũng tốn gấp đôi, vì mỗi entity có thêm một bản snapshot đi kèm. Đây chính là gốc của sự cố OOM trong job đối soát ở mục 1.1.
 
@@ -127,7 +135,9 @@ em.createNativeQuery("select count(*) from coupons")
 
 Ba điểm đọc được từ log. `persist` chỉ lấy id từ sequence, chưa INSERT gì. Câu đếm `Coupon` đụng đúng bảng `coupons` đang có thay đổi chờ, nên Hibernate flush trước. Câu đếm `TradeOrder` đụng bảng khác, nên coupon A2 vẫn nằm chờ. Nhưng câu native SQL thì kéo A2 xuống ngay.
 
-Vì sao native query lại flush toàn bộ? Vì đó là SQL bạn tự viết, Hibernate không phân tích nó để biết nó đụng bảng nào, nên để an toàn nó flush hết. Đây là đoạn quyết định trong mã nguồn:
+Vì sao native query lại flush toàn bộ? Vì đó là SQL bạn tự viết, Hibernate không phân tích nó để biết nó đụng bảng nào, nên để an toàn nó flush hết. Quy tắc cụ thể: chỉ khi đang có transaction thì mới tính chuyện flush. Flush mode `ALWAYS` thì luôn flush. Flush mode `AUTO` (mặc định) thì flush **nếu Hibernate được khởi động theo chuẩn JPA**. Spring Boot luôn khởi động theo kiểu JPA, nên trong Spring native query luôn tự flush. Nếu bạn dùng Hibernate "thuần" (API `Session` gốc) thì không có hành vi này.
+
+**Nếu muốn nhìn quy tắc này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // org.hibernate.query.sql.internal.NativeQueryImpl#shouldFlush (Hibernate 6.6)
@@ -140,23 +150,17 @@ if ( getSession().isTransactionInProgress() ) {
         return true;
     }
     if ( effectiveFlushMode == FlushMode.AUTO ) {
-        return getSession().getFactory().getSessionFactoryOptions().isJpaBootstrap();
+        return getSession().getFactory().getSessionFactoryOptions().isJpaBootstrap();   // Spring: luôn true
     }
 }
 return false;
 ```
 
-Đọc từ trên xuống: chỉ khi đang có transaction thì mới tính chuyện flush. Nếu flush mode là `ALWAYS` thì luôn flush. Nếu là `AUTO` (mặc định) thì kết quả phụ thuộc vào `isJpaBootstrap()`, tức Hibernate có được khởi động theo chuẩn JPA hay không. Spring Boot luôn khởi động theo kiểu JPA, nên trong Spring native query luôn tự flush. Nếu bạn dùng Hibernate "thuần" (API `Session` gốc) thì không có hành vi này.
+**Thứ tự SQL khi flush không theo thứ tự bạn gọi.** Đây là điểm làm nhiều người bất ngờ nhất. Mọi thao tác chờ flush (insert entity này, update entity kia, xoá entity nọ) được Hibernate gom vào một **hàng đợi thao tác**. Khi flush, hàng đợi này không chạy theo thứ tự bạn gọi method, mà chạy **theo loại thao tác**, theo một thứ tự cố định (comment gốc trong mã nguồn Hibernate 6.6 ghi rõ *"The order of these operations is very important"*). Bỏ qua các loại liên quan tới collection, bạn chỉ cần nhớ: **INSERT → UPDATE → thao tác collection → DELETE**. DELETE luôn chạy cuối cùng, dù bạn gọi `remove()` trước.
 
-**Thứ tự SQL khi flush không theo thứ tự bạn gọi.** Đây là điểm làm nhiều người bất ngờ nhất. Mọi thao tác chờ flush (insert entity này, update entity kia, xoá entity nọ) được Hibernate gom vào một hàng đợi gọi là **`ActionQueue`**. Khi flush, hàng đợi này không chạy theo thứ tự bạn gọi method, mà chạy **theo loại thao tác**, theo một thứ tự cố định khai báo trong enum `ActionQueue.OrderedActions`. Comment gốc trong mã nguồn Hibernate 6.6 ghi rõ *"The order of these operations is very important"*:
+> 📎 **Để tra mã nguồn (không cần thuộc):** hàng đợi là `ActionQueue`, thứ tự khai báo trong enum `ActionQueue.OrderedActions`: `OrphanCollectionRemoveAction → OrphanRemovalAction → EntityInsertAction → EntityUpdateAction → QueuedOperationCollectionAction → CollectionRemoveAction → CollectionUpdateAction → CollectionRecreateAction → EntityDeleteAction`.
 
-```
-OrphanCollectionRemoveAction → OrphanRemovalAction → EntityInsertAction → EntityUpdateAction
-→ QueuedOperationCollectionAction → CollectionRemoveAction → CollectionUpdateAction
-→ CollectionRecreateAction → EntityDeleteAction
-```
-
-Bỏ qua các loại liên quan tới collection, bạn chỉ cần nhớ: **INSERT → UPDATE → thao tác collection → DELETE**. DELETE luôn chạy cuối cùng, dù bạn gọi `remove()` trước. Hệ quả kinh điển là ví dụ sau, với cột `code` có unique constraint:
+Hệ quả kinh điển là ví dụ sau, với cột `code` có unique constraint:
 
 ```java
 tx: em.remove(em.find(Coupon.class, id));   // xoá coupon SALE10
@@ -172,27 +176,29 @@ Unique index or primary key violation: "... ON PUBLIC.COUPONS(CODE ...) VALUES (
 
 Bạn gọi `remove` trước, `persist` sau, nhưng log cho thấy INSERT được gửi đi trước. Lúc đó row `SALE10` cũ vẫn còn trong DB, nên INSERT vi phạm unique và transaction đổ. Câu DELETE không bao giờ được gửi. Có hai cách sửa: gọi `em.flush()` ngay sau `remove` để ép DELETE chạy trước, hoặc tốt hơn là đổi thiết kế, cập nhật row cũ thay vì xoá rồi thêm lại.
 
-**`readOnly = true` thật ra làm gì?** Nhiều người nghĩ đây là "chế độ chỉ đọc" theo nghĩa bị chặn ghi. Thực tế Spring làm hai việc cụ thể, nhìn thấy trong `HibernateJpaDialect` (Spring 6.2):
+**`readOnly = true` thật ra làm gì?** Nhiều người nghĩ đây là "chế độ chỉ đọc" theo nghĩa bị chặn ghi. Thực tế Spring làm ba việc cụ thể, và mỗi việc có một hệ quả:
+1. **Đổi flush mode sang `FlushMode.MANUAL`, nên không flush khi commit.** `MANUAL` nghĩa là "chỉ flush khi có người gọi `flush()` bằng tay". Commit không gọi, nên mọi thay đổi trên entity bị bỏ qua lặng lẽ, không lỗi, không log. Test `readOnlyTransaction_...` cho thấy balance trong DB vẫn là 1000.00. Đây là hiện tượng thứ ba ở mục 1.1.
+2. **Cho session ở chế độ read-only, nên không giữ snapshot.** Mọi entity load ra trong session này đều là read-only. Với entity read-only, Hibernate không chép snapshot, nên tiết kiệm được phần bộ nhớ dành cho snapshot và bỏ hẳn dirty checking. Đây là lợi ích hiệu năng thật của `readOnly`.
+3. **Báo cho DB biết.** Spring còn gọi `Connection.setReadOnly(true)` trên connection JDBC. Driver có thể biến lời báo này thành một transaction read-only thật ở phía DB; PostgreSQL khi đó từ chối câu ghi với lỗi *"cannot execute UPDATE in a read-only transaction"*. Một số hệ thống còn dùng cờ này để định tuyến truy vấn sang replica đọc.
+
+**Nếu muốn nhìn việc 1 và 2 trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // org.springframework.orm.jpa.vendor.HibernateJpaDialect#prepareFlushMode (Spring 6.2)
 if (readOnly) {
     // We should suppress flushing for a read-only transaction.
     if (!flushMode.equals(FlushMode.MANUAL)) {
-        session.setHibernateFlushMode(FlushMode.MANUAL);
+        session.setHibernateFlushMode(FlushMode.MANUAL);   // việc 1
         return flushMode;
     }
 }
 // ... và trong beginTransaction, với transaction cục bộ:
 if (definition.isReadOnly()) {
-    session.setDefaultReadOnly(true);
+    session.setDefaultReadOnly(true);                      // việc 2
 }
 ```
 
-Từ đoạn code này (cộng một bước nữa ở tầng JDBC) có ba hệ quả:
-1. **Không flush khi commit.** `FlushMode.MANUAL` nghĩa là "chỉ flush khi có người gọi `flush()` bằng tay". Commit không gọi, nên mọi thay đổi trên entity bị bỏ qua lặng lẽ, không lỗi, không log. Test `readOnlyTransaction_...` cho thấy balance trong DB vẫn là 1000.00. Đây là hiện tượng thứ ba ở mục 1.1.
-2. **Không giữ snapshot.** `setDefaultReadOnly(true)` khiến mọi entity load ra trong session này ở chế độ read-only. Với entity read-only, Hibernate không chép `loadedState`, nên tiết kiệm được phần bộ nhớ dành cho snapshot và bỏ hẳn dirty checking. Đây là lợi ích hiệu năng thật của `readOnly`.
-3. **Báo cho DB biết.** Spring còn gọi `Connection.setReadOnly(true)` trên connection JDBC (trong `DataSourceUtils.prepareConnectionForTransaction`). Driver có thể biến lời báo này thành một transaction read-only thật ở phía DB; PostgreSQL khi đó từ chối câu ghi với lỗi *"cannot execute UPDATE in a read-only transaction"*. Một số hệ thống còn dùng cờ này để định tuyến truy vấn sang replica đọc.
+> 📎 **Để tra mã nguồn (không cần thuộc):** việc 1 và 2 nằm trong `HibernateJpaDialect` (`prepareFlushMode`, `beginTransaction` → `session.setDefaultReadOnly(true)`); việc 3 nằm trong `DataSourceUtils.prepareConnectionForTransaction`.
 
 **Bulk update đi vòng qua persistence context.** "Bulk update" là câu UPDATE tác động nhiều row một lúc, viết bằng JPQL như `@Modifying @Query("update TradeOrder o set o.status = :to where o.status = :from")`. Hibernate dịch nó thành đúng một câu `update trade_orders to1_0 set status=? where to1_0.status=?` và gửi thẳng xuống DB, không đi qua map hay snapshot nào. Hệ quả là persistence context không hề biết row đã đổi:
 - Entity đã load từ trước vẫn giữ giá trị cũ. Log thật: *"bulk update 1 dòng; entity trong bộ nhớ vẫn thấy status = NEW"*.
@@ -215,7 +221,7 @@ Cách phòng: dùng `@Modifying(clearAutomatically = true, flushAutomatically = 
 ### 1.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
 **Sự cố 1: job lớn chậm dần rồi chết vì OOM.**
-- *Triệu chứng.* Job import hoặc đối soát chạy càng lúc càng chậm, heap tăng đều theo số bản ghi đã xử lý, cuối cùng ném `OutOfMemoryError: Java heap space`. Mở heap dump ra thấy hàng triệu object `EntityEntry` và `Object[]`, tức là hồ sơ và snapshot của entity.
+- *Triệu chứng.* Job import hoặc đối soát chạy càng lúc càng chậm, heap tăng đều theo số bản ghi đã xử lý, cuối cùng ném `OutOfMemoryError: Java heap space`. Mở heap dump ra thấy hàng triệu object `EntityEntry` và `Object[]`, tức là "hồ sơ" và snapshot của entity (đây là chỗ hiếm hoi tên class nội bộ có ích: nó là thứ bạn tìm trong heap dump).
 - *Nguyên nhân.* Mọi entity đã load đều nằm lại trong persistence context cho tới hết transaction. Mỗi lần flush, kể cả AUTO flush trước mỗi câu query, lại phải duyệt toàn bộ đống đó, nên càng về sau mỗi bước càng chậm.
 - *Cách phát hiện.* Bật `hibernate.generate_statistics=true` rồi xem log "Session Metrics", trong đó có số entity và thời gian flush. Lấy heap dump bằng `jcmd <pid> GC.heap_dump`.
 - *Cách sửa.* Chia lô: cứ khoảng 50–500 bản ghi thì gọi `em.flush(); em.clear();` để đẩy thay đổi xuống và dọn sạch context. Với job chỉ ghi, dùng `StatelessSession` của Hibernate (session không có persistence context) hoặc `JdbcTemplate.batchUpdate`. Với job chỉ đọc, dùng `readOnly = true` hoặc đọc dạng stream bằng projection.
@@ -241,7 +247,7 @@ Flush gửi SQL xuống DB trong transaction hiện tại; commit kết thúc tr
 Không phải cơ chế bảo vệ. Nó đặt `FlushMode.MANUAL` nên dirty checking không chạy khi commit, và entity load ra không có snapshot. Nhưng bạn vẫn có thể gọi `em.flush()` thủ công, hoặc chạy `JdbcTemplate.update(...)`. Spring cũng gọi `Connection.setReadOnly(true)`; có chặn được ghi ở tầng DB hay không là tuỳ driver và DB (PostgreSQL chặn, một số DB coi là gợi ý). Hãy coi `readOnly` là tối ưu hiệu năng và tài liệu hoá ý định.
 
 **Hỏi: Tại sao xoá rồi thêm cùng unique key trong một transaction lại lỗi?**
-Vì `ActionQueue` chạy `EntityInsertAction` trước `EntityDeleteAction` bất kể thứ tự gọi. INSERT gặp row cũ vẫn còn nên vi phạm unique. Sửa bằng `flush()` sau `remove()`, hoặc đổi thiết kế sang cập nhật row cũ.
+Vì khi flush, hàng đợi thao tác của Hibernate luôn chạy INSERT trước DELETE, bất kể thứ tự gọi. INSERT gặp row cũ vẫn còn nên vi phạm unique. Sửa bằng `flush()` sau `remove()`, hoặc đổi thiết kế sang cập nhật row cũ.
 
 **Hỏi: Load 100.000 entity để xử lý thì nên làm gì?**
 Nguyên tắc là không giữ cả 100.000 entity trong một context. Tuỳ việc mà chọn cách:
@@ -252,16 +258,18 @@ Nguyên tắc là không giữ cả 100.000 entity trong một context. Tuỳ vi
 Một lưu ý: sau `clear()`, mọi entity cũ thành detached. Nếu lô sau cần trỏ khoá ngoại tới chúng, hãy lấy tham chiếu mới bằng `getReference()` thay vì dùng lại object cũ.
 
 **Hỏi: Persistence context trong Spring sống bao lâu, và `EntityManager` inject vào singleton có an toàn không khi 100 request song song?**
-Mặc định nó sống theo transaction: được tạo khi transaction bắt đầu và đóng khi commit hoặc rollback. Ngoại lệ là khi bật OSIV, nó sống suốt cả request ([mục 3](#3-lazy-loading-lazyinitializationexception-và-open-session-in-view)). Còn chuyện thread-safe: `EntityManager` thật **không** thread-safe, nhưng thứ bạn được inject qua `@PersistenceContext` không phải `EntityManager` thật. Đó là một **proxy dùng chung** do `SharedEntityManagerCreator` tạo ra. Mỗi khi bạn gọi method trên proxy, nó tra `TransactionSynchronizationManager`, một chỗ lưu dựa trên `ThreadLocal` (biến mà mỗi thread có bản riêng), để tìm `EntityManager` thật gắn với transaction của thread hiện tại rồi chuyển lời gọi sang đó. Vì vậy 100 request song song là 100 `EntityManager` thật khác nhau, dù cùng đi qua một proxy.
+Mặc định nó sống theo transaction: được tạo khi transaction bắt đầu và đóng khi commit hoặc rollback. Ngoại lệ là khi bật OSIV, nó sống suốt cả request ([mục 3](#3-lazy-loading-lazyinitializationexception-và-open-session-in-view)). Còn chuyện thread-safe: `EntityManager` thật **không** thread-safe, nhưng thứ bạn được inject qua `@PersistenceContext` không phải `EntityManager` thật. Đó là một **proxy dùng chung**. Mỗi khi bạn gọi method trên proxy, nó tra một chỗ lưu dựa trên `ThreadLocal` (biến mà mỗi thread có bản riêng) để tìm `EntityManager` thật gắn với transaction của thread hiện tại, rồi chuyển lời gọi sang đó. Vì vậy 100 request song song là 100 `EntityManager` thật khác nhau, dù cùng đi qua một proxy. (Nói thêm được tên `SharedEntityManagerCreator` — nơi tạo proxy — và `TransactionSynchronizationManager` — chỗ lưu theo thread — thì là điểm cộng.)
 
 **Hỏi: Dirty checking có so sánh collection không? Thêm phần tử vào `order.getExecutions()` thì sao?**
-Collection không đi theo cơ chế snapshot. Hibernate thay `List`/`Set` của bạn bằng wrapper riêng (`PersistentBag`, `PersistentSet`), và wrapper này tự bật cờ "đã bị sửa" mỗi khi bạn `add` hay `remove`, nên lúc flush không cần so từng phần tử. Khi flush, collection bị sửa sinh ra một `CollectionUpdateAction`. Nhưng với `@OneToMany(mappedBy = "order")`, cột khoá ngoại thuộc về phía `Execution` (phía **owning**, tức phía thực sự giữ cột FK), nên Hibernate ghi theo giá trị `Execution.order`, không theo nội dung list. Thêm vào list mà quên `execution.setOrder(order)` thì cột FK không được ghi. Đó là lý do người ta viết helper `addExecution()` để set cả hai phía cùng lúc.
+Collection không đi theo cơ chế snapshot. Hibernate thay `List`/`Set` của bạn bằng wrapper riêng của nó (gặp lại ở [mục 3](#3-lazy-loading-lazyinitializationexception-và-open-session-in-view)), và wrapper này tự bật cờ "đã bị sửa" mỗi khi bạn `add` hay `remove`, nên lúc flush không cần so từng phần tử. Khi flush, collection bị sửa sinh ra một thao tác cập nhật collection trong hàng đợi. Nhưng với `@OneToMany(mappedBy = "order")`, cột khoá ngoại thuộc về phía `Execution` (phía **owning**, tức phía thực sự giữ cột FK), nên Hibernate ghi theo giá trị `Execution.order`, không theo nội dung list. Thêm vào list mà quên `execution.setOrder(order)` thì cột FK không được ghi. Đó là lý do người ta viết helper `addExecution()` để set cả hai phía cùng lúc.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** wrapper collection là `PersistentBag` (cho `List`) và `PersistentSet` (cho `Set`); thao tác cập nhật collection là `CollectionUpdateAction`.
 
 ### 1.6. Trả lời mẫu
 
 **Bản 30 giây.** *"Mỗi EntityManager giữ một persistence context, về bản chất là một cái map từ cặp class và id tới object entity, và trong Spring nó sống theo transaction. Lúc load entity, Hibernate chụp lại giá trị các thuộc tính làm snapshot. Tới lúc flush, nó so từng entity đang quản lý với snapshot, cái nào khác thì sinh UPDATE. Vì vậy sửa entity managed thì không cần gọi save. Flush chỉ là gửi SQL xuống, chưa phải commit; mặc định nó xảy ra trước commit, trước câu JPQL đụng bảng vừa sửa, và trước native query. Còn readOnly thì đặt FlushMode.MANUAL, nên mọi thay đổi bị bỏ qua lặng lẽ."*
 
-**Bản 2 phút.** *"Mỗi EntityManager giữ một persistence context. Bên trong nó là một map từ class và id tới entity, và mỗi entity có một bản ghi chú gọi là EntityEntry, trong đó giữ snapshot giá trị lúc load. Nhờ vậy mà có ba thứ: một row chỉ ứng với một object, find theo id lần hai không cần SQL, và dirty checking.*
+**Bản 2 phút.** *"Mỗi EntityManager giữ một persistence context. Bên trong nó là một map từ class và id tới entity, và mỗi entity có một bản ghi chú riêng, trong đó giữ snapshot giá trị lúc load. Nhờ vậy mà có ba thứ: một row chỉ ứng với một object, find theo id lần hai không cần SQL, và dirty checking.*
 
 *Lấy ví dụ: tôi findById một tài khoản đang có 1000 rồi nạp thêm 500. Suốt lúc đó không có câu SQL nào. Tới khi commit, Hibernate flush, so 1500 với snapshot 1000, thấy khác nên sinh `update accounts set ... where id=? and version=?`.*
 
@@ -287,11 +295,13 @@ Hệ thống hoá đơn dùng mã hoá đơn do nghiệp vụ sinh (`INV-2024-00
 
 Cả hai hiện tượng ở 2.1 đều bắt nguồn từ chỗ `save()` của Spring Data không phải một thao tác JPA, mà là một lớp bọc chọn giữa **hai** thao tác JPA rất khác nhau. Nên trước hết cần hiểu hai thao tác đó.
 
+**Cần nhớ:** `persist`, `merge`, `isNew` (id null hoặc version null là "mới"), `Persistable`, `getReferenceById`.
+
 **JPA có hai cách đưa object vào persistence context, và chúng khác nhau về bản chất:**
 - **`persist(entity)` dành cho entity mới.** Nó lấy **chính object** bạn truyền vào và đặt vào map của persistence context, từ đó object này thành managed. Method trả về `void`, vì không cần trả gì: object của bạn chính là object được quản lý. Nếu bạn lỡ truyền vào một entity detached (đã có id, từng thuộc context khác), Hibernate báo lỗi *"detached entity passed to persist"*.
 - **`merge(entity)` dành cho entity detached.** Nó làm ba bước. Đầu tiên, tìm trong context xem đã có object managed nào cùng id chưa; nếu chưa, nó **SELECT** từ DB để lấy (nếu DB cũng không có row đó, nó coi là entity mới và chuẩn bị INSERT). Tiếp theo, nó **chép toàn bộ giá trị** từ object bạn truyền vào sang object managed kia. Cuối cùng, nó **trả về object managed**. Object bạn truyền vào thì vẫn detached như cũ, không ai theo dõi nó.
 
-Spring Data không cho bạn chọn mà chỉ có một method `save()`, và tự quyết định gọi cái nào. Đoạn mã nguồn rất ngắn:
+Spring Data không cho bạn chọn mà chỉ có một method `save()`, và tự quyết định gọi cái nào: entity "mới" thì `persist` và trả về chính object; không mới thì `merge` và trả về object khác. Đoạn mã nguồn ngắn tới mức đọc là hiểu ngay:
 
 ```java
 // org.springframework.data.jpa.repository.support.SimpleJpaRepository (Spring Data JPA 3.5)
@@ -307,7 +317,11 @@ public <S extends T> S save(S entity) {
 }
 ```
 
-Mọi thứ xoay quanh câu hỏi `isNew(entity)`: mới thì `persist` và trả về chính object; không mới thì `merge` và trả về object **khác**. Vậy Spring Data dựa vào đâu để biết một entity là "mới"? Nó không hỏi DB, mà nhìn vào hai field version và id:
+Mọi thứ xoay quanh câu hỏi `isNew(entity)`. Vậy Spring Data dựa vào đâu để biết một entity là "mới"? Nó không hỏi DB, mà nhìn vào hai field version và id, theo thứ tự ưu tiên:
+- **Nếu entity có `@Version` kiểu wrapper** (`Long`, `Integer`), Spring Data chỉ nhìn version: **version null nghĩa là mới**. Lý do là Hibernate luôn gán version (bắt đầu từ 0) khi persist, nên một entity từng được lưu thì không bao giờ có version null.
+- **Nếu không có `@Version`, hoặc version là kiểu primitive** (`long`, `int` mặc định là 0, không bao giờ null nên không dùng làm tín hiệu được), nó quay về nhìn id: **id null là mới**, hoặc id bằng 0 nếu id là kiểu primitive.
+
+**Nếu muốn nhìn hai quy tắc này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // JpaMetamodelEntityInformation#isNew (Spring Data JPA 3.5)
@@ -316,7 +330,7 @@ if (versionAttribute.isEmpty()
     return super.isNew(entity);              // không có @Version (hoặc version kiểu primitive) -> xét id
 }
 BeanWrapper wrapper = new DirectFieldAccessFallbackBeanWrapper(entity);
-return versionAttribute.map(it -> wrapper.getPropertyValue(it.getName()) == null).orElse(true);
+return versionAttribute.map(it -> wrapper.getPropertyValue(it.getName()) == null).orElse(true);  // version null = mới
 
 // AbstractEntityInformation#isNew (Spring Data Commons 3.5)
 if (!idType.isPrimitive()) {
@@ -326,10 +340,6 @@ if (id instanceof Number n) {
     return n.longValue() == 0L;              // id primitive: 0 nghĩa là mới
 }
 ```
-
-Đọc hai đoạn này theo thứ tự ưu tiên:
-- **Nếu entity có `@Version` kiểu wrapper** (`Long`, `Integer`), Spring Data chỉ nhìn version: **version null nghĩa là mới**. Lý do là Hibernate luôn gán version (bắt đầu từ 0) khi persist, nên một entity từng được lưu thì không bao giờ có version null.
-- **Nếu không có `@Version`, hoặc version là kiểu primitive** (`long`, `int` mặc định là 0, không bao giờ null nên không dùng làm tín hiệu được), nó quay về nhìn id: **id null là mới**, hoặc id bằng 0 nếu id là kiểu primitive.
 
 Đây là lý do `Account` trong ví dụ khai báo `Long version` chứ không phải `long`. Và đây cũng là gốc của bẫy đầu tiên ở 2.1: hoá đơn dùng mã nghiệp vụ làm id, nên id **luôn có giá trị** ngay từ lúc `new`, và Spring Data luôn kết luận "không mới".
 
@@ -376,8 +386,10 @@ Công dụng chính của nó là gán khoá ngoại. Khi tạo lệnh mới, b�
 
 **Sự cố 1: import chậm gấp đôi.**
 - *Triệu chứng.* Số câu SQL gấp đôi số bản ghi; ngay trước mỗi INSERT là một SELECT theo khoá chính.
-- *Cách phát hiện.* Bật `spring.jpa.show-sql` cho một lô nhỏ và đọc log. Hoặc dùng Hibernate Statistics, so `getPrepareStatementCount()` (tổng số câu SQL đã chạy) với `getEntityInsertCount()` (số entity được insert): nếu số đầu gấp đôi số sau thì gần như chắc chắn là bẫy này.
+- *Cách phát hiện.* Bật `spring.jpa.show-sql` cho một lô nhỏ và đọc log. Hoặc dùng Hibernate Statistics, so tổng số câu SQL đã chạy với số entity được insert: nếu số đầu gấp đôi số sau thì gần như chắc chắn là bẫy này.
 - *Cách sửa.* Implement `Persistable`, thêm `@Version`, hoặc gọi thẳng `em.persist()` cho luồng import.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** hai con số đó là `Statistics.getPrepareStatementCount()` và `Statistics.getEntityInsertCount()`.
 
 **Sự cố 2: "detached entity passed to persist".**
 - *Triệu chứng.* Lưu một entity có quan hệ thì nhận `PersistentObjectException` (Spring bọc lại thành `InvalidDataAccessApiUsageException`).
@@ -441,9 +453,18 @@ Trên máy dev chạy bình thường. Một bạn trong team đặt `spring.jpa
 
 "Lazy" nghĩa là chưa load quan hệ ngay, chờ tới lúc bạn thật sự dùng. Câu hỏi then chốt là: trong lúc chờ, field `account` hay `executions` chứa cái gì, và cái đó cần gì để tự load được về sau? Trả lời được câu này thì `LazyInitializationException` và OSIV đều trở nên hiển nhiên.
 
+**Cần nhớ:** LAZY/EAGER mặc định, proxy, `LazyInitializationException`, Open Session In View (`spring.jpa.open-in-view`), `JOIN FETCH` / `@EntityGraph`.
+
 **Mặc định của JPA (phải thuộc lòng).** Quy tắc dễ nhớ theo đuôi tên annotation: quan hệ kết thúc bằng **One** (`@ManyToOne`, `@OneToOne`) mặc định là **EAGER**, tức load ngay; quan hệ kết thúc bằng **Many** (`@OneToMany`, `@ManyToMany`) mặc định là **LAZY**. Trong code mẫu, `TradeOrder.account` được chủ động đặt `fetch = FetchType.LAZY` để đi ngược mặc định (lý do ở 3.3).
 
-**Với quan hệ đơn như `@ManyToOne`, chỗ trống được lấp bằng một proxy.** Khi load một `TradeOrder`, Hibernate đọc được cột `account_id = 1` trong row, nhưng không load `Account`. Thay vào đó, nó gán vào field `account` một **proxy**: một object "đóng thế" cho `Account`. Cụ thể, proxy là một class con của `Account` được sinh ra lúc chạy bằng thư viện sinh bytecode ByteBuddy (nên tên class có dạng `Account$HibernateProxy`). Proxy chỉ biết hai thứ: id của tài khoản, và tham chiếu tới Session đã tạo ra nó. Vì là class con, nó override mọi method của `Account`, nên mỗi lời gọi method trên proxy đều bị chặn lại và chuyển vào `BasicLazyInitializer.invoke`:
+**Với quan hệ đơn như `@ManyToOne`, chỗ trống được lấp bằng một proxy.** Khi load một `TradeOrder`, Hibernate đọc được cột `account_id = 1` trong row, nhưng không load `Account`. Thay vào đó, nó gán vào field `account` một **proxy**: một object "đóng thế" cho `Account`. Cụ thể, proxy là một class con của `Account` được sinh ra lúc chạy bằng thư viện sinh bytecode ByteBuddy (nên tên class có dạng `Account$HibernateProxy`). Proxy chỉ biết hai thứ: id của tài khoản, và tham chiếu tới Session đã tạo ra nó. Vì là class con, nó override mọi method của `Account`, nên mỗi lời gọi method trên proxy đều bị chặn lại và đi qua hai bước kiểm tra:
+
+- **Bước 1: có phải lời gọi lấy id không?** Nếu proxy chưa được khởi tạo mà bạn gọi đúng method lấy id (`getId()`), nó trả id luôn, vì id đã có sẵn trong proxy, không cần hỏi DB.
+- **Bước 2: mọi method khác thì phải khởi tạo proxy.** `getAccountNo()`, `getBalance()`... đều cần dữ liệu thật. Lúc khởi tạo, proxy kiểm tra Session của nó: nếu proxy không còn gắn với Session nào, hoặc Session đã đóng, nó ném `LazyInitializationException`. Chỉ khi Session còn mở, nó mới chạy SELECT theo id, giữ object `Account` thật vừa load làm "đích", và từ đó mọi lời gọi được chuyển sang đích này. (Có thêm một lối tắt nguy hiểm là `hibernate.enable_lazy_load_no_trans`, bàn ở bảng 3.4.)
+
+Điều cần rút ra: **proxy tự load được chỉ khi Session đã tạo ra nó còn mở**. Trong Spring, Session sống theo transaction, nên ra khỏi transaction là proxy hết đường load.
+
+**Nếu muốn nhìn hai bước này trong mã nguồn** (để đối chiếu, không cần nhớ). Bước 1:
 
 ```java
 // org.hibernate.proxy.pojo.BasicLazyInitializer#invoke (Hibernate 6.6, rút gọn)
@@ -456,7 +477,7 @@ if ( params == 0 ) {
 // các method khác -> getImplementation() -> initialize()
 ```
 
-Đoạn này có một ngoại lệ quan trọng: nếu proxy chưa được khởi tạo mà bạn gọi đúng method lấy id (`getId()`), nó trả id luôn, vì id đã có sẵn trong proxy, không cần hỏi DB. Mọi method khác (`getAccountNo()`, `getBalance()`...) đều cần dữ liệu thật, nên đi vào `initialize()`. Và `initialize()` mới là chỗ quyết định thành hay bại:
+Bước 2, ba nhánh theo đúng thứ tự đã kể: lối tắt `enable_lazy_load_no_trans`, hai trường hợp ném exception, rồi mới tới SELECT:
 
 ```java
 // org.hibernate.proxy.AbstractLazyInitializer#initialize (Hibernate 6.6, rút gọn)
@@ -480,18 +501,16 @@ if ( !initialized ) {
 }
 ```
 
-Đọc các nhánh từ trên xuống. Nhánh đầu là lối tắt nguy hiểm `enable_lazy_load_no_trans` (bàn ở bảng 3.4), cứ bỏ qua. Hai nhánh tiếp theo là hai trường hợp ném `LazyInitializationException`: proxy không còn gắn với Session nào, hoặc Session nó gắn đã đóng. Chỉ khi Session còn mở, Hibernate mới đi tới nhánh cuối: gọi `session.immediateLoad` để chạy SELECT theo id, giữ kết quả làm `target` (object `Account` thật), rồi từ đó mọi lời gọi được chuyển sang `target`.
+**Với collection, chỗ trống được lấp bằng một wrapper.** Field `executions` lúc chạy không phải `ArrayList` mà là một **wrapper collection** của Hibernate, cũng implement `List`. Ban đầu nó rỗng và đánh dấu "chưa khởi tạo". Khi bạn gọi `size()`, `iterator()` hay `get()`, nó tự khởi tạo bằng cách chạy `select ... from executions where order_id=?` và đổ dữ liệu vào. Cũng như proxy, việc này cần Session còn mở; nếu Session đã đóng, nó ném lỗi với thông điệp *"could not initialize proxy - no Session"*.
 
-Điều cần rút ra: **proxy tự load được chỉ khi Session đã tạo ra nó còn mở**. Trong Spring, Session sống theo transaction, nên ra khỏi transaction là proxy hết đường load.
-
-**Với collection, chỗ trống được lấp bằng một wrapper.** Field `executions` lúc chạy không phải `ArrayList` mà là `PersistentBag`, một class của Hibernate cũng implement `List`. Ban đầu nó rỗng và đánh dấu "chưa khởi tạo". Khi bạn gọi `size()`, `iterator()` hay `get()`, nó gọi `AbstractPersistentCollection.initialize` để chạy `select ... from executions where order_id=?` và đổ dữ liệu vào. Cũng như proxy, việc này cần Session còn mở; nếu Session đã đóng, nó ném lỗi với thông điệp *"could not initialize proxy - no Session"*.
+> 📎 **Để tra mã nguồn (không cần thuộc):** chặn lời gọi trên proxy: `BasicLazyInitializer#invoke`; khởi tạo proxy: `AbstractLazyInitializer#initialize` → `session.immediateLoad`; wrapper collection cho `List` là `PersistentBag`, khởi tạo qua `AbstractPersistentCollection#initialize`.
 
 **Trace lỗi bằng log thật từ `LazyLoadingTest`.** Bảng dưới tái hiện đúng tình huống ở 3.1: load trong transaction, dùng ngoài transaction.
 
 | Bước | Code | Trạng thái | SQL / kết quả thật |
 |---|---|---|---|
 | 1 | `tx.execute(s -> orders.findById(id))` | Transaction mở, Session mở | `select to1_0.id,to1_0.account_id,...,to1_0.symbol from trade_orders to1_0 where to1_0.id=?` |
-| 2 | Transaction commit, trả về `order` | Session đóng; `order` detached; `executions` là `PersistentBag` chưa khởi tạo | `[INFO] executions đã được khởi tạo chưa? false` |
+| 2 | Transaction commit, trả về `order` | Session đóng; `order` detached; `executions` là wrapper chưa khởi tạo | `[INFO] executions đã được khởi tạo chưa? false` |
 | 3 | `order.getExecutions().size()` | Wrapper cần Session để chạy SQL, Session đã đóng | `LazyInitializationException: failed to lazily initialize a collection of role: com.tutorial.dataaccess.domain.TradeOrder.executions: could not initialize proxy - no Session` |
 
 Nếu làm cùng thao tác đó **trong** transaction thì mọi thứ chạy bình thường, đổi lại tốn thêm một câu SQL: *"trong transaction: 1 execution, số câu SQL = 2 (1 lệnh + 1 lazy load)"*.
@@ -505,7 +524,11 @@ spring.jpa.open-in-view is enabled by default. Therefore, database queries may b
 during view rendering. Explicitly configure spring.jpa.open-in-view to disable this warning
 ```
 
-Cơ chế nằm trong `OpenEntityManagerInViewInterceptor`, một interceptor của Spring MVC chạy trước và sau mỗi request. Trước khi controller chạy, nó làm như sau:
+Cơ chế là một interceptor của Spring MVC chạy trước và sau mỗi request. Trước khi controller chạy, interceptor tạo sẵn một `EntityManager` và "gắn" nó vào thread đang xử lý request, thông qua chỗ lưu theo thread đã gặp ở mục 1.5. Nó chỉ gỡ ra và đóng lại sau khi response đã ghi xong.
+
+Hệ quả nối tiếp nhau như sau. Khi service `@Transactional` chạy, `JpaTransactionManager` thấy thread đã có sẵn EntityManager nên **dùng lại** nó thay vì tạo mới. Transaction commit xong, EntityManager đó **vẫn mở**, vì người sở hữu nó là interceptor chứ không phải transaction. Nên khi Jackson gọi `getExecutions()` để serialize, wrapper vẫn tìm thấy Session còn mở và chạy được SQL. Chỉ có điều câu SQL này chạy ở chế độ auto-commit, **ngoài mọi transaction**. Đó là lý do ví dụ ở 3.1 "chạy bình thường" trên một project Boot mặc định, và nổ ngay khi tắt OSIV.
+
+**Nếu muốn nhìn interceptor này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // org.springframework.orm.jpa.support.OpenEntityManagerInViewInterceptor#preHandle (Spring 6.2, rút gọn)
@@ -520,9 +543,7 @@ if (TransactionSynchronizationManager.hasResource(emf)) {
 // afterCompletion(): unbindResource rồi đóng EntityManager
 ```
 
-Nói bằng lời: interceptor tạo sẵn một `EntityManager` và "gắn" nó vào thread đang xử lý request, thông qua `TransactionSynchronizationManager` (chỗ lưu theo thread đã gặp ở mục 1.5). Nó chỉ gỡ ra và đóng lại trong `afterCompletion`, tức sau khi response đã ghi xong.
-
-Hệ quả nối tiếp nhau như sau. Khi service `@Transactional` chạy, `JpaTransactionManager` thấy thread đã có sẵn EntityManager nên **dùng lại** nó thay vì tạo mới. Transaction commit xong, EntityManager đó **vẫn mở**, vì người sở hữu nó là interceptor chứ không phải transaction. Nên khi Jackson gọi `getExecutions()` để serialize, wrapper vẫn tìm thấy Session còn mở và chạy được SQL. Chỉ có điều câu SQL này chạy ở chế độ auto-commit, **ngoài mọi transaction**. Đó là lý do ví dụ ở 3.1 "chạy bình thường" trên một project Boot mặc định, và nổ ngay khi tắt OSIV.
+> 📎 **Để tra mã nguồn (không cần thuộc):** interceptor là `OpenEntityManagerInViewInterceptor` (`preHandle` gắn, `afterCompletion` gỡ và đóng); chỗ lưu theo thread là `TransactionSynchronizationManager` (`bindResource` / `unbindResource`).
 
 ### 3.3. Vì sao thiết kế như vậy — trade-off
 
@@ -560,7 +581,7 @@ Tổng hợp lại, đây là các cách người ta hay dùng để "chữa" `L
 ### 3.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
 **Hỏi: Gọi `order.getAccount().getId()` có chạy SQL không?**
-Không. Proxy đã biết sẵn id (Hibernate đọc từ cột `account_id` lúc load lệnh), và như đoạn `BasicLazyInitializer` ở trên, lời gọi getter định danh được trả lời ngay mà không khởi tạo proxy. Gọi `getAccountNo()` thì có SQL. Cẩn thận với một ngoại lệ ngầm: nếu bạn tự viết `toString()` hay `equals()` mà chạm vào field khác ngoài id, gọi chúng sẽ khởi tạo proxy.
+Không. Proxy đã biết sẵn id (Hibernate đọc từ cột `account_id` lúc load lệnh), và như bước 1 ở 3.2, lời gọi getter định danh được trả lời ngay mà không khởi tạo proxy. Gọi `getAccountNo()` thì có SQL. Cẩn thận với một ngoại lệ ngầm: nếu bạn tự viết `toString()` hay `equals()` mà chạm vào field khác ngoài id, gọi chúng sẽ khởi tạo proxy.
 
 **Hỏi: Tại sao entity JPA không nên là `final` hay `record`?**
 Vì lazy loading cần sinh class con (proxy) override các method để chặn lời gọi, và `final` class hay `final` method khiến việc này không làm được. `record` còn thêm hai vấn đề: nó bất biến, trong khi dirty checking dựa vào việc bạn sửa được entity; và nó không có constructor không tham số, trong khi Hibernate cần tạo object rỗng trước rồi mới set từng field. Record rất hợp làm **DTO projection** và `@Embeddable` (từ Hibernate 6.2), nhưng không hợp làm entity.
@@ -579,9 +600,9 @@ Khác ở cách đối xử với những thuộc tính **không** nằm trong g
 
 ### 3.6. Trả lời mẫu
 
-**Bản 30 giây.** *"Mặc định @ManyToOne và @OneToOne là EAGER, còn collection là LAZY. Tôi đặt hết về LAZY, vì EAGER không tắt được trong từng query và hay gây N+1 ngầm. Với quan hệ đơn, Hibernate đặt vào đó một proxy là class con sinh bằng ByteBuddy; với collection thì là một PersistentBag. Chạm vào chúng thì chúng mới chạy SQL, và việc đó cần Session còn mở; nếu transaction đã đóng thì ra LazyInitializationException. Cách sửa đúng là fetch đủ bằng JOIN FETCH hay EntityGraph, hoặc map sang DTO ngay trong service. Spring Boot bật Open Session In View mặc định nên che mất lỗi này, và tôi luôn tắt nó."*
+**Bản 30 giây.** *"Mặc định @ManyToOne và @OneToOne là EAGER, còn collection là LAZY. Tôi đặt hết về LAZY, vì EAGER không tắt được trong từng query và hay gây N+1 ngầm. Với quan hệ đơn, Hibernate đặt vào đó một proxy là class con sinh bằng ByteBuddy; với collection thì là một wrapper collection của Hibernate. Chạm vào chúng thì chúng mới chạy SQL, và việc đó cần Session còn mở; nếu transaction đã đóng thì ra LazyInitializationException. Cách sửa đúng là fetch đủ bằng JOIN FETCH hay EntityGraph, hoặc map sang DTO ngay trong service. Spring Boot bật Open Session In View mặc định nên che mất lỗi này, và tôi luôn tắt nó."*
 
-**Bản 2 phút.** *"Khi load một TradeOrder, Hibernate không load tài khoản mà gán vào field account một proxy, class Account$HibernateProxy, chỉ biết id. Còn executions là một PersistentBag chưa khởi tạo. Gọi getId trên proxy thì nó trả id ngay; gọi getter khác thì nó vào initialize: nếu Session còn mở thì chạy SELECT, nếu Session đã đóng thì ném LazyInitializationException với chữ 'no Session'. Trong Spring, Session sống theo transaction, nên trả entity ra controller rồi mới chạm quan hệ lazy là lỗi.*
+**Bản 2 phút.** *"Khi load một TradeOrder, Hibernate không load tài khoản mà gán vào field account một proxy, class Account$HibernateProxy, chỉ biết id. Còn executions là một wrapper collection chưa khởi tạo. Gọi getId trên proxy thì nó trả id ngay; gọi getter khác thì nó phải tự khởi tạo: nếu Session còn mở thì chạy SELECT, nếu Session đã đóng thì ném LazyInitializationException với chữ 'no Session'. Trong Spring, Session sống theo transaction, nên trả entity ra controller rồi mới chạm quan hệ lazy là lỗi.*
 
 *Spring Boot che lỗi này bằng Open Session In View, bật mặc định. Một interceptor gắn EntityManager vào thread suốt request, nên lazy load ở controller vẫn chạy được. Nhưng nó chạy ở auto-commit, ngoài transaction, và connection bị giữ tới hết request. Tôi từng thấy pool 10 connection cạn sạch chỉ vì mỗi request lazy-load xong lại gọi HTTP sang service khác mất 2 giây.*
 
@@ -614,6 +635,8 @@ Máy dev có 10 lệnh: 11 câu SQL, vài mili giây, không ai để ý. Produc
 
 Mục 3 đã cho thấy mỗi collection lazy tự chạy một câu SELECT khi bị chạm vào. N+1 chỉ là hệ quả tự nhiên của điều đó khi bạn chạm vào collection của **từng phần tử** trong một danh sách. Ta xem hiện tượng trước, rồi đi qua bốn cách sửa, mỗi cách đánh đổi một thứ khác nhau.
 
+**Cần nhớ:** N+1, `JOIN FETCH`, `@EntityGraph`, `@BatchSize` / `default_batch_fetch_size`, DTO projection, và hai bẫy: phân trang kèm fetch collection, `MultipleBagFetchException`.
+
 **Hiện tượng.** Log thật từ `NPlusOneTest`, với 10 lệnh, mỗi lệnh có 3 lần khớp:
 
 ```
@@ -625,7 +648,7 @@ Hibernate: select e1_0.order_id,e1_0.id,e1_0.price,e1_0.quantity from executions
 [KẾT QUẢ] 10 lệnh, 30 executions, số câu SQL = 11 (1 + N = 1 + 10)
 ```
 
-Câu đầu tiên là "1": lấy danh sách lệnh. Mười câu sau là "N": mỗi vòng lặp chạm vào `executions` của một lệnh, `PersistentBag` của lệnh đó tự khởi tạo bằng một câu SELECT riêng. Hibernate không biết rằng lát nữa bạn sẽ chạm vào cả 10 cái, nên nó không gom lại.
+Câu đầu tiên là "1": lấy danh sách lệnh. Mười câu sau là "N": mỗi vòng lặp chạm vào `executions` của một lệnh, wrapper collection của lệnh đó tự khởi tạo bằng một câu SELECT riêng. Hibernate không biết rằng lát nữa bạn sẽ chạm vào cả 10 cái, nên nó không gom lại.
 
 **Cách 1: JOIN FETCH, lấy cha và con trong cùng một câu.** Chữ `fetch` sau `join` báo cho Hibernate: không chỉ JOIN để lọc, mà dùng luôn dữ liệu bảng con để khởi tạo collection.
 
@@ -795,7 +818,7 @@ Thường trong khoảng 16–100. Quá nhỏ thì vẫn còn nhiều query. Qu�
 Có ba nhược điểm. Không sửa được dữ liệu qua DTO, vì nó không được persistence context quản lý. Phải viết và bảo trì một query riêng cho mỗi màn hình. Và cú pháp `select new` trong JPQL đòi tên class đầy đủ cả package, khá dài dòng. Bù lại, nó nhanh nhất và không bao giờ gây lazy loading. Spring Data còn có **interface projection**: bạn khai một interface chỉ có các getter cần dùng, Spring tự sinh câu select đúng những cột đó (xem [mục 10](#10-spring-data-repository-được-tạo-ra-thế-nào)).
 
 **Hỏi: Làm sao đảm bảo team không đưa N+1 vào code mới?**
-Tôi dựa vào bốn lớp phòng thủ. Một là integration test đếm số câu SQL cho các endpoint quan trọng, dùng Hibernate Statistics (như `SqlStats` trong module) hoặc `QueryCountHolder` của thư viện datasource-proxy. Hai là tắt OSIV, để mọi lazy loading ngoài service nổ lỗi ngay chứ không âm thầm chạy. Ba là bật `default_batch_fetch_size` làm lưới an toàn cho những chỗ lọt lưới. Bốn là review mapping, không cho phép quan hệ EAGER.
+Tôi dựa vào bốn lớp phòng thủ. Một là integration test đếm số câu SQL cho các endpoint quan trọng, dùng Hibernate Statistics (như `SqlStats` trong module) hoặc bộ đếm của thư viện datasource-proxy (`QueryCountHolder`). Hai là tắt OSIV, để mọi lazy loading ngoài service nổ lỗi ngay chứ không âm thầm chạy. Ba là bật `default_batch_fetch_size` làm lưới an toàn cho những chỗ lọt lưới. Bốn là review mapping, không cho phép quan hệ EAGER.
 
 ### 4.6. Trả lời mẫu
 
@@ -827,6 +850,8 @@ Job đồng bộ giá cuối ngày ghi 100.000 bản ghi `MarketTick` bằng `sa
 
 Câu hỏi của mục này là: ai sinh ra id, và sinh vào lúc nào so với câu INSERT? Thời điểm đó quyết định Hibernate có gom được INSERT thành batch hay không.
 
+**Cần nhớ:** `IDENTITY` vs `SEQUENCE`, `allocationSize` (phải khớp `INCREMENT BY`), pooled optimizer, `hibernate.jdbc.batch_size`, `order_inserts`.
+
 **Có năm chiến lược sinh id (`GenerationType`):**
 - **`IDENTITY`**: dùng cột tự tăng của DB (`AUTO_INCREMENT` trên MySQL, `GENERATED ... AS IDENTITY` trên PostgreSQL). DB sinh id **trong lúc chạy INSERT**, nên phải INSERT xong mới biết id.
 - **`SEQUENCE`**: lấy id từ một **sequence**, tức một bộ đếm độc lập trong DB, mỗi lần gọi `nextval` trả về số tiếp theo. Id có được **trước khi INSERT**.
@@ -834,7 +859,11 @@ Câu hỏi của mục này là: ai sinh ra id, và sinh vào lúc nào so với
 - **`TABLE`**: giả lập sequence bằng một bảng đếm, mỗi lần lấy id phải khoá dòng đếm. Chậm và gây tranh chấp giữa các transaction, nên tránh.
 - **`AUTO`**: để Hibernate tự chọn. Hibernate 6 chọn SEQUENCE cho id kiểu số, mặc định mỗi entity một sequence riêng tên `<entity>_SEQ`, bước nhảy 50. Trên DB không có sequence như MySQL, Hibernate **giả lập sequence bằng bảng**, tức là quay về đúng chi phí của `TABLE`.
 
-**Vì sao IDENTITY làm mất batch insert?** Hãy nhớ lại mục 1: persistence context là một map với key `(class, id)`. Ngay khi `persist()` trả về, entity phải đã nằm trong map, nghĩa là Hibernate **cần id ngay lúc đó**. Với SEQUENCE thì dễ, cứ lấy id trước rồi để INSERT chờ tới flush. Nhưng với IDENTITY, id chỉ có sau khi INSERT chạy xong. Hibernate không còn cách nào khác ngoài **chạy INSERT ngay trong `persist()`**. Nó làm điều đó bằng cách tạo một `EntityIdentityInsertAction` (việc INSERT dành riêng cho IDENTITY) và đánh dấu nó là "early insert", tức chèn sớm, không chờ flush:
+**Vì sao IDENTITY làm mất batch insert?** Hãy nhớ lại mục 1: persistence context là một map với key `(class, id)`. Ngay khi `persist()` trả về, entity phải đã nằm trong map, nghĩa là Hibernate **cần id ngay lúc đó**. Với SEQUENCE thì dễ, cứ lấy id trước rồi để INSERT chờ tới flush. Nhưng với IDENTITY, id chỉ có sau khi INSERT chạy xong. Hibernate không còn cách nào khác ngoài **chạy INSERT ngay trong `persist()`**. Cụ thể, việc INSERT của entity IDENTITY được đánh dấu là "early insert", tức chèn sớm, không chờ flush. Khi một việc INSERT được đưa vào hàng đợi thao tác, Hibernate rẽ hai nhánh:
+- **Nếu là IDENTITY (chèn sớm).** Hibernate chạy ngay những INSERT khác đang chờ (để giữ đúng thứ tự), rồi chạy luôn INSERT này, đọc id DB vừa sinh qua `getGeneratedKeys()` của JDBC, và đặt entity vào map với id đó.
+- **Nếu là SEQUENCE hoặc UUID.** Id đã có từ trước, nên INSERT chỉ được thêm vào danh sách chờ. Tới lúc flush, cả danh sách được gửi đi một lượt, và đó là lúc batch phát huy tác dụng.
+
+**Nếu muốn nhìn hai nhánh này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // org.hibernate.action.internal.EntityIdentityInsertAction (Hibernate 6.6)
@@ -854,9 +883,7 @@ else {
 }
 ```
 
-Đọc đoạn thứ hai theo hai nhánh:
-- **Nhánh `if` là IDENTITY.** Hibernate chạy ngay những INSERT khác đang chờ (để giữ đúng thứ tự), rồi chạy luôn INSERT này, đọc id DB vừa sinh qua `getGeneratedKeys()` của JDBC, và đặt entity vào map với id đó.
-- **Nhánh `else` là SEQUENCE hoặc UUID.** Id đã có từ trước, nên INSERT chỉ được thêm vào danh sách `insertions` và nằm chờ. Tới lúc flush, cả danh sách được gửi đi một lượt, và đó là lúc batch phát huy tác dụng.
+> 📎 **Để tra mã nguồn (không cần thuộc):** việc INSERT của IDENTITY là `EntityIdentityInsertAction` (`isEarlyInsert()`); nhánh rẽ nằm ở `ActionQueue#addResolvedEntityInsertAction`; danh sách chờ là field `insertions`.
 
 Với IDENTITY, mỗi `persist()` là một INSERT gửi đi ngay, từng câu một, nên tới lúc flush không còn gì để gom. Kết quả thật từ `BatchInsertTest`, dù đã bật `batch_size=50` và `order_inserts=true`: **`IDENTITY: 100 insert, 100 statement`**. Lưu ý giới hạn này chỉ áp cho INSERT: UPDATE và DELETE của entity IDENTITY vẫn batch được bình thường, vì lúc đó entity đã có id.
 
@@ -870,11 +897,26 @@ private Long id;
 // Hibernate tạo: create sequence tick_seq start with 1 increment by 50
 ```
 
-Hai con số cần khớp nhau: `allocationSize = 50` trong Java và `increment by 50` của sequence trong DB. Ý tưởng là mỗi lần gọi `nextval`, sequence nhảy 50 đơn vị, và Hibernate coi như mình vừa "giữ chỗ" được 50 id. Nó tự cấp phát 50 id đó trong bộ nhớ, hết mới gọi DB lần nữa. Cách cấp phát này gọi là **pooled optimizer**. Mã nguồn thật:
+Hai con số cần khớp nhau: `allocationSize = 50` trong Java và `increment by 50` của sequence trong DB. Ý tưởng là mỗi lần gọi `nextval`, sequence nhảy 50 đơn vị, và Hibernate coi như mình vừa "giữ chỗ" được 50 id. Nó tự cấp phát 50 id đó trong bộ nhớ, hết mới gọi DB lần nữa. Cách cấp phát này gọi là **pooled optimizer**.
+
+Optimizer giữ hai con số: **biên trên** là giá trị sequence trả về gần nhất (đầu cuối của dải đang giữ), và **id kế tiếp** là id sẽ cấp lần tới. Mỗi lần cần id, nó rơi vào một trong ba trường hợp:
+- **Lần đầu tiên.** Gọi `nextval`. Nếu giá trị nhận về chính là giá trị khởi đầu của sequence, nó cấp luôn số đó; còn không, nó lùi lại `allocationSize − 1` để có đầu dải.
+- **Dải hiện tại đã cấp hết** (id kế tiếp vượt biên trên). Gọi `nextval` lấy biên trên mới, rồi lùi 49 để ra đầu dải mới.
+- **Còn lại** thì không gọi DB: trả id kế tiếp rồi tăng nó lên 1, hoàn toàn trong bộ nhớ.
+
+Áp vào sequence `start with 1 increment by 50` và cần 100 id:
+
+| Lần cần id | `nextval` trả về | Biên trên | Dải id được cấp | Ghi chú |
+|---|---|---|---|---|
+| id thứ 1 | 1 | 1 | 1 | Lần đầu, giá trị bằng giá trị khởi đầu nên dải chỉ là chính nó |
+| id thứ 2 | 51 | 51 | 2 … 51 | đầu dải = 51 − 49 = 2; cấp tiếp trong bộ nhớ tới 51 |
+| id thứ 52 | 101 | 101 | 52 … 101 | đầu dải = 101 − 49 = 52 |
+
+**Nếu muốn nhìn ba trường hợp này trong mã nguồn** (để đối chiếu, không cần nhớ; `hiValue` là biên trên, `value` là id kế tiếp):
 
 ```java
 // org.hibernate.id.enhanced.PooledOptimizer#generate (Hibernate 6.6, rút gọn)
-if ( generationState.hiValue == null ) {
+if ( generationState.hiValue == null ) {                       // lần đầu tiên
     generationState.hiValue = callback.getNextValue();
     // the call to obtain next-value just gave us the initialValue
     if ( ( initialValue == -1 && generationState.hiValue.lt( incrementSize ) )
@@ -885,25 +927,14 @@ if ( generationState.hiValue == null ) {
         generationState.value = generationState.hiValue.copy().subtract( incrementSize - 1 );
     }
 }
-else if ( generationState.value.gt( generationState.hiValue ) ) {
+else if ( generationState.value.gt( generationState.hiValue ) ) {   // dải đã cấp hết
     generationState.hiValue = callback.getNextValue();
     generationState.value = generationState.hiValue.copy().subtract( incrementSize - 1 );
 }
-return generationState.value.makeValueThenIncrement();
+return generationState.value.makeValueThenIncrement();         // cấp trong bộ nhớ
 ```
 
-Đoạn này giữ hai con số: `hiValue` là giá trị sequence trả về gần nhất, đóng vai trò **biên trên** của dải đang giữ; `value` là id sẽ cấp tiếp theo. Đọc theo ba nhánh:
-- **Nhánh đầu (`hiValue == null`) là lần đầu tiên.** Hibernate gọi `nextval`. Nếu giá trị nhận về chính là giá trị khởi đầu của sequence, nó cấp luôn số đó; còn không, nó lùi lại `incrementSize - 1` để có đầu dải.
-- **Nhánh thứ hai là khi dải hiện tại đã cấp hết** (`value` vượt `hiValue`). Gọi `nextval` lấy biên trên mới, rồi lùi 49 để ra đầu dải mới.
-- **Còn lại** thì không gọi DB: dòng cuối trả `value` rồi tăng nó lên 1, hoàn toàn trong bộ nhớ.
-
-Áp vào sequence `start with 1 increment by 50` và cần 100 id:
-
-| Lần cần id | `nextval` trả về | hiValue | Dải id được cấp | Ghi chú |
-|---|---|---|---|---|
-| id thứ 1 | 1 | 1 | 1 | Lần đầu, giá trị bằng initialValue nên dải chỉ là chính nó |
-| id thứ 2 | 51 | 51 | 2 … 51 | value = 51 − 49 = 2; cấp tiếp trong bộ nhớ tới 51 |
-| id thứ 52 | 101 | 101 | 52 … 101 | value = 101 − 49 = 52 |
+> 📎 **Để tra mã nguồn (không cần thuộc):** `PooledOptimizer#generate`; biên trên là `hiValue`, id kế tiếp là `value`.
 
 Kết quả: đúng 3 lần gọi sequence cho 100 id. Log thật khớp hoàn toàn: **`SEQUENCE: trước flush 3 statement (chỉ gọi sequence), sau flush 4 statement cho 100 insert`**. Trước flush chỉ có 3 câu `nextval`, mọi INSERT đang nằm chờ. Sau flush thêm đúng một statement nữa: câu `insert into market_ticks ...` được prepare một lần, rồi gửi đi bằng `executeBatch()` hai lần, mỗi lần 50 dòng. Từ 100 round-trip với IDENTITY, giờ còn khoảng 5.
 
@@ -1005,6 +1036,8 @@ Kết quả cuối phải là 1.300. Thực tế, log thật từ `OptimisticLoc
 
 Muốn chọn đúng cách chống, trước hết phải thấy chính xác tiền "biến mất" ở bước nào. Ta vẽ timeline của hai transaction, rồi lần lượt xem ba cách chặn: kiểm tra lúc ghi (optimistic), khoá lúc đọc (pessimistic), và gộp đọc-ghi vào một câu (atomic update).
 
+**Cần nhớ:** lost update, `@Version`, `ObjectOptimisticLockingFailureException`, `@Lock(PESSIMISTIC_WRITE)` (tức `SELECT ... FOR UPDATE`), `SKIP LOCKED`, atomic update.
+
 **Timeline lost update, khi không có cơ chế khoá nào:**
 
 | t | Transaction A (nạp 500) | Transaction B (rút 200) | Giá trị trong DB |
@@ -1031,7 +1064,7 @@ Có field này, Hibernate tự làm hai việc trong mọi câu UPDATE: tăng ve
 | t2 | | đọc (1000, v0) | (1000, 0) |
 | t3 | `update ... set balance=1500, version=1 where id=1 and version=0` → **1 row** → commit | | (1500, 1) |
 | t4 | | `update ... set balance=800, version=1 where id=1 and version=0` → **0 row** | (1500, 1) |
-| t5 | | Hibernate thấy 0 row → `StaleObjectStateException` → rollback | (1500, 1) |
+| t5 | | Hibernate thấy 0 row → ném exception optimistic lock → rollback | (1500, 1) |
 
 Ở t4, B vẫn tưởng version là 0, nhưng trong DB version đã là 1, nên điều kiện `version=0` không khớp row nào. UPDATE ra 0 row nghĩa là "có người đã sửa row này sau khi tôi đọc", và Hibernate biến điều đó thành exception. Còn nếu B chạy UPDATE lúc A **chưa** commit thì sao? Khi đó câu UPDATE của B phải **chờ khoá row** mà A đang giữ; khi A commit, DB đánh giá lại điều kiện trên bản mới nhất (version = 1) và kết quả vẫn là 0 row. Kết quả thật: *"B bị từ chối: ObjectOptimisticLockingFailureException"* và *"Có @Version: Account{... balance=1500.00, version=1} -> khoản nạp của A được bảo toàn"*. Thông điệp lỗi thật:
 
@@ -1041,7 +1074,9 @@ org.springframework.orm.ObjectOptimisticLockingFailureException:
   [com.tutorial.dataaccess.domain.Account#1]
 ```
 
-Cùng một lỗi nhưng mang ba tên qua ba tầng: Hibernate ném `StaleObjectStateException`, JPA bọc thành `OptimisticLockException`, và Spring dịch tiếp thành `ObjectOptimisticLockingFailureException` (lớp con của `OptimisticLockingFailureException`). Trong code Spring, bạn bắt cái cuối.
+Cùng một lỗi nhưng mang ba tên qua ba tầng: Hibernate ném một exception riêng của nó, JPA bọc thành `OptimisticLockException`, và Spring dịch tiếp thành `ObjectOptimisticLockingFailureException` (lớp con của `OptimisticLockingFailureException`). Trong code Spring, bạn bắt cái cuối, và đó cũng là tên cần nói khi phỏng vấn.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** exception gốc của Hibernate là `StaleObjectStateException`.
 
 **Bắt được lỗi rồi thì làm gì?** Có hai lựa chọn: **chạy lại toàn bộ transaction** (đọc lại dữ liệu mới rồi tính lại), hoặc trả **409 Conflict** để người dùng tự quyết. Nếu chọn retry, điều quan trọng là retry phải nằm **ngoài** transaction, để mỗi lần thử là một transaction mới tinh:
 
@@ -1171,7 +1206,7 @@ Dùng `select ... for update skip locked limit N` trong một transaction ngắn
 
 **Bản 2 phút.** *"Lấy ví dụ số dư 1000, A nạp 500, B rút 200. Cả hai cùng đọc 1000, rồi lần lượt ghi 1500 và 800, kết quả cuối là 800. Module ví dụ của tôi tái hiện đúng con số đó.*
 
-*Thêm @Version thì câu UPDATE thành set ..., version=1 where id=1 and version=0. A cập nhật được 1 row, B được 0 row; Hibernate ném StaleObjectStateException, Spring đưa ra ObjectOptimisticLockingFailureException. Tôi retry bằng @Retryable đặt ở một bean không có transaction, bean đó gọi sang bean có @Transactional, để mỗi lần thử là một transaction mới, đọc lại dữ liệu mới; retry trong cùng transaction là vô ích. Với form người dùng mở ra sửa lâu, version đi qua ETag và If-Match.*
+*Thêm @Version thì câu UPDATE thành set ..., version=1 where id=1 and version=0. A cập nhật được 1 row, B được 0 row; Hibernate ném exception, Spring dịch thành ObjectOptimisticLockingFailureException. Tôi retry bằng @Retryable đặt ở một bean không có transaction, bean đó gọi sang bean có @Transactional, để mỗi lần thử là một transaction mới, đọc lại dữ liệu mới; retry trong cùng transaction là vô ích. Với form người dùng mở ra sửa lâu, version đi qua ETag và If-Match.*
 
 *Khi xung đột nhiều thì retry còn tốn hơn chờ, nên tôi chuyển sang @Lock PESSIMISTIC_WRITE: B bị chặn tới khi A commit, rồi đọc được bản mới nhất, không ai phải retry. Cái giá là chờ khoá: PostgreSQL mặc định chờ vô hạn, MySQL chờ 50 giây. Nên tôi đặt lock timeout, giữ transaction ngắn, và luôn khoá theo thứ tự id tăng dần để tránh deadlock; transaction bị chọn làm nạn nhân deadlock thì retry.*
 
@@ -1194,6 +1229,8 @@ Cùng một service chuyển khoản viết bằng Spring, `@Transactional` mặ
 ### 7.2. Bên trong hoạt động thế nào — đi từng bước
 
 Isolation (mức cô lập) trả lời câu hỏi: trong lúc transaction của tôi đang chạy, tôi thấy được bao nhiêu thay đổi của các transaction khác? Mức càng cao thì càng ít thấy, càng an toàn, nhưng càng tốn. Để hiểu mỗi mức chặn được gì, trước hết cần biết những **anomaly** (hiện tượng sai) có thể xảy ra. Ta đi qua từng cái bằng timeline, cùng dùng bảng tài khoản id=1, balance 1000.
+
+**Cần nhớ:** bốn mức isolation và mặc định (MySQL: REPEATABLE READ, PostgreSQL: READ COMMITTED), MVCC và snapshot, consistent read vs current read, write skew.
 
 **Dirty read: đọc phải dữ liệu chưa commit.** T1 đọc được giá trị T2 vừa ghi nhưng chưa commit; sau đó T2 rollback, và T1 đã dùng một con số chưa từng tồn tại:
 
@@ -1279,7 +1316,9 @@ InnoDB còn một cơ chế riêng để chặn phantom ở REPEATABLE READ, g�
 - **PostgreSQL dùng SSI** (Serializable Snapshot Isolation). Nó vẫn chạy trên MVCC như REPEATABLE READ, nhưng theo dõi thêm quan hệ "ai đọc cái mà ai ghi" giữa các transaction. Khi phát hiện một mẫu phụ thuộc nguy hiểm, như write skew ở ví dụ bác sĩ, nó huỷ một bên với lỗi `could not serialize access due to read/write dependencies among transactions` (`40001`).
 - **MySQL thì biến mọi SELECT thường thành `SELECT ... FOR SHARE`**, tức đọc cũng phải lấy khoá chia sẻ. Ví dụ bác sĩ khi đó sẽ thành chờ khoá hoặc deadlock, thay vì ra dữ liệu sai.
 
-**Spring đặt isolation thế nào?** Khi bạn viết `@Transactional(isolation = Isolation.REPEATABLE_READ)`, lời gọi đi qua `JpaTransactionManager`, sang `HibernateJpaDialect.beginTransaction`, và cuối cùng tới `DataSourceUtils.prepareConnectionForTransaction`, nơi thực sự chạm vào connection JDBC:
+**Spring đặt isolation thế nào?** Khi bạn viết `@Transactional(isolation = Isolation.REPEATABLE_READ)`, lời gọi đi từ `JpaTransactionManager` xuống tới một hàm tiện ích chạm thẳng vào connection JDBC. Việc nó làm rất đơn giản. Nếu bạn để `Isolation.DEFAULT`, Spring không động gì vào connection, và bạn nhận mức mặc định của DB. Nếu bạn chỉ định một mức khác với mức connection đang có, Spring nhớ lại mức cũ rồi gọi `setTransactionIsolation`. Vì connection được dùng lại qua pool, khi transaction kết thúc Spring phải đặt lại mức cũ, nếu không request sau mượn phải connection này sẽ chạy ở mức isolation không mong muốn.
+
+**Nếu muốn nhìn đoạn này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // org.springframework.jdbc.datasource.DataSourceUtils (Spring 6.2, rút gọn)
@@ -1293,7 +1332,7 @@ if (isolationLevel != TransactionDefinition.ISOLATION_DEFAULT) {
 // khi kết thúc transaction, resetConnectionAfterTransaction đặt lại mức cũ trước khi trả connection về pool
 ```
 
-Đoạn này rất đơn giản. Nếu bạn để `Isolation.DEFAULT`, Spring không động gì vào connection, và bạn nhận mức mặc định của DB. Nếu bạn chỉ định một mức khác với mức connection đang có, Spring nhớ lại mức cũ rồi gọi `setTransactionIsolation`. Vì connection được dùng lại qua pool, khi transaction kết thúc Spring phải đặt lại mức cũ, nếu không request sau mượn phải connection này sẽ chạy ở mức isolation không mong muốn.
+> 📎 **Để tra mã nguồn (không cần thuộc):** đường đi: `JpaTransactionManager` → `HibernateJpaDialect.beginTransaction` → `DataSourceUtils.prepareConnectionForTransaction`; đặt lại khi kết thúc: `DataSourceUtils.resetConnectionAfterTransaction`.
 
 **Ở tầng JPA còn thêm một lớp "isolation" nữa.** Chạy lại thí nghiệm non-repeatable read nhưng qua JPA, kết quả thật: *"JPA + READ COMMITTED: lần 1 = 1000.00, lần 2 = 1000.00 (DB đã là 2000!)"*. Lần `find` thứ hai lấy object từ persistence context, không xuống DB. Nên dù DB đang ở READ COMMITTED, với những entity đã load, code của bạn thấy hành vi giống REPEATABLE READ. Muốn thấy dữ liệu mới, bạn phải gọi `em.refresh()`.
 
@@ -1375,6 +1414,8 @@ Bảng 50 triệu dòng, query mất 4 giây. Đội đã có index trên `statu
 ### 8.2. Bên trong hoạt động thế nào — đi từng bước
 
 Để biết vì sao index trên `status` vô dụng còn một composite index lại giải được bài toán, cần hình dung index nằm trên đĩa trông ra sao. Mọi quy tắc "cột nào trước, cột nào sau" đều suy ra được từ đó.
+
+**Cần nhớ:** B+tree, composite index và quy tắc leftmost prefix, covering index, `EXPLAIN (ANALYZE)`, sargable.
 
 **Index là một cây B+tree.** Loại index mặc định của cả PostgreSQL lẫn InnoDB là B+tree, một cây luôn cân bằng (mọi lá cách gốc cùng số tầng). Mỗi nút của cây là một **trang** trên đĩa, tức một khối có kích thước cố định mà DB đọc/ghi một lần:
 
@@ -1532,9 +1573,17 @@ public void placeOrder(OrderRequest req) {
 
 Để hiểu vì sao một dịch vụ bên ngoài chậm lại kéo sập cả những API không liên quan, cần biết pool cho mượn connection thế nào, và cái gì xảy ra khi hết connection để cho mượn.
 
+**Cần nhớ:** HikariCP, `maximum-pool-size`, `connection-timeout`, `max-lifetime`, `leak-detection-threshold`, và một ý: `REQUIRES_NEW` cần connection thứ hai.
+
 **Vì sao cần pool?** Mở một connection DB mới rất tốn: phải bắt tay TCP, bắt tay TLS, xác thực, và với PostgreSQL còn phải tạo hẳn một process mới phía server. Tổng cộng từ vài tới vài chục mili giây, quá đắt nếu mỗi request làm một lần. **Connection pool** giải quyết bằng cách giữ sẵn một số connection đã mở. Request **mượn** một connection bằng `getConnection()`, dùng xong thì gọi `close()`. Nhưng connection bạn nhận được thực chất là một proxy bọc ngoài connection thật, nên `close()` không đóng gì cả mà chỉ trả connection về pool. HikariCP là pool mặc định của Spring Boot.
 
-**Một lần mượn đi qua những bước nào?** Đây là mã nguồn thật:
+**Một lần mượn đi qua những bước nào?** Hikari chạy một vòng lặp:
+- **Cố lấy một connection rảnh.** Nếu không có cái nào rảnh, thread **đứng chờ** tối đa `connectionTimeout` (mặc định 30 giây) để ai đó trả lại. Hết giờ mà vẫn không có thì thoát vòng lặp.
+- **Lấy được rồi nhưng connection có thể đã chết.** Nếu nó bị đánh dấu loại bỏ, hoặc đã nằm rảnh khá lâu và kiểm tra thấy không còn sống, Hikari đóng nó, trừ đi thời gian đã chờ, rồi quay lại mượn cái khác.
+- **Connection tốt.** Hikari ghi metric, bật một bộ hẹn giờ cho leak detection (giải thích bên dưới), rồi trả về proxy connection.
+- **Sau vòng lặp**: hết thời gian chờ mà không mượn được, Hikari ném exception.
+
+**Nếu muốn nhìn vòng lặp này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // com.zaxxer.hikari.pool.HikariPool#getConnection (HikariCP 6.3, rút gọn)
@@ -1558,15 +1607,11 @@ metricsTracker.recordBorrowTimeoutStats(startTime);
 throw createTimeoutException(startTime);
 ```
 
-Đọc vòng lặp này như sau:
-- **`connectionBag.borrow(timeout, ...)`** cố lấy một connection rảnh. Nếu không có cái nào rảnh, thread **đứng chờ** tối đa `timeout` (chính là `connectionTimeout`, mặc định 30 giây) để ai đó trả lại. Hết giờ mà vẫn không có thì nhận về `null` và thoát vòng lặp.
-- **Nhánh `if`**: lấy được rồi nhưng connection có thể đã chết. Nếu nó bị đánh dấu loại bỏ, hoặc đã nằm rảnh khá lâu và kiểm tra thấy không còn sống, Hikari đóng nó, trừ đi thời gian đã chờ, rồi quay lại mượn cái khác.
-- **Nhánh `else`**: connection tốt. Hikari ghi metric, bật một bộ hẹn giờ cho leak detection (giải thích bên dưới), rồi trả về proxy connection.
-- **Sau vòng lặp**: hết thời gian chờ mà không mượn được, Hikari ném exception.
+> 📎 **Để tra mã nguồn (không cần thuộc):** `HikariPool#getConnection` → `connectionBag.borrow`; hẹn giờ leak detection: `leakTaskFactory.schedule`; exception tạo trong `createTimeoutException`; giá trị mặc định ở bảng dưới đọc từ `HikariConfig`.
 
-`createTimeoutException` tạo ra `SQLTransientConnectionException` với thông điệp *"... Connection is not available, request timed out after Nms (total=, active=, idle=, waiting=)"*. Bốn con số trong ngoặc là manh mối chẩn đoán đầu tiên: `total` là tổng số connection trong pool, `active` là số đang bị mượn, `idle` là số đang rảnh, `waiting` là số thread đang xếp hàng chờ. Như ở 9.1, `active=10, idle=0` nghĩa là cả 10 connection đều đang bị **giữ**; pool cạn vì người mượn không trả, chứ không phải vì DB chậm.
+Exception ném ra là `SQLTransientConnectionException` với thông điệp *"... Connection is not available, request timed out after Nms (total=, active=, idle=, waiting=)"*. Bốn con số trong ngoặc là manh mối chẩn đoán đầu tiên: `total` là tổng số connection trong pool, `active` là số đang bị mượn, `idle` là số đang rảnh, `waiting` là số thread đang xếp hàng chờ. Như ở 9.1, `active=10, idle=0` nghĩa là cả 10 connection đều đang bị **giữ**; pool cạn vì người mượn không trả, chứ không phải vì DB chậm.
 
-**Các giá trị mặc định cần biết** (đọc từ `HikariConfig` 6.3):
+**Các giá trị mặc định cần biết** (HikariCP 6.3):
 
 | Tham số (`spring.datasource.hikari.*`) | Mặc định | Ý nghĩa và lưu ý |
 |---|---|---|
@@ -1597,7 +1642,7 @@ Chuyện gì đã xảy ra? Transaction ngoài đang cầm connection duy nhất
 
 Nói cách khác, mỗi luồng đi qua method này cần **hai** connection cùng lúc. Ở production với pool 10, hãy hình dung 10 request đồng thời vào method này: cả 10 đều đang giữ connection ngoài và cùng chờ connection thứ hai. Không ai trả, nên tất cả chờ đủ 30 giây rồi cùng lỗi. Đây là **deadlock của pool**, và DB hoàn toàn không biết gì vì nó xảy ra trong ứng dụng. Wiki của HikariCP đưa ra công thức kích thước tối thiểu để tránh: `pool size ≥ Tn × (Cm − 1) + 1`, trong đó `Tn` là số thread tối đa và `Cm` là số connection tối đa một thread giữ cùng lúc. Với 10 thread mỗi thread giữ 2 connection, cần ít nhất 10 × 1 + 1 = 11.
 
-**Leak detection: tìm code mượn mà không trả.** "Leak" ở đây là connection được mượn nhưng không bao giờ được trả, hoặc bị giữ quá lâu. Bật `leak-detection-threshold=60000`, và mỗi lần cho mượn, Hikari hẹn một bộ đếm giờ (chính là `leakTaskFactory.schedule` trong đoạn code trên). Nếu sau 60 giây connection vẫn chưa được trả, Hikari ghi log `Connection leak detection triggered for <conn> on thread <tên thread>, stack trace follows`, kèm một `java.lang.Exception: Apparent connection leak detected` mang **stack trace tại đúng chỗ đã mượn**. Đây là cách nhanh nhất để tìm ra đoạn code có lỗi, ví dụ một chỗ gọi `dataSource.getConnection()` mà không đặt trong try-with-resources.
+**Leak detection: tìm code mượn mà không trả.** "Leak" ở đây là connection được mượn nhưng không bao giờ được trả, hoặc bị giữ quá lâu. Bật `leak-detection-threshold=60000`, và mỗi lần cho mượn, Hikari hẹn một bộ đếm giờ (bước "connection tốt" trong vòng lặp ở trên). Nếu sau 60 giây connection vẫn chưa được trả, Hikari ghi log `Connection leak detection triggered for <conn> on thread <tên thread>, stack trace follows`, kèm một `java.lang.Exception: Apparent connection leak detected` mang **stack trace tại đúng chỗ đã mượn**. Đây là cách nhanh nhất để tìm ra đoạn code có lỗi, ví dụ một chỗ gọi `dataSource.getConnection()` mà không đặt trong try-with-resources.
 
 **Vậy pool nên to bao nhiêu?** Giới hạn thật nằm ở DB chứ không ở ứng dụng. Một DB server 8 core chỉ thực sự chạy song song được khoảng 8 câu lệnh dùng CPU, cộng thêm một ít cho những câu đang chờ đĩa. Thêm connection vượt quá mức đó không làm DB làm được nhiều việc hơn, chỉ làm các câu lệnh tranh nhau CPU, khoá và bộ nhớ đệm nhiều hơn. Wiki HikariCP (trang "About Pool Sizing") đưa công thức khởi điểm: `connections = (core_count × 2) + effective_spindle_count`, trong đó `core_count` là số core của **DB server** và `effective_spindle_count` là số ổ đĩa có thể làm việc song song. Từ con số khởi điểm đó, đo rồi chỉnh. Và luôn nhân với số instance: 20 pod, mỗi pod pool 10, là 200 connection, phải nhỏ hơn `max_connections` của DB (PostgreSQL mặc định chỉ 100). Khi có hàng trăm pod, hãy đặt một proxy pool phía DB như PgBouncer hay RDS Proxy.
 
@@ -1680,7 +1725,20 @@ Một dev mới sửa tên field `status` thành `orderStatus` trong entity và 
 
 Bạn chỉ viết một interface, nhưng lúc chạy lại có một object thật để gọi. Câu hỏi của mục này là object đó được dựng thế nào, và một lời gọi method đi qua những tầng nào trước khi thành SQL. Biết được điều đó thì cả ba hiện tượng ở 10.1 đều có lời giải.
 
-**Lúc khởi động, Spring Data dựng một proxy cho mỗi interface.** Spring Boot tự bật `@EnableJpaRepositories` và quét package của ứng dụng để tìm những interface kế thừa `Repository` (log thật: *"Bootstrapping Spring Data JPA repositories in DEFAULT mode. ... Found 5 JPA repository interfaces."*). Với mỗi interface, nó đăng ký một `JpaRepositoryFactoryBean`, một factory chuyên tạo bean repository. Factory này gọi `RepositoryFactorySupport.getRepository` để lắp ráp object thật:
+**Cần nhớ:** JDK dynamic proxy, `SimpleJpaRepository`, derived query (phân tích lúc khởi động), `@Query` / `@Modifying`, projection, và một ý: repository mặc định `@Transactional(readOnly = true)`.
+
+**Lúc khởi động, Spring Data dựng một proxy cho mỗi interface.** Spring Boot tự bật `@EnableJpaRepositories` và quét package của ứng dụng để tìm những interface kế thừa `Repository` (log thật: *"Bootstrapping Spring Data JPA repositories in DEFAULT mode. ... Found 5 JPA repository interfaces."*). Với mỗi interface, nó đăng ký một factory chuyên tạo bean repository, và factory này lắp ráp object thật như một dây chuyền:
+1. **Tạo target.** Với JPA, target là một object `SimpleJpaRepository`, class có sẵn trong Spring Data chứa code thật cho mọi method CRUD (`save`, `findById`, `findAll`, `delete`...).
+2. **Dựng một proxy bọc target**, và khai báo proxy sẽ implement chính interface của bạn. Nhờ vậy bean có kiểu `TradeOrderRepository` dù bạn chưa từng viết class nào implement nó.
+3. **Gắn các interceptor theo thứ tự.** Mỗi lời gọi method trên proxy sẽ đi lần lượt qua chúng:
+   - trạm **dịch exception**: đổi exception của JPA thành `DataAccessException` của Spring;
+   - trạm **transaction**: đọc các `@Transactional` khai báo trên `SimpleJpaRepository`;
+   - trạm cho **default method** của interface;
+   - trạm **query method**: lo những method bạn tự khai báo (có `@Query` hoặc suy ra từ tên);
+   - trạm **chuyển tiếp**: chuyển lời gọi CRUD sang `SimpleJpaRepository` (hoặc sang code tuỳ biến của bạn).
+4. **Sinh proxy.** Vì proxy dựng theo interface, đây là JDK dynamic proxy.
+
+**Nếu muốn nhìn dây chuyền này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // org.springframework.data.repository.core.support.RepositoryFactorySupport#getRepository (Spring Data Commons 3.5, rút gọn)
@@ -1701,33 +1759,31 @@ result.addAdvice(
 T repository = (T) result.getProxy(classLoader);           // JDK dynamic proxy
 ```
 
-Đọc đoạn này như một dây chuyền lắp ráp:
-1. **Tạo target.** Với JPA, target là một object `SimpleJpaRepository`, class có sẵn trong Spring Data chứa code thật cho mọi method CRUD (`save`, `findById`, `findAll`, `delete`...).
-2. **Dựng một `ProxyFactory`** bọc target, và khai báo proxy sẽ implement chính interface của bạn. Nhờ vậy bean có kiểu `TradeOrderRepository` dù bạn chưa từng viết class nào implement nó.
-3. **Gắn các interceptor (advice) theo thứ tự.** Mỗi lời gọi method trên proxy sẽ đi lần lượt qua chúng. Hai cái đầu do post-processor thêm vào (giải thích ngay dưới). Tiếp theo là interceptor cho default method của interface. Rồi `QueryExecutorMethodInterceptor`, lo những method bạn tự khai báo (có `@Query` hoặc suy ra từ tên). Cuối cùng là `ImplementationMethodExecutionInterceptor`, chuyển lời gọi CRUD sang `SimpleJpaRepository` (hoặc sang code tuỳ biến của bạn).
-4. **Sinh proxy.** Vì proxy dựng theo interface, đây là JDK dynamic proxy.
-
-Hai post-processor được `TransactionalRepositoryFactoryBeanSupport` đăng ký theo thứ tự: `PersistenceExceptionTranslationRepositoryProxyPostProcessor` thêm interceptor dịch exception của JPA thành `DataAccessException` của Spring; rồi `TransactionalRepositoryProxyPostProcessor` thêm `TransactionInterceptor`, interceptor đọc các `@Transactional` khai báo trên `SimpleJpaRepository`.
-
 **Một lời gọi đi qua những tầng nào?** Khi service gọi `orders.findByStatus(NEW)`:
 
 ```
-$Proxy (TradeOrderRepository)
-  → PersistenceExceptionTranslationInterceptor   (bắt PersistenceException → DataAccessException)
-    → TransactionInterceptor                      (tìm @Transactional cho method; query method tự khai báo thì không có)
-      → QueryExecutorMethodInterceptor             (method này có query đã chuẩn bị sẵn → PartTreeJpaQuery.execute)
+proxy (TradeOrderRepository)
+  → trạm dịch exception        (bắt PersistenceException → DataAccessException)
+    → trạm transaction          (tìm @Transactional cho method; query method tự khai báo thì không có)
+      → trạm query method       (method này có query đã chuẩn bị sẵn từ lúc khởi động → chạy luôn)
          SQL: select ... from trade_orders to1_0 left join executions e1_0 on ... where to1_0.status=?
 ```
 
-`findByStatus` là method bạn tự khai báo, nên `QueryExecutorMethodInterceptor` có sẵn một query đã chuẩn bị cho nó (`PartTreeJpaQuery`) và thực thi luôn; lời gọi không bao giờ tới `SimpleJpaRepository`. (Câu SQL có `left join executions` vì method này trong module có gắn `@EntityGraph`.)
+`findByStatus` là method bạn tự khai báo, nên trạm query method có sẵn một query đã chuẩn bị cho nó và thực thi luôn; lời gọi không bao giờ tới `SimpleJpaRepository`. (Câu SQL có `left join executions` vì method này trong module có gắn `@EntityGraph`.)
 
-Còn với `orders.save(order)` thì khác: `QueryExecutorMethodInterceptor` không có query nào cho `save`, nên cho lời gọi đi tiếp xuống `ImplementationMethodExecutionInterceptor`, rồi tới `SimpleJpaRepository.save`, chính là đoạn code chọn persist hay merge ở mục 2. Method này có `@Transactional` riêng, không phải readOnly.
+Còn với `orders.save(order)` thì khác: trạm query method không có query nào cho `save`, nên cho lời gọi đi tiếp xuống trạm chuyển tiếp, rồi tới `SimpleJpaRepository.save`, chính là đoạn code chọn persist hay merge ở mục 2. Method này có `@Transactional` riêng, không phải readOnly.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** factory là `JpaRepositoryFactoryBean`, lắp ráp trong `RepositoryFactorySupport#getRepository`. Hai trạm đầu do `TransactionalRepositoryFactoryBeanSupport` đăng ký qua hai post-processor: `PersistenceExceptionTranslationRepositoryProxyPostProcessor` (→ `PersistenceExceptionTranslationInterceptor`) và `TransactionalRepositoryProxyPostProcessor` (→ `TransactionInterceptor`). Trạm query method là `QueryExecutorMethodInterceptor` (query suy ra từ tên là một `PartTreeJpaQuery`); trạm chuyển tiếp là `ImplementationMethodExecutionInterceptor`.
 
 **Transaction mặc định của repository.** Đây là lời giải cho hiện tượng thứ ba ở 10.1. `SimpleJpaRepository` được đánh `@Transactional(readOnly = true)` ở mức class, còn các method ghi (`save`, `delete`, `flush`...) được đánh `@Transactional` riêng (không readOnly). Vì vậy các method **kế thừa** như `findAll()`, dù được gọi từ chỗ không có transaction, vẫn chạy trong một transaction readOnly ngắn do chính repository mở ra.
 
 Nhưng có một ngoại lệ hay bị bỏ qua: các **query method bạn tự khai báo** trong interface (derived query, `@Query`) **không** thừa hưởng cấu hình đó, vì annotation nằm trên class `SimpleJpaRepository` chứ không nằm trên interface của bạn. Nếu chính method không có `@Transactional`, nó chạy trong transaction của người gọi, hoặc không trong transaction nào cả. Còn khi service đã có transaction, mọi method repository đều tham gia vào transaction đó (propagation `REQUIRED`).
 
-**Derived query được phân tích thế nào?** "Derived query" là query Spring Data tự suy ra từ tên method. `QueryExecutorMethodInterceptor` chuẩn bị query cho mọi method **ngay lúc khởi động**, theo chiến lược mặc định `CREATE_IF_NOT_FOUND`, gồm ba bước ưu tiên: nếu method có `@Query` thì dùng nó; nếu không, tìm named query tên `TradeOrder.findByStatus`; nếu vẫn không có, **suy ra từ tên method** bằng class `PartTree`. Phần đầu tiên của `PartTree` là một biểu thức chính quy nhận dạng tiền tố:
+**Derived query được phân tích thế nào?** "Derived query" là query Spring Data tự suy ra từ tên method. Trạm query method chuẩn bị query cho mọi method **ngay lúc khởi động**, theo chiến lược mặc định `CREATE_IF_NOT_FOUND`, gồm ba bước ưu tiên: nếu method có `@Query` thì dùng nó; nếu không, tìm named query tên `TradeOrder.findByStatus`; nếu vẫn không có, **suy ra từ tên method**.
+
+Khi suy ra từ tên, việc đầu tiên là nhận dạng tiền tố. Tên method phải bắt đầu bằng một động từ thuộc bốn nhóm (tìm: `find`, `read`, `get`, `query`, `search`, `stream`; đếm: `count`; kiểm tra tồn tại: `exists`; xoá: `delete`, `remove`), có thể kèm một đoạn ở giữa bắt đầu bằng chữ hoa (như `Top5`, `Distinct`), và kết thúc phần tiền tố bằng `By`. Nhóm động từ quyết định loại query; phần sau `By` là điều kiện.
+
+**Nếu muốn nhìn quy tắc tiền tố trong mã nguồn** (một biểu thức chính quy, để đối chiếu, không cần nhớ):
 
 ```java
 // org.springframework.data.repository.query.parser.PartTree (Spring Data Commons 3.5)
@@ -1739,15 +1795,17 @@ private static final Pattern PREFIX_TEMPLATE = Pattern.compile( //
         "^(" + QUERY_PATTERN + "|" + COUNT_PATTERN + "|" + EXISTS_PATTERN + "|" + DELETE_PATTERN + ")((\\p{Lu}.*?))??By");
 ```
 
-Biểu thức này nói rằng tên method phải bắt đầu bằng một động từ thuộc bốn nhóm (tìm: `find`, `read`, `get`...; đếm: `count`; kiểm tra tồn tại: `exists`; xoá: `delete`, `remove`), có thể kèm một đoạn ở giữa bắt đầu bằng chữ hoa (như `Top5`, `Distinct`), và kết thúc phần tiền tố bằng `By`. Nhóm động từ quyết định loại query; phần sau `By` là điều kiện. Ta theo dõi Spring Data phân tích method `findTop5ByIdGreaterThanOrderByIdAsc(Long lastSeenId)` (có trong module):
+Ta theo dõi Spring Data phân tích method `findTop5ByIdGreaterThanOrderByIdAsc(Long lastSeenId)` (có trong module):
 
 | Bước | Phần tên | Kết quả |
 |---|---|---|
-| 1 | Khớp `PREFIX_TEMPLATE`: `find` + `Top5` + `By` | Loại query: SELECT; giới hạn 5 dòng |
-| 2 | Phần còn lại tách tại `OrderBy`: `IdGreaterThan` | Tách theo `Or` rồi `And`: một `Part` là thuộc tính `id`, toán tử `GREATER_THAN` |
+| 1 | Khớp mẫu tiền tố: `find` + `Top5` + `By` | Loại query: SELECT; giới hạn 5 dòng |
+| 2 | Phần còn lại tách tại `OrderBy`: `IdGreaterThan` | Tách theo `Or` rồi `And`: một điều kiện trên thuộc tính `id`, toán tử "lớn hơn" |
 | 3 | `IdAsc` | Sắp xếp `id` tăng dần |
 | 4 | Kiểm tra `id` có trong `TradeOrder` | Có; nếu không thì ném `PropertyReferenceException` |
-| 5 | `JpaQueryCreator` dựng Criteria query | SQL thật: `select ... from trade_orders to1_0 where to1_0.id>? order by to1_0.id fetch first ? rows only` |
+| 5 | Dựng Criteria query | SQL thật: `select ... from trade_orders to1_0 where to1_0.id>? order by to1_0.id fetch first ? rows only` |
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** bộ phân tích tên là `PartTree` (mẫu tiền tố: hằng `PREFIX_TEMPLATE`; mỗi điều kiện là một `Part`, toán tử `GREATER_THAN`); Criteria query dựng bởi `JpaQueryCreator`.
 
 Bước 4 là chìa khoá của hiện tượng đầu tiên ở 10.1. Vì mọi bước này chạy lúc khởi động, một tên thuộc tính sai khiến ứng dụng **dừng ngay khi start** (fail fast) với thông điệp dạng `No property 'stauts' found for type 'TradeOrder'`, kèm gợi ý `Did you mean ...` nếu tìm được tên gần giống. Đổi tên field `status` mà quên đổi `findByStatus` thì ứng dụng không chạy lên được, thay vì lỗi lúc người dùng bấm nút.
 
@@ -1755,7 +1813,7 @@ Bước 4 là chìa khoá của hiện tượng đầu tiên ở 10.1. Vì mọi
 
 ### 10.3. Vì sao thiết kế như vậy — trade-off
 
-- **Vì sao dùng proxy và interceptor thay vì sinh code lúc build?** Vì cùng một cơ chế phục vụ được mọi module Spring Data (JPA, MongoDB, JDBC...); mỗi module chỉ cần thay target (`getTargetRepository`) và cách tạo query. Cái giá thứ nhất là việc phân tích dồn vào lúc khởi động, nên hàng trăm repository làm thời gian start tăng rõ; có thể đặt `spring.data.jpa.repositories.bootstrap-mode=deferred` để khởi tạo repository muộn hơn và song song với phần còn lại. Cái giá thứ hai là stack trace dài thêm nhiều tầng proxy.
+- **Vì sao dùng proxy và interceptor thay vì sinh code lúc build?** Vì cùng một cơ chế phục vụ được mọi module Spring Data (JPA, MongoDB, JDBC...); mỗi module chỉ cần thay target và cách tạo query. Cái giá thứ nhất là việc phân tích dồn vào lúc khởi động, nên hàng trăm repository làm thời gian start tăng rõ; có thể đặt `spring.data.jpa.repositories.bootstrap-mode=deferred` để khởi tạo repository muộn hơn và song song với phần còn lại. Cái giá thứ hai là stack trace dài thêm nhiều tầng proxy.
 - **Vì sao phân tích lúc khởi động?** Để fail fast: tên thuộc tính sai, hay JPQL sai cú pháp trong `@Query`, đều lộ ra ngay khi deploy chứ không đợi tới lúc người dùng bấm nút. Riêng native query (`nativeQuery = true`) thì Spring Data không kiểm tra được ngữ nghĩa SQL lúc khởi động.
 - **Derived query hay `@Query`?** Derived query tiện cho điều kiện đơn giản, và đổi tên field là bị phát hiện ngay. Nhưng khi tên method dài như một câu văn (`findByStatusAndAccountIdAndCreatedAtBetweenOrderByCreatedAtDesc`), đó là dấu hiệu nên chuyển sang `@Query` (JPQL vẫn được kiểm tra lúc khởi động), hoặc dùng Specification/Querydsl nếu bộ lọc thay đổi theo đầu vào.
 - **Vì sao repository mặc định `@Transactional(readOnly = true)`?** Để mỗi lời gọi CRUD lẻ tự có transaction (và hưởng tối ưu readOnly ở [mục 1](#1-persistence-context-trạng-thái-entity-dirty-checking-và-flush)) mà bạn không phải khai báo gì. Cái giá là dễ gây hiểu lầm: người ta tưởng gọi nhiều repository liên tiếp là "một transaction", trong khi nếu service không có `@Transactional` thì mỗi lời gọi là một transaction riêng.
@@ -1776,10 +1834,12 @@ Bước 4 là chìa khoá của hiện tượng đầu tiên ở 10.1. Vì mọi
 ### 10.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
 **Hỏi: Repository là JDK proxy hay CGLIB proxy?**
-JDK dynamic proxy, vì proxy được dựng theo **interface** của bạn (dòng `setInterfaces(repositoryInterface, Repository.class, TransactionalProxy.class)` trong mã nguồn ở trên), còn target bên trong là `SimpleJpaRepository`. Các object trả về từ interface projection cũng là JDK proxy, như `jdk.proxy2.$Proxy153` trong log.
+JDK dynamic proxy, vì proxy được dựng theo **interface** của bạn (bước 2 của dây chuyền ở 10.2), còn target bên trong là `SimpleJpaRepository`. Các object trả về từ interface projection cũng là JDK proxy, như `jdk.proxy2.$Proxy153` trong log.
 
 **Hỏi: Muốn thêm method tự viết (custom implementation) vào repository thì làm thế nào?**
-Khai báo một interface phụ, gọi là **fragment**, ví dụ `OrderRepositoryCustom`. Viết class `OrderRepositoryCustomImpl` implement nó; hậu tố `Impl` là quy ước mặc định để Spring Data tự tìm ra class này. Rồi cho repository chính kế thừa thêm fragment. Lúc tạo proxy, Spring Data gộp fragment vào một `RepositoryComposition`, và `ImplementationMethodExecutionInterceptor` sẽ chuyển lời gọi tới đúng class của bạn. Bên trong class đó, bạn inject `EntityManager` hay `JdbcTemplate` như bean bình thường.
+Khai báo một interface phụ, gọi là **fragment**, ví dụ `OrderRepositoryCustom`. Viết class `OrderRepositoryCustomImpl` implement nó; hậu tố `Impl` là quy ước mặc định để Spring Data tự tìm ra class này. Rồi cho repository chính kế thừa thêm fragment. Lúc tạo proxy, Spring Data gộp fragment vào cùng `SimpleJpaRepository`, và trạm chuyển tiếp sẽ chuyển lời gọi tới đúng class của bạn. Bên trong class đó, bạn inject `EntityManager` hay `JdbcTemplate` như bean bình thường.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** chỗ gộp fragment là `RepositoryComposition`; trạm chuyển tiếp là `ImplementationMethodExecutionInterceptor`.
 
 **Hỏi: `PagingAndSortingRepository` có `save()` không?**
 Từ Spring Data 3.0 thì **không**, vì nó không còn kế thừa `CrudRepository` nữa. Repository nào chỉ extend `PagingAndSortingRepository` sẽ mất `save` và `findById`. Hãy dùng `JpaRepository`, interface gộp sẵn `ListCrudRepository` và `ListPagingAndSortingRepository`, lại thêm `flush`, `saveAndFlush`, `getReferenceById`...; hoặc kế thừa cả hai interface.
@@ -1797,11 +1857,11 @@ Khi viết báo cáo phức tạp (window function, CTE), khi ghi hàng loạt l
 
 **Bản 30 giây.** *"Lúc khởi động, Spring Data tạo cho mỗi interface một JDK dynamic proxy, bên trong là một SimpleJpaRepository. Mỗi lời gọi đi qua một chuỗi interceptor: dịch exception, rồi TransactionInterceptor, rồi một interceptor chạy những method có @Query hoặc query suy ra từ tên, và cuối cùng các method CRUD được chuyển sang SimpleJpaRepository. Query suy ra từ tên được phân tích ngay lúc khởi động, nên sai tên thuộc tính thì ứng dụng không start được. SimpleJpaRepository mặc định @Transactional(readOnly = true), các method ghi có @Transactional riêng; nhưng query method tự khai báo thì không thừa hưởng, nên method @Modifying phải nhận transaction từ service."*
 
-**Bản 2 phút.** *"Trong RepositoryFactorySupport.getRepository, Spring Data tạo một SimpleJpaRepository làm target, dựng ProxyFactory theo interface của tôi, cho post-processor thêm interceptor dịch exception và TransactionInterceptor, rồi thêm interceptor cho query method và interceptor chuyển tiếp sang implementation.*
+**Bản 2 phút.** *"Lúc khởi động, factory của Spring Data tạo một SimpleJpaRepository làm target, dựng ProxyFactory theo interface của tôi, cho post-processor thêm interceptor dịch exception và TransactionInterceptor, rồi thêm interceptor cho query method và interceptor chuyển tiếp sang implementation.*
 
 *Khi tôi gọi findByStatus, interceptor query thấy method này đã có sẵn một query chuẩn bị từ lúc khởi động, và chạy luôn. Khi tôi gọi save, lời gọi đi xuống SimpleJpaRepository.save, nơi chọn persist hay merge dựa vào isNew.*
 
-*Query được chuẩn bị lúc khởi động theo thứ tự: dùng @Query nếu có, rồi tới named query, cuối cùng suy ra từ tên method. Khi suy ra từ tên, PartTree nhận tiền tố kiểu find, count, exists hay delete kết thúc bằng By, tách phần sau theo Or và And, rồi kiểm tra từng thuộc tính có tồn tại trên entity không. Vì vậy đổi tên field mà quên sửa method là ứng dụng không start được. Projection interface cũng đi qua đây: closed projection chỉ select đúng các cột cần và trả về JDK proxy, còn open projection dùng SpEL thì phải load cả entity.*
+*Query được chuẩn bị lúc khởi động theo thứ tự: dùng @Query nếu có, rồi tới named query, cuối cùng suy ra từ tên method. Khi suy ra từ tên, bộ phân tích tên nhận tiền tố kiểu find, count, exists hay delete kết thúc bằng By, tách phần sau theo Or và And, rồi kiểm tra từng thuộc tính có tồn tại trên entity không. Vì vậy đổi tên field mà quên sửa method là ứng dụng không start được. Projection interface cũng đi qua đây: closed projection chỉ select đúng các cột cần và trả về JDK proxy, còn open projection dùng SpEL thì phải load cả entity.*
 
 *Có ba bẫy tôi luôn chú ý. deleteBy dạng derived load từng entity rồi remove từng cái, nên với dữ liệu lớn tôi dùng @Modifying delete. @Modifying bỏ qua persistence context, nên tôi bật clearAutomatically. Và mỗi lời gọi repository nằm ngoài một service @Transactional là một transaction riêng."*
 

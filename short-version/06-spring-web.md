@@ -80,11 +80,13 @@ Team bạn có ba "hiện tượng lạ" trong cùng một tuần:
 2. Một interceptor ghi metric "số request lỗi" trong `afterCompletion(..., Exception ex)` bằng cách đếm `ex != null`. Dashboard báo gần như 0 lỗi, trong khi log đầy `OrderNotFoundException` và client nhận 404 liên tục.
 3. Token hết hạn thì client nhận body JSON kiểu khác hẳn mọi lỗi còn lại, dù team đã có `@RestControllerAdvice` trả `ProblemDetail` cho mọi exception.
 
-Cả ba đều có chung một gốc: không nắm được thứ tự các bước bên trong `DispatcherServlet.doDispatch` và vị trí của filter so với nó. Phần dưới đi qua đúng mã nguồn để thấy cả ba là hệ quả tất yếu, không phải bug.
+Cả ba đều có chung một gốc: không nắm được thứ tự các bước bên trong `DispatcherServlet` và vị trí của filter so với nó. Phần dưới đi qua đúng mã nguồn để thấy cả ba là hệ quả tất yếu, không phải bug.
 
 ### 1.2. Bên trong hoạt động thế nào — đi từng bước
 
 Cả ba hiện tượng ở trên đều phụ thuộc vào **thứ tự**: cái gì chạy trước, cái gì chạy sau, và lúc một bước chạy thì response đã được gửi đi hay chưa. Vì vậy ta sẽ đi theo đúng một request `POST /api/v1/orders` từ lúc nó chạm vào Tomcat cho tới khi response rời đi.
+
+**Cần nhớ:** `DispatcherServlet`, `Filter`, `HandlerMapping`, `HandlerAdapter`, `HandlerInterceptor` (ba móc `preHandle` / `postHandle` / `afterCompletion`), và một ý: response **đã commit** ngay khi body được ghi, trước cả `postHandle`.
 
 **Request đi từ socket tới Spring như thế nào?** Spring Boot nhúng sẵn Tomcat làm web server. Bên trong Tomcat có ba nhóm thread chia nhau việc:
 
@@ -94,9 +96,17 @@ Cả ba hiện tượng ở trên đều phụ thuộc vào **thứ tự**: cái
 
 Khi request đã có đủ dữ liệu, Poller giao socket cho một worker rảnh. Từ thời điểm này, **toàn bộ request chạy trên đúng thread worker đó** cho tới khi response được ghi xong. Mô hình này gọi là thread-per-request, và giới hạn của nó được phân tích ở [mục 6](#6-thread-per-request-tomcat-thread-pool-và-cascading-failure).
 
-Worker làm tiếp các việc sau, theo thứ tự: đọc dòng đầu và header của HTTP request (`Http11Processor`), đi qua vài tầng nội bộ của Tomcat (`CoyoteAdapter` → `StandardWrapperValve`), rồi gọi `ApplicationFilterChain.doFilter`, tức là chạy **chuỗi Servlet Filter**. Filter cuối cùng trong chuỗi mới gọi vào `DispatcherServlet.service(...)`, điểm đầu tiên thuộc về Spring MVC.
+Worker đọc dòng đầu và header của HTTP request, đi qua vài tầng nội bộ của Tomcat, rồi chạy **chuỗi Servlet Filter**. Filter cuối cùng trong chuỗi mới gọi vào `DispatcherServlet`, điểm đầu tiên thuộc về Spring MVC. Tính từ đó, request đi qua ba tầng rõ rệt:
 
-Cách nhanh nhất để thấy các tầng này là nhìn một stack trace thật. Đoạn dưới là stack khi method `boom()` của controller ném exception trong test. Trong test, MockMvc thay Tomcat bằng `MockFilterChain`; trên Tomcat thật, chỗ đó là `ApplicationFilterChain`. Stack trace đọc **từ dưới lên**: dòng dưới cùng là thứ chạy trước, dòng trên cùng là nơi exception xảy ra.
+1. **Tầng filter.** Đầu tiên là vài filter Spring Boot tự đăng ký (đặt encoding UTF-8, đọc form, gắn request vào ThreadLocal), sau đó tới filter của Spring Security nếu app có, rồi tới filter do bạn viết. Mỗi filter có một số order; order càng nhỏ thì filter càng chạy sớm.
+2. **Tầng servlet.** Phần đầu của `DispatcherServlet` gắn locale và request hiện tại vào ThreadLocal (để code ở đâu cũng lấy được request đang xử lý), rồi chuyển vào method điều phối chính.
+3. **Tầng handler.** "Handler" là thứ thực sự xử lý request, ở đây là method controller. Adapter chuẩn bị tham số, rồi gọi method controller bằng reflection.
+
+Điều đáng nhớ nhất: filter nằm **bên ngoài** `DispatcherServlet`. Mọi cơ chế của Spring MVC (interceptor, `@ControllerAdvice`) đều nằm bên trong. Hệ quả của điều này sẽ quay lại ở hiện tượng thứ ba.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** các tầng Tomcat trước filter: `Http11Processor` → `CoyoteAdapter` → `StandardWrapperValve` → `ApplicationFilterChain.doFilter`. Ba filter Boot tự đăng ký: `CharacterEncodingFilter`, `FormContentFilter`, `RequestContextFilter` (order `-105`); filter Security là `DelegatingFilterProxy` (order `-100`). Tầng servlet: `FrameworkServlet.processRequest` → `doService` → `doDispatch`. Tầng handler: `RequestMappingHandlerAdapter` → `InvocableHandlerMethod.doInvoke`.
+
+**Nếu muốn nhìn ba tầng này trên một stack trace thật:** đoạn dưới là stack khi method `boom()` của controller ném exception trong test. Trong test, MockMvc thay Tomcat bằng `MockFilterChain`; trên Tomcat thật, chỗ đó là `ApplicationFilterChain`. Stack trace đọc **từ dưới lên**: dòng dưới cùng là thứ chạy trước, dòng trên cùng là nơi exception xảy ra. Đây là phần để đối chiếu khi debug, không cần nhớ từng dòng; chỉ cần nhận ra ba khối: filter (dưới), servlet (giữa), handler (trên).
 
 ```
 java.lang.IllegalStateException: secret internal detail: DB password=...
@@ -105,13 +115,13 @@ java.lang.IllegalStateException: secret internal detail: DB password=...
   at o.s.web.method.support.InvocableHandlerMethod.invokeForRequest(InvocableHandlerMethod.java:191)
   at o.s.web.servlet.mvc.method.annotation.ServletInvocableHandlerMethod.invokeAndHandle(...:118)
   at o.s.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter.invokeHandlerMethod(...:991)
-  at o.s.web.servlet.mvc.method.AbstractHandlerMethodAdapter.handle(AbstractHandlerMethodAdapter.java:87)
+  at o.s.web.servlet.mvc.method.AbstractHandlerMethodAdapter.handle(AbstractHandlerMethodAdapter.java:87)   <- tầng handler bắt đầu
   at o.s.web.servlet.DispatcherServlet.doDispatch(DispatcherServlet.java:1089)
   at o.s.web.servlet.DispatcherServlet.doService(DispatcherServlet.java:979)
   at o.s.web.servlet.FrameworkServlet.processRequest(FrameworkServlet.java:1014)
   at o.s.web.servlet.FrameworkServlet.doGet(FrameworkServlet.java:903)
   at jakarta.servlet.http.HttpServlet.service(HttpServlet.java:564)
-  at o.s.web.servlet.FrameworkServlet.service(FrameworkServlet.java:885)
+  at o.s.web.servlet.FrameworkServlet.service(FrameworkServlet.java:885)   <- tầng servlet bắt đầu
   at com.tutorial.web.pipeline.RequestIdFilter.doFilterInternal(RequestIdFilter.java:47)   <- filter của bạn
   at o.s.web.filter.RequestContextFilter.doFilterInternal(RequestContextFilter.java:100)
   at o.s.web.filter.FormContentFilter.doFilterInternal(FormContentFilter.java:93)
@@ -119,22 +129,31 @@ java.lang.IllegalStateException: secret internal detail: DB password=...
   ... (Tomcat: ApplicationFilterChain, StandardWrapperValve, CoyoteAdapter, Http11Processor, NioEndpoint$SocketProcessor)
 ```
 
-Đọc từ dưới lên, bạn sẽ thấy request đi qua ba tầng rõ rệt:
-
-1. **Tầng filter.** Ba filter đầu (`CharacterEncodingFilter`, `FormContentFilter`, `RequestContextFilter`) là filter Spring Boot tự đăng ký, sau đó tới `RequestIdFilter` do ta viết. Nếu app có Spring Security, filter của nó (`DelegatingFilterProxy`, order `-100`) sẽ nằm giữa `RequestContextFilter` (order `-105`) và filter của bạn. Order càng nhỏ thì filter càng chạy sớm.
-2. **Tầng servlet.** `FrameworkServlet.processRequest` gắn locale và đối tượng request hiện tại vào ThreadLocal (để code ở đâu cũng lấy được request đang xử lý), rồi gọi `doService`, và `doService` gọi `doDispatch`.
-3. **Tầng handler.** "Handler" là thứ thực sự xử lý request, ở đây là method controller. `RequestMappingHandlerAdapter` chuẩn bị tham số, rồi `InvocableHandlerMethod.doInvoke` gọi method controller bằng reflection.
-
-Điều đáng nhớ nhất: filter nằm **bên ngoài** `DispatcherServlet`. Mọi cơ chế của Spring MVC (interceptor, `@ControllerAdvice`) đều nằm bên trong. Hệ quả của điều này sẽ quay lại ở hiện tượng thứ ba.
-
-**Trái tim của Spring MVC là method `DispatcherServlet.doDispatch`.** Mọi request đều đi qua method này, và thứ tự các dòng trong nó giải thích được cả ba hiện tượng ở 1.1. Trước khi đọc code, cần biết bốn khái niệm mà nó dùng:
+**Trái tim của Spring MVC là method điều phối của `DispatcherServlet`.** Mọi request đều đi qua method này, và thứ tự các bước trong nó giải thích được cả ba hiện tượng ở 1.1. Nó dùng bốn khái niệm:
 
 - **`HandlerMapping`**: tra xem request này do ai xử lý. Với `@RequestMapping`, nó tìm ra method controller khớp URL và HTTP method.
-- **`HandlerExecutionChain`**: kết quả của bước tra cứu, gồm handler (method controller) cộng danh sách interceptor áp dụng cho request đó.
-- **`HandlerAdapter`**: biết cách *gọi* một loại handler cụ thể. Spring hỗ trợ nhiều kiểu handler khác nhau, mỗi kiểu cần một adapter riêng; với method `@RequestMapping` thì adapter là `RequestMappingHandlerAdapter`.
+- **Chuỗi thực thi (execution chain)**: kết quả của bước tra cứu, gồm handler (method controller) cộng danh sách interceptor áp dụng cho request đó.
+- **`HandlerAdapter`**: biết cách *gọi* một loại handler cụ thể. Spring hỗ trợ nhiều kiểu handler khác nhau, mỗi kiểu cần một adapter riêng; method `@RequestMapping` có adapter riêng của nó.
 - **`HandlerInterceptor`**: móc của bạn chạy quanh controller, có ba method `preHandle` (trước), `postHandle` (sau khi controller trả về) và `afterCompletion` (cuối cùng, giống `finally`).
 
-Mã nguồn Spring 6.2.19, đã bỏ phần multipart, last-modified và async cho gọn. Các số (1) tới (7') đánh dấu thứ tự bước:
+Các bước, theo đúng thứ tự:
+
+1. **Tìm handler.** Spring hỏi lần lượt từng `HandlerMapping`; mapping đầu tiên nhận request thì thắng, không xét tiếp. Không ai nhận thì đi nhánh 404.
+2. **Tìm adapter** biết cách gọi handler đó, cũng theo kiểu "ai nhận trước thì thắng".
+3. **Chạy `preHandle`** của các interceptor. Một interceptor trả `false` là dừng luôn, controller không chạy.
+4. **Gọi controller** qua adapter. Bên trong bước này có ba việc: dựng tham số (đọc body, validate), gọi method, và **ghi body ra response ngay** khi method trả về.
+5. **Chạy `postHandle`**, chỉ khi bước 4 không ném exception.
+6. **Xử lý kết quả tập trung.** Nếu có exception thì giao cho chuỗi `HandlerExceptionResolver` (mục 4); có view thì render; cuối cùng gọi `afterCompletion`.
+7. **Lưới an toàn.** Nếu exception không resolver nào xử lý được, nó được bắt ở vòng ngoài cùng, `afterCompletion` vẫn chạy (lần này nhận exception thật), rồi exception bay ra Tomcat.
+
+Có hai điểm quan trọng hơn cả:
+
+- **Thứ tự cố định:** tìm handler → tìm adapter → `preHandle` → gọi controller → `postHandle`.
+- **Exception không bay ra ngoài ngay.** Khi controller ném lỗi ở bước 4, Spring chỉ *cất* exception vào một biến rồi chạy tiếp xuống bước 6. Nghĩa là `postHandle` bị nhảy qua, nhưng việc xử lý lỗi và dọn dẹp vẫn diễn ra ở một chỗ tập trung. Ngay cả `Error` (như `StackOverflowError`) cũng được bọc lại thành `ServletException` để đi cùng đường đó.
+
+Vì "người đầu tiên thắng" ở bước 1, thứ tự trong danh sách mapping là quan trọng: nếu hai `HandlerMapping` cùng nhận được một URL, cái đứng trước sẽ thắng mà không có cảnh báo nào.
+
+**Nếu muốn nhìn các bước này trong mã nguồn:** Spring 6.2.19, đã bỏ phần multipart, last-modified và async cho gọn. Các số (1) tới (7') ứng với 7 bước ở trên. Đây là phần để đối chiếu, không cần nhớ tên method:
 
 ```java
 // org.springframework.web.servlet.DispatcherServlet#doDispatch (rút gọn)
@@ -173,12 +192,7 @@ protected void doDispatch(HttpServletRequest request, HttpServletResponse respon
 }
 ```
 
-Đọc method này, có hai điểm quan trọng hơn cả:
-
-- **Thứ tự cố định:** tìm handler → tìm adapter → `preHandle` → gọi controller → `postHandle`. Nếu `preHandle` trả `false` thì dừng luôn, controller không chạy.
-- **Exception không bay ra ngoài ngay.** Khối `catch` bên trong chỉ cất exception vào biến `dispatchException`, rồi luồng chạy tiếp xuống `processDispatchResult` ở bước (6). Nghĩa là controller ném lỗi ở bước (4) thì dòng `applyPostHandle` ở bước (5) bị nhảy qua, nhưng việc xử lý lỗi và dọn dẹp vẫn diễn ra ở một chỗ tập trung. Ngay cả `Error` (như `StackOverflowError`) cũng được bọc lại thành `ServletException` để đi cùng đường đó.
-
-Bước (1) và (2) dùng chung một kiểu tìm kiếm rất đơn giản: duyệt danh sách theo thứ tự, ai nhận được request thì lấy người đó, không xét tiếp. Đây là `getHandler`:
+Bước (1) bên trong chỉ là một vòng lặp "ai nhận trước thì thắng":
 
 ```java
 // DispatcherServlet#getHandler (nguyên văn)
@@ -187,7 +201,7 @@ protected HandlerExecutionChain getHandler(HttpServletRequest request) throws Ex
         for (HandlerMapping mapping : this.handlerMappings) {
             HandlerExecutionChain handler = mapping.getHandler(request);
             if (handler != null) {
-                return handler;
+                return handler;     // mapping đầu tiên trả về khác null thắng
             }
         }
     }
@@ -195,34 +209,40 @@ protected HandlerExecutionChain getHandler(HttpServletRequest request) throws Ex
 }
 ```
 
-Vì "người đầu tiên thắng", thứ tự trong danh sách là quan trọng: nếu hai `HandlerMapping` cùng nhận được một URL, cái đứng trước sẽ thắng mà không có cảnh báo nào.
+> 📎 **Để tra mã nguồn (không cần thuộc):** method điều phối là `DispatcherServlet.doDispatch`; bước 1 = `getHandler`, bước 2 = `getHandlerAdapter`, bước 6 = `processDispatchResult`, bước 7' = khối `catch` ngoài cùng gọi `triggerAfterCompletion`. "Chuỗi thực thi" là class `HandlerExecutionChain`; biến cất exception là `dispatchException`.
 
-**Interceptor được gọi theo thứ tự nào?** Code gọi ba method của interceptor nằm trong `HandlerExecutionChain`. Chỗ cần để ý là biến `interceptorIndex`: nó ghi lại vị trí của interceptor cuối cùng đã `preHandle` **thành công**. Khi dọn dẹp, `afterCompletion` chỉ chạy **ngược** từ vị trí đó về 0, nên interceptor nào chưa kịp chạy `preHandle` thì cũng không bị gọi `afterCompletion`.
+**Interceptor được gọi theo thứ tự nào?** Ba quy tắc, và cả ba đều nhằm mô phỏng các khối `try/finally` lồng nhau:
+
+- `preHandle` chạy **xuôi** (interceptor 0, 1, 2...). Spring ghi nhớ **vị trí của interceptor cuối cùng đã `preHandle` thành công**. Interceptor nào trả `false` thì vòng lặp dừng, Spring gọi `afterCompletion` để dọn những interceptor đã chạy trước nó, rồi báo cho bước điều phối dừng lại.
+- `postHandle` chạy **ngược** (từ cuối về 0), giống cách các khối lồng nhau được thoát ra từ trong ra ngoài.
+- `afterCompletion` cũng chạy ngược, nhưng bắt đầu từ **vị trí đã ghi nhớ** chứ không phải từ cuối danh sách. Vì vậy interceptor nào chưa kịp chạy `preHandle` thì cũng không bị gọi `afterCompletion`. Nếu một `afterCompletion` ném lỗi, Spring chỉ ghi log rồi tiếp tục gọi các interceptor còn lại, để một interceptor hỏng không làm những cái khác mất cơ hội dọn dẹp.
+
+**Nếu muốn nhìn ba quy tắc này trong mã nguồn** (nguyên văn, bỏ javadoc; để đối chiếu, không cần nhớ):
 
 ```java
-// org.springframework.web.servlet.HandlerExecutionChain (nguyên văn, bỏ javadoc)
+// org.springframework.web.servlet.HandlerExecutionChain
 boolean applyPreHandle(HttpServletRequest request, HttpServletResponse response) throws Exception {
     for (int i = 0; i < this.interceptorList.size(); i++) {
         HandlerInterceptor interceptor = this.interceptorList.get(i);
         if (!interceptor.preHandle(request, response, this.handler)) {
-            triggerAfterCompletion(request, response, null);
+            triggerAfterCompletion(request, response, null);   // dọn các interceptor đã chạy
             return false;
         }
-        this.interceptorIndex = i;
+        this.interceptorIndex = i;                               // ghi nhớ vị trí preHandle thành công
     }
     return true;
 }
 
 void applyPostHandle(HttpServletRequest request, HttpServletResponse response, @Nullable ModelAndView mv)
         throws Exception {
-    for (int i = this.interceptorList.size() - 1; i >= 0; i--) {
+    for (int i = this.interceptorList.size() - 1; i >= 0; i--) {   // chạy ngược
         HandlerInterceptor interceptor = this.interceptorList.get(i);
         interceptor.postHandle(request, response, this.handler, mv);
     }
 }
 
 void triggerAfterCompletion(HttpServletRequest request, HttpServletResponse response, @Nullable Exception ex) {
-    for (int i = this.interceptorIndex; i >= 0; i--) {
+    for (int i = this.interceptorIndex; i >= 0; i--) {             // ngược, từ vị trí đã ghi nhớ
         HandlerInterceptor interceptor = this.interceptorList.get(i);
         try {
             interceptor.afterCompletion(request, response, this.handler, ex);
@@ -234,13 +254,15 @@ void triggerAfterCompletion(HttpServletRequest request, HttpServletResponse resp
 }
 ```
 
-Đọc ba method này:
+> 📎 **Để tra mã nguồn (không cần thuộc):** ba method trên là `applyPreHandle` / `applyPostHandle` / `triggerAfterCompletion`; vị trí đã ghi nhớ là field `interceptorIndex`.
 
-- `applyPreHandle` chạy **xuôi** (0, 1, 2...). Interceptor nào trả `false` thì vòng lặp dừng, gọi `triggerAfterCompletion` để dọn những interceptor đã chạy trước nó, rồi báo `false` về `doDispatch`.
-- `applyPostHandle` chạy **ngược** (từ cuối về 0), giống cách các khối lồng nhau được thoát ra từ trong ra ngoài.
-- `triggerAfterCompletion` cũng chạy ngược, nhưng bắt đầu từ `interceptorIndex` chứ không phải từ cuối danh sách. Nếu một `afterCompletion` ném lỗi, Spring chỉ ghi log rồi tiếp tục gọi các interceptor còn lại, để một interceptor hỏng không làm những cái khác mất cơ hội dọn dẹp.
+**Exception được xử lý ở đâu?** Ở bước 6. Bước này quyết định số phận của exception đã được cất lại, theo thứ tự:
 
-**Exception được xử lý ở đâu?** Ở bước (6), method `processDispatchResult`. Đây là đoạn quyết định số phận của exception mà `doDispatch` đã cất lại:
+- Nếu có exception, Spring đưa nó cho **chuỗi `HandlerExceptionResolver`** (các bộ xử lý lỗi, trong đó có cái gọi tới `@ExceptionHandler` của bạn, xem mục 4). Resolver ghi response lỗi.
+- Render view chỉ chạy khi có view cần vẽ (trang HTML bằng Thymeleaf chẳng hạn). Với REST API, body đã được ghi thẳng ra response nên bước này bị bỏ qua.
+- Cuối cùng gọi `afterCompletion` với tham số exception là **`null`**. Comment của chính Spring nói rõ lý do: exception (nếu có) đã được xử lý rồi. Đây là chi tiết giải thích hiện tượng thứ hai ở 1.1.
+
+**Nếu muốn nhìn bước 6 trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // DispatcherServlet#processDispatchResult (rút gọn)
@@ -259,31 +281,27 @@ if (mappedHandler != null) {
 }
 ```
 
-Đọc đoạn này theo thứ tự:
+**Ghép tất cả lại cho một request thành công.** Bảng dưới là output thật của test `FilterInterceptorOrderTest`. Trong test, filter `RequestIdFilter` và interceptor `TimingInterceptor` in ra một dòng `[TRACE]` ở mỗi bước, nên ta đặt được từng dòng output cạnh bước tương ứng ở trên:
 
-- Nếu có exception, Spring đưa nó cho **chuỗi `HandlerExceptionResolver`** (các bộ xử lý lỗi, trong đó có cái gọi tới `@ExceptionHandler` của bạn, xem mục 4). Resolver ghi response lỗi và trả về một `ModelAndView`.
-- `render` chỉ chạy khi có view cần vẽ (trang HTML bằng Thymeleaf chẳng hạn). Với REST API, body đã được ghi thẳng ra response nên `mv` là `null` và bước này bị bỏ qua.
-- Dòng cuối gọi `afterCompletion` với tham số exception là **`null`**. Comment của chính Spring nói rõ lý do: exception (nếu có) đã được xử lý rồi. Đây là chi tiết giải thích hiện tượng thứ hai ở 1.1.
-
-**Ghép tất cả lại cho một request thành công.** Bảng dưới là output thật của test `FilterInterceptorOrderTest`. Trong test, filter `RequestIdFilter` và interceptor `TimingInterceptor` in ra một dòng `[TRACE]` ở mỗi bước, nên ta đặt được từng dòng output cạnh vị trí tương ứng trong mã nguồn ở trên:
-
-| Bước | Dòng `[TRACE]` thật | Ở đâu trong code | Giải thích |
+| Bước | Dòng `[TRACE]` thật | Spring đang làm gì | Giải thích |
 |---|---|---|---|
-| 0 | `FILTER before POST /api/v1/orders` | `RequestIdFilter.doFilterInternal`, trước `chain.doFilter` | Filter đặt `X-Request-Id` vào header và MDC. Nó chưa biết controller nào sẽ xử lý. |
-| 1 | (không in) | `getHandler` | `RequestMappingHandlerMapping` khớp `POST` + `/api/v1/orders` với `OrderController#place`, gói cùng `TimingInterceptor` (đăng ký cho `/api/**`) thành `HandlerExecutionChain`. |
-| 2 | (không in) | `getHandlerAdapter` | Handler là `HandlerMethod`, adapter nhận nó là `RequestMappingHandlerAdapter`. |
-| 3 | `INTERCEPTOR preHandle handler=OrderController#place` | `applyPreHandle` | Interceptor biết tên method, filter thì không. `interceptorIndex` = 0. |
-| 4a | (không in) | `ha.handle` → argument resolver | Jackson đọc JSON thành `PlaceOrderRequest`, `@Valid` chạy Hibernate Validator, header `Idempotency-Key` được lấy ra (mục 2, 3). |
-| 4b | `CONTROLLER place` | `InvocableHandlerMethod.doInvoke` | Method controller chạy, trả `ResponseEntity<Order>`. |
-| 4c | (không in) | `HttpEntityMethodProcessor` | Return value handler đặt status 201, header `Location`, rồi converter Jackson ghi JSON và **flush** stream. Response đã **commit**: status và header đã gửi xuống socket. |
-| 5 | `INTERCEPTOR postHandle committed=true` | `applyPostHandle` | `res.isCommitted()` là `true`. Mọi `setHeader` từ đây bị Tomcat bỏ qua. `mv` là `null` vì REST không có view. |
-| 6 | (không in) | `processDispatchResult` | Không có exception, `mv == null` nên không render. |
-| 7 | `INTERCEPTOR afterCompletion took=…us` | `triggerAfterCompletion(…, null)` | Chạy ngược từ `interceptorIndex` về 0. |
-| 8 | `FILTER after status=201` | `RequestIdFilter`, sau `chain.doFilter` | Quay ra filter như thoát khỏi các khối `try` lồng nhau. |
+| 0 | `FILTER before POST /api/v1/orders` | Filter, trước khi chuyển request vào trong | Filter đặt `X-Request-Id` vào header và MDC. Nó chưa biết controller nào sẽ xử lý. |
+| 1 | (không in) | Tìm handler | Mapping của `@RequestMapping` khớp `POST` + `/api/v1/orders` với `OrderController#place`, gói cùng `TimingInterceptor` (đăng ký cho `/api/**`) thành chuỗi thực thi. |
+| 2 | (không in) | Tìm adapter | Handler là một method controller, nên adapter dành cho `@RequestMapping` nhận nó. |
+| 3 | `INTERCEPTOR preHandle handler=OrderController#place` | `preHandle` | Interceptor biết tên method, filter thì không. Vị trí ghi nhớ = 0. |
+| 4a | (không in) | Dựng tham số | Jackson đọc JSON thành `PlaceOrderRequest`, `@Valid` chạy Hibernate Validator, header `Idempotency-Key` được lấy ra (mục 2, 3). |
+| 4b | `CONTROLLER place` | Gọi method controller | Method controller chạy, trả `ResponseEntity<Order>`. |
+| 4c | (không in) | Ghi kết quả trả về | Spring đặt status 201, header `Location`, rồi converter Jackson ghi JSON và **flush** stream. Response đã **commit**: status và header đã gửi xuống socket. |
+| 5 | `INTERCEPTOR postHandle committed=true` | `postHandle` | `res.isCommitted()` là `true`. Mọi `setHeader` từ đây bị Tomcat bỏ qua. Không có view vì đây là REST. |
+| 6 | (không in) | Xử lý kết quả tập trung | Không có exception, không có view nên không render. |
+| 7 | `INTERCEPTOR afterCompletion took=…us` | `afterCompletion` (với `ex = null`) | Chạy ngược từ vị trí ghi nhớ về 0. |
+| 8 | `FILTER after status=201` | Filter, sau khi request đi ra | Quay ra filter như thoát khỏi các khối `try` lồng nhau. |
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** bước 1 = `RequestMappingHandlerMapping`; bước 2 = handler kiểu `HandlerMethod`, adapter `RequestMappingHandlerAdapter`; bước 4c = return value handler `HttpEntityMethodProcessor` (cho `ResponseEntity`).
 
 Dòng quan trọng nhất trong bảng là bước 5: `committed=true`. Một response được gọi là **commit** khi status line và header đã được gửi xuống socket. Từ lúc đó, header không thể sửa được nữa, vì client đã nhận chúng rồi. Tomcat không báo lỗi khi bạn gọi `setHeader` sau thời điểm này, nó chỉ lặng lẽ bỏ qua.
 
-**Vì sao response đã commit ngay ở bước 4c, trước cả `postHandle`?** Vì Spring ghi body ngay khi controller trả về, chứ không đợi tới cuối. Converter Jackson kế thừa `AbstractGenericHttpMessageConverter`, và method `write` của lớp này kết thúc bằng một lệnh flush:
+**Vì sao response đã commit ngay ở bước 4c, trước cả `postHandle`?** Vì Spring ghi body ngay khi controller trả về, chứ không đợi tới cuối. Converter Jackson ghi body xong thì **flush** stream. Muốn flush body xuống socket thì phải gửi status line và header trước (HTTP quy định header đi trước body), nên lệnh flush này chính là thời điểm response bị commit. Nếu muốn nhìn trong mã nguồn, đó là hai dòng cuối của method ghi trong lớp cha chung của các converter JSON:
 
 ```java
 // org.springframework.http.converter.AbstractGenericHttpMessageConverter#write (rút gọn)
@@ -293,22 +311,21 @@ else {
 }
 ```
 
-Muốn flush body xuống socket thì phải gửi status line và header trước (HTTP quy định header đi trước body), nên lệnh flush này chính là thời điểm response bị commit.
-
 Cùng test có một chi tiết giúp hiểu rõ hơn. Endpoint `POST /api/v1/orders/12/fill-request` trả `ResponseEntity.status(ACCEPTED).build()`, tức là không có body, và nó in ra `INTERCEPTOR postHandle committed=false`. Không có body thì không có gì để flush, nên tới lúc `postHandle` response vẫn chưa commit. Vậy câu "sửa header trong `postHandle` không có tác dụng" đúng với mọi response **có body**, chứ không phải đúng tuyệt đối.
 
 **Khi có lỗi thì luồng thay đổi ra sao?** Ba kịch bản dưới cũng là output thật của test. Hãy để ý dòng nào **biến mất** so với luồng thành công, vì đó là chỗ cho biết lỗi xảy ra ở bước nào:
 
 | Kịch bản | Chuỗi `[TRACE]` | Vì sao |
 |---|---|---|
-| `GET /api/v1/orders/424242` (không tồn tại) | `FILTER before` → `preHandle` → `CONTROLLER get` → `afterCompletion` → `FILTER after status=404` | Controller ném `OrderNotFoundException` ở bước 4, nhảy vào `catch` nên **bỏ qua `postHandle`**. `processDispatchResult` giao exception cho `@RestControllerAdvice`, xong thì gọi `afterCompletion` với `ex = null`. |
-| `POST` body sai (quantity 150) | `FILTER before` → `preHandle` → `afterCompletion` → `FILTER after status=400` | **Không có dòng `CONTROLLER`**: lỗi xảy ra lúc resolve tham số (`MethodArgumentNotValidException`), method controller chưa bao giờ được gọi. |
+| `GET /api/v1/orders/424242` (không tồn tại) | `FILTER before` → `preHandle` → `CONTROLLER get` → `afterCompletion` → `FILTER after status=404` | Controller ném `OrderNotFoundException` ở bước 4, exception bị cất lại nên **bỏ qua `postHandle`**. Bước 6 giao exception cho `@RestControllerAdvice`, xong thì gọi `afterCompletion` với `ex = null`. |
+| `POST` body sai (quantity 150) | `FILTER before` → `preHandle` → `afterCompletion` → `FILTER after status=400` | **Không có dòng `CONTROLLER`**: lỗi xảy ra lúc dựng tham số (`MethodArgumentNotValidException`), method controller chưa bao giờ được gọi. |
 | `GET /api/v1/orders/3` với `Accept: text/csv` | `FILTER before` → `preHandle` → `CONTROLLER get` → `afterCompletion` → `FILTER after status=406` | Controller chạy xong, lỗi xảy ra ở bước 4c khi không converter nào ghi được `text/csv` (`HttpMediaTypeNotAcceptableException`). |
 
 Giờ quay lại ba hiện tượng ở 1.1, cả ba đều giải thích được bằng những gì vừa đọc:
+
 1. Header trong `postHandle` biến mất vì response đã commit ở bước 4c, lúc Jackson flush body.
-2. Metric đếm `ex != null` trong `afterCompletion` gần như luôn 0, vì `processDispatchResult` truyền **`null`** sau khi resolver đã xử lý exception. `afterCompletion` chỉ nhận exception khác `null` khi **không resolver nào xử lý được** (nhánh `catch` ngoài cùng, bước 7').
-3. Lỗi token xảy ra trong filter của Spring Security, **trước** `doDispatch`, nên chuỗi resolver và `@RestControllerAdvice` không bao giờ thấy nó (phân tích ở [mục 4](#4-xử-lý-exception-chuỗi-handlerexceptionresolver-và-problemdetail)).
+2. Metric đếm `ex != null` trong `afterCompletion` gần như luôn 0, vì bước 6 truyền **`null`** sau khi resolver đã xử lý exception. `afterCompletion` chỉ nhận exception khác `null` khi **không resolver nào xử lý được** (lưới an toàn ở bước 7').
+3. Lỗi token xảy ra trong filter của Spring Security, **trước** khi vào `DispatcherServlet`, nên chuỗi resolver và `@RestControllerAdvice` không bao giờ thấy nó (phân tích ở [mục 4](#4-xử-lý-exception-chuỗi-handlerexceptionresolver-và-problemdetail)).
 
 > 💡 Hình dung đời thường: `DispatcherServlet` là tổng đài công ty. Bảo vệ ở cổng (filter) kiểm tra mọi người nhưng không biết họ gặp ai. Tổng đài tra danh bạ (`HandlerMapping`), gọi đúng người biết cách nối máy (`HandlerAdapter`), lễ tân phòng ban (interceptor) có thể từ chối khách, và khi có sự cố thì chuyển cho phòng chăm sóc khách hàng (`HandlerExceptionResolver`).
 
@@ -321,13 +338,15 @@ Những hành vi "lạ" ở trên không phải ngẫu nhiên. Mỗi cái là m�
 **Vì sao chỉ có một servlet nhận mọi request?** Đây là mẫu thiết kế **Front Controller**: một điểm vào duy nhất, rồi điểm vào đó giao việc cho các danh sách "chiến lược" có thể thay thế (`HandlerMapping`, `HandlerAdapter`, `HandlerExceptionResolver`, `ViewResolver`). Cách này mang lại hai lợi ích:
 
 - Mọi request đi qua cùng một chỗ, nên các việc chung (locale, xử lý exception, interceptor) được áp dụng nhất quán, không controller nào bị sót.
-- Nhờ tách riêng việc *tìm* handler (mapping) và việc *gọi* handler (adapter), nhiều kiểu handler rất khác nhau có thể cùng sống trong một app: method `@RequestMapping` được gọi qua `RequestMappingHandlerAdapter`, functional endpoint `RouterFunction` qua `HandlerFunctionAdapter`, static resource qua `HttpRequestHandlerAdapter`. `DispatcherServlet` không cần biết handler là kiểu gì, nó chỉ cần tìm adapter nào trả lời `supports(handler) == true`.
+- Nhờ tách riêng việc *tìm* handler (mapping) và việc *gọi* handler (adapter), nhiều kiểu handler rất khác nhau có thể cùng sống trong một app: method `@RequestMapping`, functional endpoint `RouterFunction`, static resource, mỗi loại có adapter riêng. `DispatcherServlet` không cần biết handler là kiểu gì, nó chỉ cần hỏi từng adapter "bạn có gọi được handler này không?" và dùng cái đầu tiên trả lời có.
 
 Cái giá là thêm vài tầng gọi gián tiếp, nhưng chi phí đó tính bằng micro giây, không đáng kể so với thời gian I/O của một request.
 
-**Vì sao exception được giữ lại thay vì ném ra ngay?** Vì Spring muốn chỉ có **một chỗ** quyết định response lỗi trông thế nào. `doDispatch` cất exception vào biến `dispatchException` rồi xử lý tập trung ở `processDispatchResult`. Ở chỗ đó, Spring có thể xóa phần response đang ghi dở (`resetBuffer()`, nếu response chưa commit) để ghi response lỗi sạch sẽ, và đảm bảo `afterCompletion` luôn chạy. Phương án khác là để exception bay thẳng ra Tomcat rồi dùng trang lỗi của Tomcat. Spring vẫn giữ đường đó, nhưng chỉ làm lưới an toàn cuối cùng khi không resolver nào xử lý được exception.
+> 📎 **Để tra mã nguồn (không cần thuộc):** ba adapter tương ứng là `RequestMappingHandlerAdapter`, `HandlerFunctionAdapter`, `HttpRequestHandlerAdapter`; câu hỏi "gọi được không" là method `supports(handler)`.
 
-**Vì sao body được ghi ngay khi controller trả về, thay vì đợi tới cuối?** Spring hoàn toàn có thể gom cả response vào bộ nhớ rồi mới ghi sau `postHandle`. Nhưng khi đó mọi response lớn (export báo cáo, tải file) đều phải nằm trọn trong RAM. Ghi thẳng ra stream vừa tiết kiệm bộ nhớ, vừa giúp client nhận byte đầu tiên sớm hơn. Cái giá chính là hiện tượng thứ nhất ở 1.1: tới `postHandle` thì đã quá muộn để sửa header. Để bù lại, Spring cung cấp hai chỗ móc vào **trước khi** body được ghi: `ResponseBodyAdvice.beforeBodyWrite` (bạn sẽ thấy lời gọi `getAdvice().beforeBodyWrite(...)` trong mã nguồn ở mục 2) và filter bọc bên ngoài.
+**Vì sao exception được giữ lại thay vì ném ra ngay?** Vì Spring muốn chỉ có **một chỗ** quyết định response lỗi trông thế nào. Method điều phối cất exception lại rồi xử lý tập trung ở bước 6. Ở chỗ đó, Spring có thể xóa phần response đang ghi dở (nếu response chưa commit) để ghi response lỗi sạch sẽ, và đảm bảo `afterCompletion` luôn chạy. Phương án khác là để exception bay thẳng ra Tomcat rồi dùng trang lỗi của Tomcat. Spring vẫn giữ đường đó, nhưng chỉ làm lưới an toàn cuối cùng khi không resolver nào xử lý được exception.
+
+**Vì sao body được ghi ngay khi controller trả về, thay vì đợi tới cuối?** Spring hoàn toàn có thể gom cả response vào bộ nhớ rồi mới ghi sau `postHandle`. Nhưng khi đó mọi response lớn (export báo cáo, tải file) đều phải nằm trọn trong RAM. Ghi thẳng ra stream vừa tiết kiệm bộ nhớ, vừa giúp client nhận byte đầu tiên sớm hơn. Cái giá chính là hiện tượng thứ nhất ở 1.1: tới `postHandle` thì đã quá muộn để sửa header. Để bù lại, Spring cung cấp hai chỗ móc vào **trước khi** body được ghi: `ResponseBodyAdvice` (method `beforeBodyWrite` của nó chạy ngay trước khi converter ghi, xem mục 2) và filter bọc bên ngoài.
 
 **Vì sao `afterCompletion` chạy ngược và chỉ cho những interceptor đã `preHandle` thành công?** Vì nó mô phỏng đúng ngữ nghĩa của các khối `try/finally` lồng nhau. Interceptor nào đã "mở tài nguyên" (bắt đầu bấm giờ, gắn MDC cho log) thì chắc chắn được "đóng". Interceptor chưa kịp mở thì không bị gọi để dọn một thứ nó chưa hề tạo ra.
 
@@ -343,7 +362,7 @@ Cái giá là thêm vài tầng gọi gián tiếp, nhưng chi phí đó tính b
 
 **Sự cố 2: metric lỗi sai vì dựa vào tham số `ex` của `afterCompletion`.**
 - Triệu chứng: dashboard "error rate" gần 0 trong khi client nhận nhiều 4xx/5xx.
-- Chẩn đoán: nhìn lại dòng cuối của `processDispatchResult` ở trên. Khi exception đã được resolver xử lý (trường hợp thường gặp nhất), `afterCompletion` nhận `null`.
+- Chẩn đoán: nhìn lại bước 6 ở 1.2. Khi exception đã được resolver xử lý (trường hợp thường gặp nhất), `afterCompletion` nhận `null`.
 - Sửa: đếm lỗi theo `response.getStatus()` trong `afterCompletion`. Tốt hơn nữa là dùng sẵn metric `http.server.requests` của Micrometer/Actuator. Metric này có các tag `status`, `uri` và `outcome` (`SUCCESS`, `CLIENT_ERROR`, `SERVER_ERROR`), nên đếm lỗi theo đó là đủ và chính xác.
 
 **Sự cố 3: sau khi nâng cấp Boot 2 lên Boot 3, một số client nhận 404.**
@@ -354,39 +373,39 @@ Cái giá là thêm vài tầng gọi gián tiếp, nhưng chi phí đó tính b
 ### 1.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
 **Hỏi: `postHandle` có chạy khi controller ném exception không? `afterCompletion` thì sao?**
-Không. Khi controller ném exception ở bước 4, luồng nhảy thẳng vào khối `catch`, nên dòng `applyPostHandle` bị bỏ qua. Còn `afterCompletion` thì luôn chạy cho các interceptor đã `preHandle` thành công. Tham số `ex` của nó là `null` nếu một `HandlerExceptionResolver` đã xử lý exception, và đó là trường hợp phổ biến khi app có `@RestControllerAdvice`. Nó chỉ khác `null` khi không ai xử lý được exception.
+Không. Khi controller ném exception ở bước 4, Spring cất exception lại và nhảy thẳng tới bước xử lý tập trung, nên `postHandle` bị bỏ qua. Còn `afterCompletion` thì luôn chạy cho các interceptor đã `preHandle` thành công. Tham số `ex` của nó là `null` nếu một `HandlerExceptionResolver` đã xử lý exception, và đó là trường hợp phổ biến khi app có `@RestControllerAdvice`. Nó chỉ khác `null` khi không ai xử lý được exception.
 
 **Hỏi: Có ba interceptor A, B, C. B trả `false` trong `preHandle`. Chuyện gì xảy ra?**
-`preHandle` của A chạy và trả `true`, nên `interceptorIndex` được ghi là 0. Tới B thì trả `false`, nên `applyPreHandle` gọi `triggerAfterCompletion`, chạy ngược từ index 0: chỉ `afterCompletion` của A chạy. C không được gọi method nào, controller không chạy, `postHandle` cũng không chạy. Client nhận đúng những gì B đã ghi vào response, ví dụ `res.setStatus(403)`. Một lỗi hay gặp là B trả `false` mà quên ghi gì, khi đó client nhận 200 với body rỗng.
+`preHandle` của A chạy và trả `true`, nên Spring ghi nhớ vị trí thành công cuối cùng là 0 (A). Tới B thì trả `false`, nên Spring dọn dẹp ngược từ vị trí đã ghi nhớ: chỉ `afterCompletion` của A chạy. C không được gọi method nào, controller không chạy, `postHandle` cũng không chạy. Client nhận đúng những gì B đã ghi vào response, ví dụ `res.setStatus(403)`. Một lỗi hay gặp là B trả `false` mà quên ghi gì, khi đó client nhận 200 với body rỗng.
 
 **Hỏi: Không có handler nào khớp URL thì sao?**
-`getHandler` trả `null` và `noHandlerFound` được gọi. Từ Spring 6.1, cờ `throwExceptionIfNoHandlerFound` mặc định là `true`, nên nó ném `NoHandlerFoundException`. Tuy vậy, trong app Boot thường đã có handler phục vụ file tĩnh map cho `/**`, nên request không khớp controller nào sẽ rơi vào handler đó và kết thúc bằng `NoResourceFoundException`. Cả hai đều là exception chuẩn, và `ResponseEntityExceptionHandler` biến chúng thành 404 dạng `ProblemDetail`.
+Không `HandlerMapping` nào nhận request, Spring đi nhánh "không tìm thấy handler". Từ Spring 6.1, cờ `throwExceptionIfNoHandlerFound` mặc định là `true`, nên nó ném `NoHandlerFoundException`. Tuy vậy, trong app Boot thường đã có handler phục vụ file tĩnh map cho `/**`, nên request không khớp controller nào sẽ rơi vào handler đó và kết thúc bằng `NoResourceFoundException`. Cả hai đều là exception chuẩn, và `ResponseEntityExceptionHandler` biến chúng thành 404 dạng `ProblemDetail`.
 
 **Hỏi: Một request có thể đi qua filter chain hai lần không?**
 Có, trong hai trường hợp. Thứ nhất, khi exception thoát ra khỏi `DispatcherServlet` và Tomcat chuyển request tới trang lỗi `/error`, đó là một **ERROR dispatch** mới, và nó đi qua filter chain thêm một lần. Thứ hai, với request bất đồng bộ (controller trả `DeferredResult` hay `CompletableFuture`), khi kết quả sẵn sàng sẽ có một **ASYNC dispatch** thứ hai. Đó là lý do nên kế thừa `OncePerRequestFilter`: nó gắn một attribute đánh dấu vào request để logic của bạn chỉ chạy một lần.
 
 **Hỏi: `DispatcherServlet` được tạo và đăng ký thế nào trong Spring Boot?**
-`DispatcherServletAutoConfiguration` tạo bean `DispatcherServlet` và một `DispatcherServletRegistrationBean` để map servlet đó vào đường dẫn `/`. Mặc định `spring.mvc.servlet.load-on-startup=-1`, nghĩa là servlet chỉ được khởi tạo (nạp các `HandlerMapping`, `HandlerAdapter`...) khi request đầu tiên tới. Vì vậy request đầu tiên sau khi deploy chậm hơn hẳn. Đặt giá trị `1` nếu muốn khởi tạo ngay lúc app start.
+Một auto-configuration của Boot tạo bean `DispatcherServlet` và một bean đăng ký để map servlet đó vào đường dẫn `/` (tên class: `DispatcherServletAutoConfiguration`, `DispatcherServletRegistrationBean`; nói thêm được thì là điểm cộng). Mặc định `spring.mvc.servlet.load-on-startup=-1`, nghĩa là servlet chỉ được khởi tạo (nạp các `HandlerMapping`, `HandlerAdapter`...) khi request đầu tiên tới. Vì vậy request đầu tiên sau khi deploy chậm hơn hẳn. Đặt giá trị `1` nếu muốn khởi tạo ngay lúc app start.
 
 **Hỏi: Controller ném `StackOverflowError` (là `Error`, không phải `Exception`) thì có tới `@ExceptionHandler` không?**
-Có cơ hội. Từ Spring 4.3, `doDispatch` bắt cả `Throwable` và bọc nó thành `ServletException("Handler dispatch failed: ...")`, nên chuỗi resolver vẫn được gọi như bình thường. Tuy vậy, với `OutOfMemoryError` thì app đã ở trạng thái không đáng tin, cố trả một response lỗi "đẹp" lúc đó không còn nhiều ý nghĩa.
+Có cơ hội. Từ Spring 4.3, method điều phối bắt cả `Throwable` và bọc nó thành `ServletException("Handler dispatch failed: ...")`, nên chuỗi resolver vẫn được gọi như bình thường. Tuy vậy, với `OutOfMemoryError` thì app đã ở trạng thái không đáng tin, cố trả một response lỗi "đẹp" lúc đó không còn nhiều ý nghĩa.
 
 **Hỏi: Spring tìm method khớp URL thế nào, có quét danh sách mỗi request không?**
-Không quét lại từ đầu. Lúc khởi động, `RequestMappingHandlerMapping` quét các bean có `@Controller`/`@RequestMapping`. Với mỗi method, nó tạo một `RequestMappingInfo` mô tả điều kiện khớp (pattern, HTTP method, params, headers, consumes, produces) và lưu vào một registry. Mỗi request chỉ cần tra trong registry đó. Nếu nhiều mapping cùng khớp, Spring chọn cái cụ thể nhất: pattern không có biến thắng pattern có biến. Nếu vẫn hòa giữa hai mapping, Spring báo lỗi "Ambiguous handler methods". Kết quả được gói vào `HandlerExecutionChain` cùng các interceptor có path pattern khớp.
+Không quét lại từ đầu. Lúc khởi động, mapping dành cho `@RequestMapping` quét các bean có `@Controller`/`@RequestMapping`. Với mỗi method, nó tạo một bản mô tả điều kiện khớp (pattern, HTTP method, params, headers, consumes, produces) và lưu vào một registry. Mỗi request chỉ cần tra trong registry đó. Nếu nhiều mapping cùng khớp, Spring chọn cái cụ thể nhất: pattern không có biến thắng pattern có biến. Nếu vẫn hòa giữa hai mapping, Spring báo lỗi "Ambiguous handler methods". Kết quả được gói vào chuỗi thực thi cùng các interceptor có path pattern khớp. (Nói thêm được tên `RequestMappingHandlerMapping` và `RequestMappingInfo` thì là điểm cộng.)
 
 ### 1.6. Trả lời mẫu
 
-**Bản 30 giây.** "Spring MVC theo mẫu Front Controller. Request đi qua chuỗi Servlet Filter của Tomcat trước, rồi mới vào `DispatcherServlet.doDispatch`. Ở đó Spring tìm handler và interceptor qua các `HandlerMapping`, chọn `HandlerAdapter` phù hợp, chạy `preHandle`, rồi gọi controller. Lúc gọi, argument resolver và message converter đọc body thành object, và khi controller trả về thì body được ghi ra ngay. Sau đó là `postHandle`. Nếu có exception thì nó đi qua chuỗi `HandlerExceptionResolver`. Cuối cùng `afterCompletion` luôn chạy, giống một khối `finally`."
+**Bản 30 giây.** "Spring MVC theo mẫu Front Controller. Request đi qua chuỗi Servlet Filter của Tomcat trước, rồi mới vào `DispatcherServlet`. Ở đó Spring tìm handler và interceptor qua các `HandlerMapping`, chọn `HandlerAdapter` phù hợp, chạy `preHandle`, rồi gọi controller. Lúc gọi, argument resolver và message converter đọc body thành object, và khi controller trả về thì body được ghi ra ngay. Sau đó là `postHandle`. Nếu có exception thì nó đi qua chuỗi `HandlerExceptionResolver`. Cuối cùng `afterCompletion` luôn chạy, giống một khối `finally`."
 
 **Bản 2 phút.** "Tomcat nhận kết nối và giao cho một worker thread. Thread đó chạy chuỗi Servlet Filter, như encoding, Spring Security, correlation id, rồi mới tới `DispatcherServlet`.
 
-Trong `doDispatch`, Spring duyệt các `HandlerMapping`. Với `@RequestMapping` thì đó là `RequestMappingHandlerMapping`, nó trả về một `HandlerExecutionChain` gồm method controller và các interceptor khớp path. Tiếp theo Spring chọn adapter, thường là `RequestMappingHandlerAdapter`, và chạy `preHandle` của các interceptor theo thứ tự.
+Trong `DispatcherServlet`, Spring duyệt các `HandlerMapping`. Mapping của `@RequestMapping` trả về method controller cùng các interceptor khớp path. Tiếp theo Spring chọn `HandlerAdapter` phù hợp, và chạy `preHandle` của các interceptor theo thứ tự.
 
 Adapter dùng argument resolver để dựng tham số. Với `@RequestBody`, converter Jackson đọc JSON, và `@Valid` validate ngay tại đó. Nếu validate lỗi, controller không bao giờ được gọi.
 
 Khi controller trả về, return value handler ghi body và flush luôn, nên response đã commit trước khi tới `postHandle`. Đó là lý do sửa header trong `postHandle` không có tác dụng với response có body. Muốn sửa header thì phải dùng `ResponseBodyAdvice` hoặc filter.
 
-Exception thì không được ném ra ngay. Spring giữ nó lại rồi đưa cho chuỗi `HandlerExceptionResolver`, trong đó `ExceptionHandlerExceptionResolver` là cái gọi `@ExceptionHandler` của controller hoặc của `@ControllerAdvice`. Xử lý xong, `afterCompletion` chạy theo thứ tự ngược và nhận `ex = null`. Vì vậy tôi không đếm lỗi bằng tham số đó mà dựa vào status code hoặc metric `http.server.requests`.
+Exception thì không được ném ra ngay. Spring giữ nó lại rồi đưa cho chuỗi `HandlerExceptionResolver`, trong đó có một resolver chuyên gọi `@ExceptionHandler` của controller hoặc của `@ControllerAdvice`. Xử lý xong, `afterCompletion` chạy theo thứ tự ngược và nhận `ex = null`. Vì vậy tôi không đếm lỗi bằng tham số đó mà dựa vào status code hoặc metric `http.server.requests`.
 
 Cuối cùng, vì filter nằm ngoài `DispatcherServlet`, lỗi phát sinh trong filter, ví dụ lỗi xác thực của Spring Security, sẽ không bao giờ tới được `@ControllerAdvice`."
 
@@ -413,16 +432,25 @@ Một ngày, team thêm thư viện xuất báo cáo, thư viện này kéo theo
 
 Ở mục 1, bước 4 "gọi controller" được nói lướt qua. Thật ra bên trong bước đó có ba việc: dựng từng tham số cho method controller (bước A), đọc body JSON thành object (bước B), và sau khi controller trả về thì chọn định dạng để ghi response (bước C). Ba việc này dùng chung một kiểu cơ chế: một **danh sách ứng viên được duyệt theo thứ tự, ai nhận trước thì thắng**.
 
-**Bước A: mỗi tham số của controller do một "argument resolver" tạo ra.** Argument resolver là một object biết cách tạo ra giá trị cho một loại tham số: cái này đọc `@PathVariable` từ URL, cái kia đọc `@RequestHeader`, cái khác đọc body. `RequestMappingHandlerAdapter` giữ một danh sách các resolver như vậy (interface `HandlerMethodArgumentResolver`). Với mỗi tham số, nó hỏi lần lượt từng resolver "bạn có xử lý được tham số này không?" (method `supportsParameter`), và resolver đầu tiên trả lời `true` sẽ được dùng. Kết quả lần hỏi đầu được cache lại theo từng tham số, nên chỉ request đầu tiên phải duyệt cả danh sách.
+**Cần nhớ:** argument resolver (`HandlerMethodArgumentResolver`), `HttpMessageConverter`, content negotiation (`Content-Type` khi đọc, `Accept` khi ghi), `ResponseBodyAdvice` / `RequestBodyAdvice`, và cặp mã lỗi 415 / 406.
 
-Thứ tự trong danh sách quyết định ai thắng, nên đáng xem thứ tự mặc định (rút gọn từ `RequestMappingHandlerAdapter#getDefaultArgumentResolvers`). Để ý các comment chia danh sách thành bốn nhóm:
+**Bước A: mỗi tham số của controller do một "argument resolver" tạo ra.** Argument resolver là một object biết cách tạo ra giá trị cho một loại tham số: cái này đọc `@PathVariable` từ URL, cái kia đọc `@RequestHeader`, cái khác đọc body. Adapter của `@RequestMapping` giữ một danh sách các resolver như vậy (interface `HandlerMethodArgumentResolver`). Với mỗi tham số, nó hỏi lần lượt từng resolver "bạn có xử lý được tham số này không?", và resolver đầu tiên trả lời "có" sẽ được dùng. Kết quả lần hỏi đầu được cache lại theo từng tham số, nên chỉ request đầu tiên phải duyệt cả danh sách.
+
+Thứ tự trong danh sách quyết định ai thắng. Danh sách mặc định chia thành bốn nhóm, theo thứ tự: (1) nhóm **theo annotation** (`@RequestParam`, `@PathVariable`, `@RequestBody`, `@RequestHeader`...), (2) nhóm **theo kiểu** (`HttpServletRequest`, `HttpEntity`, `UriComponentsBuilder`...), (3) nhóm **custom** của bạn, (4) nhóm **catch-all** cho tham số không có annotation. Ba điều rút ra:
+
+- **Tham số có annotation được xử lý trước.** Resolver **của bạn** (thêm qua `WebMvcConfigurer.addArgumentResolvers`) được chèn vào nhóm custom, tức là **sau** các resolver có sẵn. Hệ quả: bạn không thể "đè" cách Spring xử lý `@RequestBody` bằng một custom resolver, vì resolver có sẵn đã nhận tham số đó trước.
+- **Tham số không có annotation rơi vào nhóm catch-all ở cuối.** Kiểu đơn giản như `int page` hay `String symbol` được coi như có `@RequestParam`. Kiểu phức tạp như `OrderFilter filter` được coi như có `@ModelAttribute`, nghĩa là Spring tạo object rồi gán các field của nó từ query param. Đó là vì sao `search(OrderFilter filter)` không có annotation nào vẫn nhận được `?symbol=FPT&status=NEW`.
+- **Với method `place` trong ví dụ,** tham số `@RequestBody PlaceOrderRequest req` do resolver của `@RequestBody` xử lý (resolver này đọc body bằng converter, xem bước B), còn `@RequestHeader String idemKey` do resolver của header xử lý. Header luôn là chuỗi; nếu kiểu tham số khác chuỗi (ví dụ `long`), Spring dùng bộ chuyển kiểu (`ConversionService`) để chuyển, và chuyển không được thì ném `MethodArgumentTypeMismatchException`, client nhận 400.
+
+**Nếu muốn nhìn danh sách này trong mã nguồn** (rút gọn; để đối chiếu, không cần nhớ tên từng resolver, chỉ cần thấy bốn comment chia nhóm):
 
 ```java
+// RequestMappingHandlerAdapter#getDefaultArgumentResolvers (rút gọn)
 // Annotation-based argument resolution
 resolvers.add(new RequestParamMethodArgumentResolver(getBeanFactory(), false));
 resolvers.add(new PathVariableMethodArgumentResolver());
 resolvers.add(new ServletModelAttributeMethodProcessor(false));
-resolvers.add(new RequestResponseBodyMethodProcessor(getMessageConverters(), this.requestResponseBodyAdvice));
+resolvers.add(new RequestResponseBodyMethodProcessor(getMessageConverters(), this.requestResponseBodyAdvice)); // @RequestBody
 resolvers.add(new RequestHeaderMethodArgumentResolver(getBeanFactory()));
 ...
 // Type-based argument resolution
@@ -440,12 +468,16 @@ resolvers.add(new RequestParamMethodArgumentResolver(getBeanFactory(), true));  
 resolvers.add(new ServletModelAttributeMethodProcessor(true));                  // kiểu phức tạp không annotation
 ```
 
-Ba điều rút ra từ danh sách này:
-- **Tham số có annotation được xử lý trước.** Resolver **của bạn** (thêm qua `WebMvcConfigurer.addArgumentResolvers`) được chèn vào nhóm "Custom arguments", tức là **sau** các resolver có sẵn. Hệ quả: bạn không thể "đè" cách Spring xử lý `@RequestBody` bằng một custom resolver, vì resolver có sẵn đã nhận tham số đó trước.
-- **Tham số không có annotation rơi vào nhóm "Catch-all" ở cuối.** Kiểu đơn giản như `int page` hay `String symbol` được coi như có `@RequestParam`. Kiểu phức tạp như `OrderFilter filter` được coi như có `@ModelAttribute`, nghĩa là Spring tạo object rồi gán các field của nó từ query param. Đó là vì sao `search(OrderFilter filter)` không có annotation nào vẫn nhận được `?symbol=FPT&status=NEW`.
-- **Với method `place` trong ví dụ,** tham số `@RequestBody PlaceOrderRequest req` do `RequestResponseBodyMethodProcessor` xử lý, còn `@RequestHeader String idemKey` do `RequestHeaderMethodArgumentResolver` xử lý. Header luôn là chuỗi; nếu kiểu tham số khác chuỗi (ví dụ `long`), Spring dùng `WebDataBinder`/`ConversionService` để chuyển kiểu, và chuyển không được thì ném `MethodArgumentTypeMismatchException`, client nhận 400.
+> 📎 **Để tra mã nguồn (không cần thuộc):** danh sách nằm trong `RequestMappingHandlerAdapter#getDefaultArgumentResolvers`; câu hỏi "xử lý được không" là `supportsParameter`; resolver của `@RequestBody` là `RequestResponseBodyMethodProcessor`, của header là `RequestHeaderMethodArgumentResolver`; chuyển kiểu đi qua `WebDataBinder`.
 
-**Bước B: body được đọc bằng một "message converter", chọn theo `Content-Type`.** Message converter (interface `HttpMessageConverter`) là object biết chuyển giữa byte của HTTP và object Java cho một định dạng cụ thể: một cái cho JSON (dùng Jackson), một cái cho chuỗi thuần, một cái cho XML... Khi gặp tham số `@RequestBody`, `RequestResponseBodyMethodProcessor` gọi `readWithMessageConverters` để tìm converter phù hợp. Mã nguồn (rút gọn):
+**Bước B: body được đọc bằng một "message converter", chọn theo `Content-Type`.** Message converter (interface `HttpMessageConverter`) là object biết chuyển giữa byte của HTTP và object Java cho một định dạng cụ thể: một cái cho JSON (dùng Jackson), một cái cho chuỗi thuần, một cái cho XML... Khi gặp tham số `@RequestBody`, Spring làm theo thứ tự:
+
+- Đầu tiên lấy `Content-Type` của request. Nếu client không gửi header này, Spring coi body là `application/octet-stream` (một dãy byte không rõ định dạng).
+- Sau đó duyệt danh sách converter và hỏi từng cái "bạn có đọc được body định dạng này thành kiểu `PlaceOrderRequest` không?". Cần thỏa **cả hai** điều kiện: đúng định dạng và đúng kiểu đích.
+- Converter đầu tiên trả lời "có" sẽ đọc body, và vòng lặp dừng. Ngay trước và sau khi đọc là chỗ móc cho `RequestBodyAdvice` nếu bạn muốn can thiệp (ví dụ giải mã body).
+- Nếu duyệt hết mà không ai nhận, Spring ném `HttpMediaTypeNotSupportedException`, tức là **415**.
+
+**Nếu muốn nhìn các bước này trong mã nguồn** (rút gọn; để đối chiếu, không cần nhớ):
 
 ```java
 // AbstractMessageConverterMethodArgumentResolver#readWithMessageConverters (rút gọn)
@@ -456,7 +488,7 @@ if (contentType == null) {
 }
 for (HttpMessageConverter<?> converter : this.messageConverters) {
     if (converter instanceof GenericHttpMessageConverter<?> genericConverter) {
-        if (genericConverter.canRead(targetType, contextClass, contentType)) {
+        if (genericConverter.canRead(targetType, contextClass, contentType)) {   // đúng kiểu + đúng định dạng?
             converterTypeToUse = ConverterType.GENERIC;
         }
     }
@@ -465,48 +497,51 @@ for (HttpMessageConverter<?> converter : this.messageConverters) {
     }
     if (converterTypeToUse != null) {
         if (message.hasBody()) {
-            HttpInputMessage msgToUse = getAdvice().beforeBodyRead(message, parameter, targetType, converterClass);
+            HttpInputMessage msgToUse = getAdvice().beforeBodyRead(message, parameter, targetType, converterClass); // RequestBodyAdvice
             body = ... converter.read(...);                              // Jackson parse JSON ở đây
             body = getAdvice().afterBodyRead(body, msgToUse, parameter, targetType, converterClass);
         }
         break;                                                           // converter đầu tiên đọc được thắng
     }
 }
-if (body == NO_VALUE) {
+if (body == NO_VALUE) {                                                  // không ai nhận
     ...
     throw new HttpMediaTypeNotSupportedException(contentType, ...);      // -> 415
 }
 ```
 
-Đọc đoạn này theo thứ tự:
+**Danh sách converter gồm những ai và theo thứ tự nào?** Spring MVC đăng ký sẵn: converter cho `byte[]`, cho `String`, cho `Resource` (file), cho form, rồi **converter XML nếu classpath có `jackson-dataformat-xml`**, rồi tới **converter Jackson cho JSON**. Để ý: converter XML chỉ xuất hiện khi có thư viện XML trên classpath, và Spring thuần đặt XML **trước** JSON. Spring Boot sắp xếp lại điều này: nó đẩy converter XML xuống cuối danh sách. Chi tiết này sẽ là chìa khóa cho bài toán ở 2.1.
 
-- Đầu tiên Spring lấy `Content-Type` của request. Nếu client không gửi header này, Spring coi body là `application/octet-stream` (một dãy byte không rõ định dạng).
-- Sau đó nó duyệt danh sách converter và hỏi từng cái `canRead(kiểu đích, content type)`, tức là "bạn có đọc được body định dạng này thành kiểu `PlaceOrderRequest` không?". Cần thỏa **cả hai** điều kiện: đúng định dạng và đúng kiểu đích.
-- Converter đầu tiên trả lời "có" sẽ đọc body, rồi `break`. Trước và sau khi đọc có hai lời gọi `beforeBodyRead` / `afterBodyRead`, là chỗ móc cho `RequestBodyAdvice` nếu bạn muốn can thiệp (ví dụ giải mã body).
-- Nếu duyệt hết mà không ai nhận, `body` vẫn là `NO_VALUE` và Spring ném `HttpMediaTypeNotSupportedException`, tức là **415**.
-
-**Danh sách converter gồm những ai và theo thứ tự nào?** Spring MVC đăng ký sẵn (trong `WebMvcConfigurationSupport#addDefaultHttpMessageConverters`): `ByteArrayHttpMessageConverter`, `StringHttpMessageConverter`, `ResourceHttpMessageConverter`, `ResourceRegionHttpMessageConverter`, `AllEncompassingFormHttpMessageConverter`, rồi **`MappingJackson2XmlHttpMessageConverter` nếu classpath có `jackson-dataformat-xml`**, rồi tới **`MappingJackson2HttpMessageConverter`** (JSON). Để ý: converter XML chỉ xuất hiện khi có thư viện XML trên classpath, và Spring thuần đặt XML **trước** JSON. Spring Boot sắp xếp lại điều này: `HttpMessageConverters#reorderXmlConvertersToEnd` đẩy converter XML xuống cuối danh sách. Chi tiết này sẽ là chìa khóa cho bài toán ở 2.1.
+> 📎 **Để tra mã nguồn (không cần thuộc):** đọc body là `readWithMessageConverters`; danh sách mặc định nằm ở `WebMvcConfigurationSupport#addDefaultHttpMessageConverters`, theo thứ tự `ByteArrayHttpMessageConverter`, `StringHttpMessageConverter`, `ResourceHttpMessageConverter`, `ResourceRegionHttpMessageConverter`, `AllEncompassingFormHttpMessageConverter`, `MappingJackson2XmlHttpMessageConverter` (XML), `MappingJackson2HttpMessageConverter` (JSON); Boot đẩy XML xuống cuối ở `HttpMessageConverters#reorderXmlConvertersToEnd`.
 
 Áp vào request mẫu (`Content-Type: application/json`, kiểu đích `PlaceOrderRequest`), Spring hỏi lần lượt như sau:
 
-| Converter (thứ tự Boot) | `canRead(PlaceOrderRequest, application/json)`? | Kết quả |
+| Converter (thứ tự Boot) | Đọc được `PlaceOrderRequest` từ `application/json`? | Kết quả |
 |---|---|---|
-| `ByteArrayHttpMessageConverter` | Không: chỉ đọc `byte[]` | bỏ qua |
-| `StringHttpMessageConverter` | Không: chỉ đọc `String` | bỏ qua |
-| `ResourceHttpMessageConverter`, `AllEncompassingFormHttpMessageConverter` | Không | bỏ qua |
-| `MappingJackson2HttpMessageConverter` | **Có**: hỗ trợ `application/json` và `application/*+json`, kiểu bất kỳ | Jackson đọc stream thành `PlaceOrderRequest[symbol=FPT, side=BUY, quantity=200, price=120000]`, `break` |
+| Converter `byte[]` | Không: chỉ đọc `byte[]` | bỏ qua |
+| Converter `String` | Không: chỉ đọc `String` | bỏ qua |
+| Converter `Resource`, converter form | Không | bỏ qua |
+| Converter Jackson (JSON) | **Có**: hỗ trợ `application/json` và `application/*+json`, kiểu bất kỳ | Jackson đọc stream thành `PlaceOrderRequest[symbol=FPT, side=BUY, quantity=200, price=120000]`, dừng vòng lặp |
 
-Giờ đổi `Content-Type` thành `text/plain`, đúng như đối tác ở 2.1 (đây cũng là test `ValidationTest.sai_ContentType_tra415`). `StringHttpMessageConverter` đọc được `text/plain`, nhưng chỉ đọc thành kiểu `String`, không phải `PlaceOrderRequest`. Jackson thì đọc được `PlaceOrderRequest` nhưng chỉ nhận JSON. Không ai thỏa cả hai điều kiện, nên `body == NO_VALUE`, Spring ném `HttpMediaTypeNotSupportedException` và client nhận **415**.
+Giờ đổi `Content-Type` thành `text/plain`, đúng như đối tác ở 2.1 (đây cũng là test `ValidationTest.sai_ContentType_tra415`). Converter `String` đọc được `text/plain`, nhưng chỉ đọc thành kiểu `String`, không phải `PlaceOrderRequest`. Jackson thì đọc được `PlaceOrderRequest` nhưng chỉ nhận JSON. Không ai thỏa cả hai điều kiện, nên Spring ném `HttpMediaTypeNotSupportedException` và client nhận **415**.
 
 So sánh với trường hợp `Content-Type` đúng là JSON nhưng body hỏng, ví dụ `{"symbol":`. Lúc này Jackson **đã được chọn**, chỉ là parse thất bại. Jackson ném lỗi, Spring bọc thành `HttpMessageNotReadableException`, và client nhận **400**. Tóm lại: **415 nghĩa là "không ai hiểu định dạng này", 400 nghĩa là "hiểu định dạng nhưng nội dung sai"**.
 
-**Bước C: khi ghi response, định dạng được chọn theo header `Accept`.** Việc client và server thỏa thuận định dạng response được gọi là **content negotiation**: client nói "tôi chấp nhận những định dạng này" qua header `Accept`, server đối chiếu với những định dạng nó có thể tạo ra, rồi chọn một. Return value handler làm việc này trong `writeWithMessageConverters`. Mã nguồn (rút gọn):
+**Bước C: khi ghi response, định dạng được chọn theo header `Accept`.** Việc client và server thỏa thuận định dạng response được gọi là **content negotiation**: client nói "tôi chấp nhận những định dạng này" qua header `Accept`, server đối chiếu với những định dạng nó có thể tạo ra, rồi chọn một. Hãy hình dung nó như một phép giao hai tập hợp:
+
+1. **Client chấp nhận gì?** Lấy từ header `Accept`. Trong Boot, mặc định chỉ nhìn header này, không nhìn đuôi `.json` trên URL hay tham số `?format=`.
+2. **Server tạo được gì?** Tập các định dạng mà converter trong danh sách ghi được cho kiểu trả về (ở đây là `Order`).
+3. **Giao hai tập.** Nếu giao rỗng thì ném `HttpMediaTypeNotAcceptableException`, tức **406**. Riêng `ProblemDetail` (body lỗi chuẩn, mục 4) có một lối thoát đặc biệt, được giải thích ở 2.5.
+4. **Sắp xếp và chọn.** Phần giao được sắp theo độ cụ thể (loại khớp đích danh đứng trước loại khớp qua ký tự đại diện như `*/*`) và theo trọng số `q`. Trọng số `q` là con số từ 0 tới 1 mà client gắn vào từng định dạng để nói "tôi thích cái này tới mức nào"; không ghi thì mặc định là 1. Spring lấy loại cụ thể đầu tiên.
+5. **Ghi.** Duyệt converter, cái đầu tiên ghi được định dạng đã chọn sẽ ghi body, sau khi cho `ResponseBodyAdvice` can thiệp (method `beforeBodyWrite` của nó).
+
+**Nếu muốn nhìn năm bước này trong mã nguồn** (rút gọn; để đối chiếu, không cần nhớ):
 
 ```java
 // AbstractMessageConverterMethodProcessor#writeWithMessageConverters (rút gọn)
-List<MediaType> acceptableTypes = getAcceptableMediaTypes(request);           // từ header Accept
-List<MediaType> producibleTypes = getProducibleMediaTypes(request, valueType, targetType); // converter nào ghi được Order
-List<MediaType> compatibleMediaTypes = determineCompatibleMediaTypes(acceptableTypes, producibleTypes);
+List<MediaType> acceptableTypes = getAcceptableMediaTypes(request);           // (1) từ header Accept
+List<MediaType> producibleTypes = getProducibleMediaTypes(request, valueType, targetType); // (2) converter nào ghi được Order
+List<MediaType> compatibleMediaTypes = determineCompatibleMediaTypes(acceptableTypes, producibleTypes); // (3) giao
 
 // For ProblemDetail, fall back on RFC 9457 format
 if (compatibleMediaTypes.isEmpty() && ProblemDetail.class.isAssignableFrom(valueType)) {
@@ -518,12 +553,12 @@ if (compatibleMediaTypes.isEmpty()) {
     }
     return;
 }
-MimeTypeUtils.sortBySpecificity(compatibleMediaTypes);
+MimeTypeUtils.sortBySpecificity(compatibleMediaTypes);                        // (4) sắp xếp
 for (MediaType mediaType : compatibleMediaTypes) {
-    if (mediaType.isConcrete()) { selectedMediaType = mediaType; break; }   // lấy loại cụ thể đầu tiên
+    if (mediaType.isConcrete()) { selectedMediaType = mediaType; break; }   //     lấy loại cụ thể đầu tiên
     ...
 }
-for (HttpMessageConverter converter : this.messageConverters) {
+for (HttpMessageConverter converter : this.messageConverters) {               // (5) ghi
     if (... converter.canWrite(valueType, selectedMediaType)) {
         body = getAdvice().beforeBodyWrite(body, returnType, selectedMediaType, ...); // ResponseBodyAdvice
         ... converter.write(body, selectedMediaType, outputMessage);
@@ -532,13 +567,7 @@ for (HttpMessageConverter converter : this.messageConverters) {
 }
 ```
 
-Đọc đoạn này như một phép giao hai tập hợp:
-
-1. **Client chấp nhận gì?** `acceptableTypes` lấy từ header `Accept`. Trong Boot, mặc định chỉ nhìn header này, không nhìn đuôi `.json` trên URL hay tham số `?format=`.
-2. **Server tạo được gì?** `producibleTypes` là tập các định dạng mà converter trong danh sách ghi được cho kiểu trả về (ở đây là `Order`).
-3. **Giao hai tập.** Nếu giao rỗng thì ném `HttpMediaTypeNotAcceptableException`, tức **406**. Riêng `ProblemDetail` (body lỗi chuẩn, mục 4) có một lối thoát đặc biệt, được giải thích ở 2.5.
-4. **Sắp xếp và chọn.** Phần giao được sắp theo độ cụ thể (loại khớp đích danh đứng trước loại khớp qua ký tự đại diện như `*/*`) và theo trọng số `q`. Trọng số `q` là con số từ 0 tới 1 mà client gắn vào từng định dạng để nói "tôi thích cái này tới mức nào"; không ghi thì mặc định là 1. Spring lấy loại cụ thể đầu tiên.
-5. **Ghi.** Duyệt converter, cái đầu tiên ghi được định dạng đã chọn sẽ ghi body, sau khi cho `ResponseBodyAdvice` can thiệp qua `beforeBodyWrite`.
+> 📎 **Để tra mã nguồn (không cần thuộc):** chiều ghi là `AbstractMessageConverterMethodProcessor#writeWithMessageConverters`; hai tập hợp là biến `acceptableTypes` và `producibleTypes`.
 
 Áp vào `GET /api/v1/orders/1` trong app Boot có thư viện XML: tập "server tạo được" gồm các loại JSON đứng trước, các loại XML đứng sau. Bảng dưới là bốn tình huống, ba cái đầu là test thật trong `ContentNegotiationTest`:
 
@@ -561,13 +590,13 @@ Còn chuyện Boot đẩy XML xuống cuối danh sách thì sao? Nó chỉ giú
 
 **Vì sao body chỉ đọc được một lần?** Converter đọc thẳng từ `InputStream` của request mà không lưu lại bản sao nào. Cách này tiết kiệm bộ nhớ, nhưng stream đã đọc thì không đọc lại được. Hệ quả là mỗi method chỉ có được một `@RequestBody`, và filter nào muốn log body phải bọc request bằng `ContentCachingRequestWrapper` (mục 5).
 
-**`RequestBodyAdvice` và `ResponseBodyAdvice` để làm gì?** Đây là hai điểm móc nằm **ngay trong** vòng converter, bạn đã thấy chúng qua các lời gọi `getAdvice().beforeBodyRead` và `beforeBodyWrite` trong mã nguồn. Chúng cho phép giải mã body, bọc response theo một khuôn chung, hay che dữ liệu nhạy cảm mà không phải sửa controller. Điểm mạnh so với filter là chúng biết kiểu Java của body và định dạng đã được chọn, còn filter chỉ thấy byte.
+**`RequestBodyAdvice` và `ResponseBodyAdvice` để làm gì?** Đây là hai điểm móc nằm **ngay trong** vòng converter: một cái chạy quanh lúc đọc body (bước B), một cái chạy ngay trước khi ghi body (bước C). Chúng cho phép giải mã body, bọc response theo một khuôn chung, hay che dữ liệu nhạy cảm mà không phải sửa controller. Điểm mạnh so với filter là chúng biết kiểu Java của body và định dạng đã được chọn, còn filter chỉ thấy byte.
 
 ### 2.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
 **Sự cố 1: API đột nhiên trả XML.**
 - Triệu chứng: như 2.1. Hoặc một biến thể: client gửi `Accept: */*` vẫn nhận JSON, nhưng client gửi `Accept: application/xml, */*` lại nhận XML.
-- Chẩn đoán: chạy `mvn dependency:tree -Dincludes=com.fasterxml.jackson.dataformat` để tìm thư viện nào kéo `jackson-dataformat-xml` vào. Bật `logging.level.org.springframework.web=DEBUG`, bạn sẽ thấy dòng `Using 'application/xml', given [text/html, ..., */*;q=0.8] and supported [...]`. Dòng này do chính `writeWithMessageConverters` in ra, cho biết Spring đã chọn định dạng nào, client đòi gì và server có gì.
+- Chẩn đoán: chạy `mvn dependency:tree -Dincludes=com.fasterxml.jackson.dataformat` để tìm thư viện nào kéo `jackson-dataformat-xml` vào. Bật `logging.level.org.springframework.web=DEBUG`, bạn sẽ thấy dòng `Using 'application/xml', given [text/html, ..., */*;q=0.8] and supported [...]`. Dòng này do chính bước chọn định dạng (bước C ở 2.2) in ra, cho biết Spring đã chọn định dạng nào, client đòi gì và server có gì.
 - Sửa: loại dependency nếu không cần, hoặc khóa `produces = "application/json"`.
 
 **Sự cố 2: client gõ sai tên field, dữ liệu "biến mất" âm thầm.**
@@ -595,18 +624,18 @@ Viết một `HandlerMethodArgumentResolver`. Trong `supportsParameter`, kiểm 
 415 Unsupported Media Type xảy ra lúc **đọc** request: không converter nào đọc được định dạng trong `Content-Type` thành kiểu của tham số. 406 Not Acceptable xảy ra lúc **ghi** response: không converter nào tạo được định dạng nằm trong `Accept` của client. Nói gọn, 415 là vấn đề của thứ client gửi lên, 406 là vấn đề của thứ client đòi nhận về.
 
 **Hỏi: Khi controller trả `ProblemDetail` mà client gửi `Accept: application/json`, response có content type gì?**
-Câu trả lời là `application/problem+json`, và lý do khá tinh tế. Với kiểu `ProblemDetail`, converter Jackson chỉ khai báo **một** định dạng ghi được là `application/problem+json` (xem method `getMediaTypesForProblemDetail`). Nếu client gửi `Accept: */*` hoặc không gửi, phần giao là `application/problem+json`, không có gì đặc biệt. Nếu client gửi `Accept: application/json`, phần giao **rỗng**, và lẽ ra Spring phải ném 406. Nhưng mã nguồn ở bước C có một nhánh riêng với comment "For ProblemDetail, fall back on RFC 9457 format": khi body là `ProblemDetail`, Spring thử lại với `application/problem+json` và `application/problem+xml`, nên vẫn ghi được `application/problem+json`. Spring cố ý làm vậy để không biến một response báo lỗi thành một lỗi 406 khác. Đó là lý do test `ValidationTest` kiểm tra `contentType(APPLICATION_PROBLEM_JSON)`.
+Câu trả lời là `application/problem+json`, và lý do khá tinh tế. Với kiểu `ProblemDetail`, converter Jackson chỉ khai báo **một** định dạng ghi được là `application/problem+json`. Nếu client gửi `Accept: */*` hoặc không gửi, phần giao là `application/problem+json`, không có gì đặc biệt. Nếu client gửi `Accept: application/json`, phần giao **rỗng**, và lẽ ra Spring phải ném 406. Nhưng mã nguồn ở bước C có một nhánh riêng với comment "For ProblemDetail, fall back on RFC 9457 format": khi body là `ProblemDetail`, Spring thử lại với `application/problem+json` và `application/problem+xml`, nên vẫn ghi được `application/problem+json`. Spring cố ý làm vậy để không biến một response báo lỗi thành một lỗi 406 khác. Đó là lý do test `ValidationTest` kiểm tra `contentType(APPLICATION_PROBLEM_JSON)`.
 
 **Hỏi: Muốn bọc mọi response thành `{ "data": ..., "traceId": ... }` thì làm ở đâu?**
-Dùng `ResponseBodyAdvice<Object>`. Method `supports` quyết định áp dụng cho controller nào, còn `beforeBodyWrite` nhận body cùng định dạng đã chọn và trả về object đã bọc. Có hai chỗ cần cẩn thận. Thứ nhất là controller trả `String`: lúc đó converter đã được chọn là `StringHttpMessageConverter`, nên nếu bạn trả về một object bọc thì sẽ lỗi `ClassCastException`. Thứ hai là `ProblemDetail`: thường không nên bọc, vì client mong nhận đúng định dạng chuẩn. Nhiều senior còn khuyên không bọc gì cả, vì HTTP status và header đã mang đủ metadata, bọc thêm chỉ làm client khó dùng các công cụ chuẩn.
+Dùng `ResponseBodyAdvice<Object>`. Method `supports` quyết định áp dụng cho controller nào, còn `beforeBodyWrite` nhận body cùng định dạng đã chọn và trả về object đã bọc. Có hai chỗ cần cẩn thận. Thứ nhất là controller trả `String`: lúc đó converter đã được chọn là converter `String`, nên nếu bạn trả về một object bọc thì sẽ lỗi `ClassCastException`. Thứ hai là `ProblemDetail`: thường không nên bọc, vì client mong nhận đúng định dạng chuẩn. Nhiều senior còn khuyên không bọc gì cả, vì HTTP status và header đã mang đủ metadata, bọc thêm chỉ làm client khó dùng các công cụ chuẩn.
 
 ### 2.6. Trả lời mẫu
 
 **Bản 30 giây.** "Mỗi tham số của controller do một argument resolver tạo ra, Spring duyệt danh sách resolver theo thứ tự và lấy cái đầu tiên nhận. Với `@RequestBody`, Spring chọn `HttpMessageConverter` theo `Content-Type`; không converter nào đọc được thì trả 415. Khi ghi response, Spring lấy giao giữa những gì client chấp nhận trong `Accept` và những gì converter ghi được, chọn loại cụ thể nhất; giao rỗng thì 406. Trong Spring Boot, converter JSON đứng trước XML, nên client không đòi gì cụ thể thì nhận JSON."
 
-**Bản 2 phút.** "Trong `RequestMappingHandlerAdapter` có một danh sách argument resolver chia thành bốn nhóm. Đầu tiên là nhóm theo annotation như `@RequestParam`, `@PathVariable`, `@RequestBody`, `@RequestHeader`. Sau đó là nhóm theo kiểu như `HttpServletRequest`. Rồi tới custom resolver của mình. Cuối cùng là nhóm catch-all, coi kiểu đơn giản là `@RequestParam` và kiểu phức tạp là `@ModelAttribute`.
+**Bản 2 phút.** "Adapter của `@RequestMapping` giữ một danh sách argument resolver chia thành bốn nhóm. Đầu tiên là nhóm theo annotation như `@RequestParam`, `@PathVariable`, `@RequestBody`, `@RequestHeader`. Sau đó là nhóm theo kiểu như `HttpServletRequest`. Rồi tới custom resolver của mình. Cuối cùng là nhóm catch-all, coi kiểu đơn giản là `@RequestParam` và kiểu phức tạp là `@ModelAttribute`.
 
-`@RequestBody` do `RequestResponseBodyMethodProcessor` xử lý. Nó lấy `Content-Type`, lặp qua các converter, và cái đầu tiên đọc được kiểu đích sẽ thắng, thường là converter Jackson. Không ai nhận thì 415; nhận rồi nhưng parse lỗi thì 400.
+`@RequestBody` do một resolver riêng xử lý (tên là `RequestResponseBodyMethodProcessor`, nói thêm được thì là điểm cộng). Nó lấy `Content-Type`, lặp qua các converter, và cái đầu tiên đọc được kiểu đích sẽ thắng, thường là converter Jackson. Không ai nhận thì 415; nhận rồi nhưng parse lỗi thì 400.
 
 Chiều ghi dùng content negotiation: Spring lấy danh sách client chấp nhận từ header `Accept`, danh sách server tạo được từ các converter, giao hai danh sách, sắp theo độ cụ thể và trọng số q, rồi chọn cái cụ thể đầu tiên. Giao rỗng thì 406.
 
@@ -638,19 +667,32 @@ Ba lỗi khác nhau, cùng một gốc: không biết validation được kích 
 
 Trong Spring MVC có **ba đường** khác nhau dẫn tới validation. Mỗi đường được kích hoạt bởi một thứ khác nhau, chạy ở một tầng khác nhau, và ném ra một loại exception khác nhau. Ba tình huống ở 3.1 ứng với ba chỗ người viết không biết mình đang đi đường nào. Ta đi lần lượt từng đường.
 
-**Đường 1: `@Valid @RequestBody`, cách phổ biến nhất.** Ở mục 2, ta đã thấy `RequestResponseBodyMethodProcessor` dùng Jackson để tạo object từ body. Validation chạy ngay sau đó, trong cùng method `resolveArgument` (nguyên văn, Spring 6.2.19):
+**Cần nhớ:** `@Valid`, `@Validated`, `ConstraintValidator` (để tự viết constraint), và ba exception ứng với ba đường: `MethodArgumentNotValidException`, `HandlerMethodValidationException`, `ConstraintViolationException`.
+
+**Đường 1: `@Valid @RequestBody`, cách phổ biến nhất.** Ở mục 2, ta đã thấy resolver của `@RequestBody` dùng Jackson để tạo object từ body. Validation chạy ngay sau đó, trong cùng resolver, theo thứ tự:
+
+- Đọc body thành object (chính là bước B ở mục 2).
+- Tạo một **binder** cho object vừa đọc. Binder là đối tượng giữ validator và gom lỗi vào một `BindingResult`.
+- Quyết định **có validate hay không** bằng cách nhìn các annotation trên tham số, và chạy validator nếu có.
+- Nếu có lỗi, ném `MethodArgumentNotValidException`, trừ khi controller tự xin nhận lỗi (giải thích ngay dưới).
+
+Câu hỏi then chốt là bước thứ ba dựa vào đâu để quyết định. Spring nhận **bốn** kiểu annotation là tín hiệu "hãy validate": `@Validated` (kèm group nếu có), `@Valid` (group mặc định), một annotation tự viết có gắn `@Validated` bên trong, hoặc một annotation tự viết có tên bắt đầu bằng "Valid". Một **validation group** là một "nhãn" để chỉ chạy một phần constraint, ví dụ chỉ những constraint dành cho lúc tạo mới. Không có tín hiệu nào thì **không validator nào được gọi**, dù DTO đầy constraint. Đây là lời giải cho tình huống 1 ở 3.1, và là điểm khác với ASP.NET Core, nơi controller có `[ApiController]` tự validate mà không cần đánh dấu gì.
+
+Còn "controller tự xin nhận lỗi" nghĩa là: nếu tham số **đứng ngay sau** có kiểu `BindingResult` hoặc `Errors`, Spring hiểu rằng controller muốn tự đọc lỗi, nên không ném exception mà vẫn gọi controller.
+
+**Nếu muốn nhìn các bước này trong mã nguồn** (nguyên văn, Spring 6.2.19; để đối chiếu, không cần nhớ). Đầu tiên là resolver của `@RequestBody`:
 
 ```java
 // org.springframework.web.servlet.mvc.method.annotation.RequestResponseBodyMethodProcessor#resolveArgument
 parameter = parameter.nestedIfOptional();
-Object arg = readWithMessageConverters(webRequest, parameter, parameter.getNestedGenericParameterType());
+Object arg = readWithMessageConverters(webRequest, parameter, parameter.getNestedGenericParameterType()); // đọc body
 
 if (binderFactory != null) {
     String name = Conventions.getVariableNameForParameter(parameter);
     ResolvableType type = ResolvableType.forMethodParameter(parameter);
-    WebDataBinder binder = binderFactory.createBinder(webRequest, arg, name, type);
+    WebDataBinder binder = binderFactory.createBinder(webRequest, arg, name, type);   // tạo binder
     if (arg != null) {
-        validateIfApplicable(binder, parameter);
+        validateIfApplicable(binder, parameter);                                     // có validate không?
         if (binder.getBindingResult().hasErrors() && isBindExceptionRequired(binder, parameter)) {
             throw new MethodArgumentNotValidException(parameter, binder.getBindingResult());
         }
@@ -659,14 +701,7 @@ if (binderFactory != null) {
 }
 ```
 
-Đọc đoạn này theo thứ tự:
-
-- Dòng 2 đọc body thành object (chính là bước B ở mục 2).
-- Spring tạo một `WebDataBinder` cho object vừa đọc. Binder là đối tượng giữ validator và gom lỗi vào một `BindingResult`.
-- `validateIfApplicable` quyết định **có validate hay không** và chạy validator nếu có.
-- Nếu có lỗi, Spring ném `MethodArgumentNotValidException`, trừ khi `isBindExceptionRequired` trả `false` (giải thích ngay dưới).
-
-Câu hỏi then chốt là `validateIfApplicable` dựa vào đâu để quyết định. Nó duyệt từng annotation trên tham số và hỏi `ValidationAnnotationUtils.determineValidationHints`. Method này trả về một mảng các validation group nếu annotation đó yêu cầu validate, hoặc `null` nếu không (nguyên văn):
+Rồi tới đoạn nhận ra bốn tín hiệu "hãy validate"; nó trả về mảng validation group, hoặc `null` nếu không phải tín hiệu:
 
 ```java
 // org.springframework.validation.annotation.ValidationAnnotationUtils#determineValidationHints
@@ -687,21 +722,17 @@ if (annotationType.getSimpleName().startsWith("Valid")) {
 return null;                                               // KHÔNG có gì -> không validate
 ```
 
-Method này nhận bốn kiểu annotation là tín hiệu "hãy validate": `@Validated` (kèm group nếu có), `@Valid` (group mặc định), một annotation tự viết có gắn `@Validated` bên trong, hoặc một annotation tự viết có tên bắt đầu bằng "Valid". Một **validation group** là một "nhãn" để chỉ chạy một phần constraint, ví dụ chỉ những constraint dành cho lúc tạo mới.
-
-Dòng cuối cùng giải thích tình huống 1 ở 3.1: tham số không có `@Valid` hay `@Validated` thì method trả `null`, và không validator nào được gọi, dù DTO đầy constraint. Đây là điểm khác với ASP.NET Core, nơi controller có `[ApiController]` tự validate mà không cần đánh dấu gì.
-
-Còn `isBindExceptionRequired` thì kiểm tra tham số **đứng ngay sau** có phải kiểu `BindingResult` hay `Errors` không. Nếu có, Spring hiểu rằng controller muốn tự đọc lỗi, nên không ném exception mà vẫn gọi controller.
+> 📎 **Để tra mã nguồn (không cần thuộc):** binder là `WebDataBinder`; bước "có validate không" là `validateIfApplicable` → `ValidationAnnotationUtils.determineValidationHints`; bước "controller có tự xin nhận lỗi không" là `isBindExceptionRequired`.
 
 **Thử với một request sai.** Gửi body `{"symbol":"fpt","side":"BUY","quantity":150,"price":120000}` (lệnh curl số 5 trong README của examples). Body này có hai lỗi: symbol viết thường, và 150 không phải bội số của lô 100. Từng bước diễn ra như sau:
 
 | Bước | Thành phần | Trạng thái | Giải thích |
 |---|---|---|---|
 | 1 | Jackson | `PlaceOrderRequest[symbol=fpt, side=BUY, quantity=150, price=120000]` | Parse thành công: JSON hợp lệ, enum `BUY` tồn tại. |
-| 2 | `determineValidationHints(@Valid)` | `[]` (group Default) | Có `@Valid` nên validate. |
+| 2 | Kiểm tra annotation trên tham số | group Default | Có `@Valid` nên validate. |
 | 3 | Hibernate Validator duyệt **mọi** constraint | `symbol`: `@NotNull` qua, `@Pattern("^[A-Z]{3}$")` **trượt**; `quantity`: `@NotNull`, `@Positive` qua, `@LotSize(100)` **trượt** vì `150 % 100 = 50`; `price` qua | Bean Validation không dừng ở lỗi đầu tiên; test `nhieuLoi_traVeTatCaFieldLoiMotLan` gửi body có 4 lỗi và nhận đủ 4. |
 | 4 | `BindingResult` | 2 `FieldError` | Thứ tự lỗi không được đảm bảo (validator gom vào `Set`). |
-| 5 | `isBindExceptionRequired` | `true` (tham số sau là `String idemKey`) | Ném `MethodArgumentNotValidException`. Method `place` không bao giờ chạy (trong trace không có dòng `CONTROLLER`). |
+| 5 | Controller có tự xin nhận lỗi không? | Không (tham số sau là `String idemKey`, không phải `BindingResult`) | Ném `MethodArgumentNotValidException`. Method `place` không bao giờ chạy (trong trace không có dòng `CONTROLLER`). |
 | 6 | `GlobalExceptionHandler.handleMethodArgumentNotValid` | 400 `application/problem+json` | Exception chuẩn của Spring 6 mang sẵn `ProblemDetail` (`detail = "Invalid request content."`); handler thêm `title` và danh sách `errors`. |
 
 Hai điều đáng nhớ từ bảng: Bean Validation kiểm **mọi** constraint rồi mới trả kết quả, nên client nhận đủ danh sách lỗi trong một lần; và method controller không hề được gọi khi body sai. Response client nhận được:
@@ -744,10 +775,19 @@ public class LotSizeValidator implements ConstraintValidator<LotSize, Integer> {
 
 Chú ý validator coi `null` là hợp lệ. Đây là quy ước của Bean Validation: mỗi constraint chỉ kiểm một việc, còn "bắt buộc phải có" là việc của `@NotNull`. Nhờ vậy, nếu thiếu `quantity`, client chỉ nhận một lỗi "must not be null" thay vì hai lỗi trùng ý.
 
-**Đường 2: method validation tích hợp sẵn trong Spring MVC (từ Spring 6.1).** Đường 1 chỉ áp dụng khi có một object để `@Valid`. Nhưng có khi constraint được đặt **thẳng** lên tham số controller, ví dụ `search(@RequestParam @Max(100) int size)`. Ở đây không có object nào để đánh dấu `@Valid`. Từ Spring 6.1, lúc khởi động và tạo `HandlerMethod` cho mỗi method controller, Spring kiểm tra xem method đó có cần "method validation" không (rút gọn từ `HandlerMethod.MethodValidationInitializer#checkArguments`):
+**Đường 2: method validation tích hợp sẵn trong Spring MVC (từ Spring 6.1).** Đường 1 chỉ áp dụng khi có một object để `@Valid`. Nhưng có khi constraint được đặt **thẳng** lên tham số controller, ví dụ `search(@RequestParam @Max(100) int size)`. Ở đây không có object nào để đánh dấu `@Valid`. Từ Spring 6.1, lúc khởi động, với mỗi method controller Spring kiểm tra xem method đó có cần "method validation" không. Điều kiện gồm ba ý: Bean Validation có trên classpath, controller **không** có `@Validated` trên class, và có ít nhất một tham số mang constraint (như `@Max`, `@NotBlank`).
+
+Khi đã được đánh dấu, mỗi request adapter sẽ validate toàn bộ tham số trước khi gọi method, và nếu có lỗi thì ném `HandlerMethodValidationException`. `ResponseEntityExceptionHandler` đã xử lý sẵn exception này thành 400.
+
+Có một chi tiết tinh tế dễ gây bất ngờ. Khi method validation được bật cho một method, Spring **tắt** validator ở đường 1 cho các tham số `@Valid` của chính method đó. Mục đích là để mọi lỗi, kể cả lỗi của `@Valid @RequestBody`, được gom vào **một** `HandlerMethodValidationException` duy nhất. Hệ quả: cùng một DTO sai, endpoint nào có thêm `@Max` trên một `@RequestParam` sẽ ném exception **khác** với endpoint không có. Handler lỗi của bạn phải xử lý được cả hai loại.
+
+Để ý thêm ý thứ hai trong điều kiện: nếu controller có `@Validated` trên class, Spring **nhường** việc validate cho đường 3.
+
+**Nếu muốn nhìn điều kiện trong mã nguồn** (rút gọn; để đối chiếu, không cần nhớ):
 
 ```java
-if (BEAN_VALIDATION_PRESENT && AnnotationUtils.findAnnotation(beanType, Validated.class) == null) {
+// HandlerMethod.MethodValidationInitializer#checkArguments (rút gọn)
+if (BEAN_VALIDATION_PRESENT && AnnotationUtils.findAnnotation(beanType, Validated.class) == null) { // class KHÔNG có @Validated
     for (MethodParameter param : parameters) {
         MergedAnnotations merged = MergedAnnotations.from(param.getParameterAnnotations());
         if (merged.stream().anyMatch(CONSTRAINT_PREDICATE)) {   // có @Max, @NotBlank... trên tham số
@@ -759,15 +799,9 @@ if (BEAN_VALIDATION_PRESENT && AnnotationUtils.findAnnotation(beanType, Validate
 return false;
 ```
 
-Đọc đoạn này: nếu Bean Validation có trên classpath, controller **không** có `@Validated` trên class, và có ít nhất một tham số mang constraint (như `@Max`, `@NotBlank`), thì method đó được đánh dấu cần method validation.
+> 📎 **Để tra mã nguồn (không cần thuộc):** điều kiện nằm ở `HandlerMethod.MethodValidationInitializer#checkArguments`; validate mỗi request do `RequestMappingHandlerAdapter` làm; việc tắt validator của đường 1 là `DefaultDataBinderFactory` gọi `binder.setExcludedValidators(...)`.
 
-Khi đã được đánh dấu, mỗi request `RequestMappingHandlerAdapter` sẽ validate toàn bộ tham số trước khi gọi method, và nếu có lỗi thì ném `HandlerMethodValidationException`. `ResponseEntityExceptionHandler` đã xử lý sẵn exception này thành 400.
-
-Có một chi tiết tinh tế dễ gây bất ngờ. Khi method validation được bật cho một method, Spring **tắt** validator ở đường 1 cho các tham số `@Valid` của chính method đó (cụ thể là `DefaultDataBinderFactory` gọi `binder.setExcludedValidators(...)`). Mục đích là để mọi lỗi, kể cả lỗi của `@Valid @RequestBody`, được gom vào **một** `HandlerMethodValidationException` duy nhất. Hệ quả: cùng một DTO sai, endpoint nào có thêm `@Max` trên một `@RequestParam` sẽ ném exception **khác** với endpoint không có. Handler lỗi của bạn phải xử lý được cả hai loại.
-
-Để ý thêm điều kiện `findAnnotation(beanType, Validated.class) == null` trong code: nếu controller có `@Validated` trên class, Spring **nhường** việc validate cho đường 3.
-
-**Đường 3: `@Validated` trên class, chạy qua AOP proxy.** Spring Boot tự đăng ký một `MethodValidationPostProcessor`. Bean nào có `@Validated` trên class sẽ được bọc trong một proxy có gắn `MethodValidationInterceptor`. Proxy là một object đứng chắn trước bean thật: mỗi lời gọi method **đi qua proxy** sẽ được validate tham số (và cả giá trị trả về) trước khi tới bean thật. Lỗi thì proxy ném `jakarta.validation.ConstraintViolationException`. Đây là cùng cơ chế proxy mà `@Transactional` dùng.
+**Đường 3: `@Validated` trên class, chạy qua AOP proxy.** Spring Boot tự đăng ký một `BeanPostProcessor` chuyên việc này. Bean nào có `@Validated` trên class sẽ được bọc trong một proxy có gắn interceptor validate. Proxy là một object đứng chắn trước bean thật: mỗi lời gọi method **đi qua proxy** sẽ được validate tham số (và cả giá trị trả về) trước khi tới bean thật. Lỗi thì proxy ném `jakarta.validation.ConstraintViolationException`. Đây là cùng cơ chế proxy mà `@Transactional` dùng.
 
 ```java
 @Service
@@ -779,18 +813,20 @@ public class OrderQueryService {
 // ConstraintViolationException: recent.limit: must be less than or equal to 100
 ```
 
-Vấn đề nằm ở chỗ Spring MVC **không có** handler mặc định nào cho `ConstraintViolationException`. Đây là exception của chuẩn Jakarta, không phải của Spring, và nó không implement interface `ErrorResponse` (interface mà các exception web của Spring dùng để tự mô tả status code). Vì vậy bộ xử lý lỗi mặc định `DefaultHandlerExceptionResolver` không biết phải trả status gì. Nếu bạn không viết `@ExceptionHandler` riêng cho nó, exception rơi xuống trang `/error` của Boot hoặc vào handler dự phòng `@ExceptionHandler(Exception.class)` của bạn, và client nhận **500**. Đó chính là tình huống 2.
+Vấn đề nằm ở chỗ Spring MVC **không có** handler mặc định nào cho `ConstraintViolationException`. Đây là exception của chuẩn Jakarta, không phải của Spring, và nó không implement interface `ErrorResponse` (interface mà các exception web của Spring dùng để tự mô tả status code). Vì vậy bộ xử lý lỗi mặc định của Spring không biết phải trả status gì. Nếu bạn không viết `@ExceptionHandler` riêng cho nó, exception rơi xuống trang `/error` của Boot hoặc vào handler dự phòng `@ExceptionHandler(Exception.class)` của bạn, và client nhận **500**. Đó chính là tình huống 2.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** BPP bọc proxy là `MethodValidationPostProcessor`, interceptor trong proxy là `MethodValidationInterceptor` (tên này hay hiện trong stack trace, xem 3.4); bộ xử lý lỗi mặc định là `DefaultHandlerExceptionResolver`.
 
 Bảng dưới tổng hợp ba đường và các lỗi khác có thể xảy ra trước cả khi validate:
 
 | Tình huống | Ai validate | Exception | Mặc định |
 |---|---|---|---|
-| `@Valid @RequestBody` (method không có constraint trực tiếp trên tham số) | Argument resolver + `WebDataBinder` | `MethodArgumentNotValidException` | 400 |
+| `@Valid @RequestBody` (method không có constraint trực tiếp trên tham số) | Argument resolver + binder | `MethodArgumentNotValidException` | 400 |
 | `@Valid @ModelAttribute` | Argument resolver | `MethodArgumentNotValidException` (kế thừa `BindException`) | 400 |
 | Constraint trực tiếp trên tham số controller, Spring 6.1+ | Method validation của MVC | `HandlerMethodValidationException` | 400 |
-| `@Validated` trên class (service, hoặc controller) | AOP `MethodValidationInterceptor` | `ConstraintViolationException` | **500 nếu không có handler** |
+| `@Validated` trên class (service, hoặc controller) | AOP proxy | `ConstraintViolationException` | **500 nếu không có handler** |
 | JSON hỏng, enum không tồn tại (`"side":"HOLD"`) | Jackson | `HttpMessageNotReadableException` | 400 |
-| `/orders/abc` cho `long id` | `ConversionService` | `MethodArgumentTypeMismatchException` | 400 |
+| `/orders/abc` cho `long id` | Bộ chuyển kiểu (`ConversionService`) | `MethodArgumentTypeMismatchException` | 400 |
 
 **Vậy rốt cuộc `@Valid` và `@Validated` khác nhau ở đâu?** Cả hai đều bật được validation cho tham số controller. Khác biệt nằm ở ba việc mà chỉ một trong hai làm được:
 
@@ -836,16 +872,16 @@ Tình huống 3 ở 3.1 được giải thích bởi hàng "cascading". **Cascad
 Cách dùng: khai báo các interface rỗng làm "nhãn" như `OnCreate`, `OnUpdate`, gắn `groups = OnCreate.class` cho những constraint chỉ áp dụng lúc tạo mới, rồi viết `@Validated(OnCreate.class) @RequestBody` ở controller. Bẫy nằm ở chỗ: khi bạn chỉ định một group, những constraint **không khai báo group** nào (mặc định thuộc group `Default`) sẽ **không chạy**. Muốn chúng vẫn chạy thì interface group phải kế thừa `jakarta.validation.groups.Default`. Vì quá dễ sai, nhiều team bỏ hẳn group và dùng hai DTO riêng cho create và update.
 
 **Hỏi: Muốn controller tự xử lý lỗi validation thay vì ném exception?**
-Khai báo một tham số `BindingResult` đứng **ngay sau** tham số `@Valid`, ví dụ `place(@Valid @RequestBody PlaceOrderRequest req, BindingResult br)`. Khi đó `isBindExceptionRequired` thấy tham số kế tiếp là kiểu `Errors`, nên không ném exception. Controller được gọi bình thường và tự đọc lỗi qua `br.getFieldErrors()`. Cách này ít dùng với REST, vì xử lý tập trung trong advice gọn hơn nhiều.
+Khai báo một tham số `BindingResult` đứng **ngay sau** tham số `@Valid`, ví dụ `place(@Valid @RequestBody PlaceOrderRequest req, BindingResult br)`. Khi đó Spring thấy tham số kế tiếp là kiểu `Errors` (`BindingResult` kế thừa nó), nên không ném exception. Controller được gọi bình thường và tự đọc lỗi qua `br.getFieldErrors()`. Cách này ít dùng với REST, vì xử lý tập trung trong advice gọn hơn nhiều.
 
 **Hỏi: Kiểm tra liên quan nhiều field (`startDate < endDate`) thì sao?**
 Viết một constraint đặt trên class (`@Target(TYPE)`), để validator nhận cả object và so sánh được các field với nhau. Mặc định lỗi được gắn vào cả object chứ không gắn vào field nào. Nếu muốn client hiển thị lỗi ngay cạnh ô `endDate`, trong validator hãy tắt lỗi mặc định bằng `ctx.disableDefaultConstraintViolation()`, rồi tạo lỗi mới gắn vào field đó bằng `ctx.buildConstraintViolationWithTemplate(...).addPropertyNode("endDate").addConstraintViolation()`.
 
 **Hỏi: `ConstraintValidator` có inject bean được không?**
-Được. Spring tạo validator thông qua `SpringConstraintValidatorFactory`, nên constructor injection hoạt động bình thường. Nhưng như sự cố 3 đã cho thấy, validator gọi DB không thay được ràng buộc ở DB, và còn làm validation chậm đi vì mỗi request tốn thêm một query.
+Được. Spring tạo validator thông qua factory của chính container, nên constructor injection hoạt động bình thường. Nhưng như sự cố 3 đã cho thấy, validator gọi DB không thay được ràng buộc ở DB, và còn làm validation chậm đi vì mỗi request tốn thêm một query.
 
 **Hỏi: Endpoint có `@Valid @RequestBody` và thêm `@RequestParam @Max(10) int priority`. Body sai thì exception gì?**
-`HandlerMethodValidationException`, không phải `MethodArgumentNotValidException` như nhiều người đoán. Vì có constraint đặt thẳng trên tham số `priority`, `checkArguments` trả `true` và method validation được bật cho cả method. Khi đó validator ở đường 1 bị tắt cho tham số `@Valid`, và lỗi của body cũng được gom vào `HandlerMethodValidationException`. Advice phải xử lý cả hai loại exception. Nếu client dựa vào cấu trúc `errors[].field` thì bạn phải map cả hai về cùng một định dạng.
+`HandlerMethodValidationException`, không phải `MethodArgumentNotValidException` như nhiều người đoán. Vì có constraint đặt thẳng trên tham số `priority`, method validation được bật cho cả method. Khi đó validator ở đường 1 bị tắt cho tham số `@Valid`, và lỗi của body cũng được gom vào `HandlerMethodValidationException`. Advice phải xử lý cả hai loại exception. Nếu client dựa vào cấu trúc `errors[].field` thì bạn phải map cả hai về cùng một định dạng.
 
 **Hỏi: Validate ở controller hay ở domain?**
 Cả hai, nhưng mỗi nơi một việc. Ở biên (DTO cộng `@Valid`) kiểm định dạng và các ràng buộc đơn giản: nhanh, và trả lỗi rõ ràng cho client. Các bất biến nghiệp vụ, như tài khoản đủ tiền hay lệnh còn ở trạng thái NEW, nằm trong domain hoặc service, được kiểm bằng code và ném exception nghiệp vụ, rồi map sang 409 hoặc 422. Đừng dồn logic nghiệp vụ vào annotation.
@@ -856,11 +892,11 @@ Cả hai, nhưng mỗi nơi một việc. Ở biên (DTO cộng `@Valid`) kiểm
 
 **Bản 2 phút.** "Validation trong Spring MVC có thể chạy ở ba chỗ.
 
-Chỗ phổ biến nhất là trong argument resolver. Sau khi Jackson đọc body, `RequestResponseBodyMethodProcessor` tạo một `WebDataBinder` và kiểm tra tham số có `@Valid` hay `@Validated` không. Không có thì không validate gì cả, khác với `[ApiController]` của .NET. Có lỗi thì nó ném `MethodArgumentNotValidException`, controller không chạy, và `ResponseEntityExceptionHandler` biến exception đó thành 400 dạng `ProblemDetail`.
+Chỗ phổ biến nhất là trong argument resolver. Sau khi Jackson đọc body, resolver của `@RequestBody` tạo một binder và kiểm tra tham số có `@Valid` hay `@Validated` không. Không có thì không validate gì cả, khác với `[ApiController]` của .NET. Có lỗi thì nó ném `MethodArgumentNotValidException`, controller không chạy, và `ResponseEntityExceptionHandler` biến exception đó thành 400 dạng `ProblemDetail`.
 
 Chỗ thứ hai, từ Spring 6.1, là method validation tích hợp trong MVC, bật lên khi có constraint đặt thẳng trên tham số, như `@Max` trên `@RequestParam`. Khi đó mọi lỗi của method, kể cả lỗi của `@RequestBody`, được gom vào `HandlerMethodValidationException`.
 
-Chỗ thứ ba là `@Validated` đặt trên class. Spring bọc bean bằng proxy có `MethodValidationInterceptor`, và lỗi là `ConstraintViolationException`. Spring không tự map exception này thành 400, vì với service thì tham số sai thường là lỗi lập trình. Nên trong ngữ cảnh HTTP tôi tự thêm handler trả 400.
+Chỗ thứ ba là `@Validated` đặt trên class. Spring bọc bean bằng một AOP proxy validate tham số, và lỗi là `ConstraintViolationException`. Spring không tự map exception này thành 400, vì với service thì tham số sai thường là lỗi lập trình. Nên trong ngữ cảnh HTTP tôi tự thêm handler trả 400.
 
 Vài điều cần nhớ thêm: phải có `@Valid` trên field hoặc phần tử list thì validator mới đi vào object lồng nhau; chỉ định group thì các constraint thuộc group `Default` bị bỏ qua nếu group không kế thừa `Default`; custom constraint nên coi null là hợp lệ. Và validator kiểm tra trùng bằng repository không thay được unique constraint của DB."
 
@@ -884,39 +920,63 @@ Hệ thống có 6 microservice, mỗi team trả lỗi một kiểu: `{"error":
 
 ### 4.2. Bên trong hoạt động thế nào — đi từng bước
 
-Ở mục 1 ta đã biết exception từ controller không bay ra ngay mà được cất lại rồi đưa cho `processDispatchResult`. Mục này đi tiếp từ chỗ đó: ai thực sự xử lý exception, theo thứ tự nào, và vì sao một số lỗi không bao giờ tới được advice của bạn.
+Ở mục 1 ta đã biết exception từ controller không bay ra ngay mà được cất lại rồi xử lý tập trung ở bước 6. Mục này đi tiếp từ chỗ đó: ai thực sự xử lý exception, theo thứ tự nào, và vì sao một số lỗi không bao giờ tới được advice của bạn.
 
 Trong phần này, **resolver** là viết tắt của `HandlerExceptionResolver`: một object nhận exception và quyết định response lỗi. Spring có một danh sách resolver và hỏi lần lượt, giống cách nó hỏi danh sách `HandlerMapping`.
 
+**Cần nhớ:** `HandlerExceptionResolver` (chuỗi xử lý lỗi), `@ExceptionHandler` + `@RestControllerAdvice`, `ResponseEntityExceptionHandler`, `ProblemDetail` (RFC 9457), và cặp `AuthenticationEntryPoint` / `AccessDeniedHandler` của Security.
+
+**Spring hỏi các resolver thế nào?** Duyệt lần lượt, mỗi resolver trả lời theo một trong ba kiểu:
+
+- **"Tôi không xử lý"** (trả `null`): Spring hỏi resolver tiếp theo.
+- **"Tôi đã ghi response xong, không cần vẽ view"** (trả một kết quả rỗng): đây là trường hợp của REST API. Spring dừng vòng lặp và không render gì.
+- **Không resolver nào nhận**: exception bị ném ra khỏi `DispatcherServlet`. Lúc đó Tomcat tiếp quản và chuyển tới trang `/error` (xem sơ đồ ở cuối 4.2).
+
+Trước khi hỏi, nếu response chưa commit thì Spring xóa phần đã ghi dở và bỏ `Content-Type` đã đặt (vì response lỗi có thể cần content type khác response thành công).
+
+**Danh sách resolver trong app Boot, theo thứ tự:**
+
+0. Đầu tiên là một resolver của Boot chỉ **ghi lại** exception vào request attribute (để trang `/error` dùng nếu cần), rồi báo "tôi không xử lý".
+1. Sau đó là một resolver **composite**, tức một resolver bọc ba resolver con bên trong. Thứ tự ba resolver con quyết định ai được ưu tiên:
+   1. **Resolver `@ExceptionHandler`**: tìm và gọi các method `@ExceptionHandler` của bạn. Nó đứng đầu vì linh hoạt nhất.
+   2. **Resolver `@ResponseStatus`**: xử lý exception có gắn `@ResponseStatus` hoặc là `ResponseStatusException`, tức những exception tự mang sẵn status code.
+   3. **Resolver mặc định**: lưới an toàn, biết các exception hạ tầng của Spring MVC và gán status đúng, ví dụ sai HTTP method thành 405, sai `Content-Type` thành 415.
+
+Vì resolver `@ExceptionHandler` chạy trước resolver mặc định, một `@ExceptionHandler(Exception.class)` quá rộng có thể "nuốt" cả các exception hạ tầng trước khi resolver mặc định kịp gán status đúng. Mục 4.3 sẽ quay lại chuyện này.
+
+**Resolver `@ExceptionHandler` chọn handler thế nào?** Hai luật:
+
+- **Trong chính controller trước, rồi mới tới các `@ControllerAdvice`.** Tìm thấy trong controller đang xử lý request là dùng luôn. Không thấy thì duyệt các advice: với mỗi advice, Spring kiểm tra advice đó có áp dụng cho controller này không (qua các thuộc tính `basePackages`, `assignableTypes`, `annotations` trên `@ControllerAdvice`), rồi mới tìm handler khớp bên trong. Advice đầu tiên có handler khớp sẽ thắng.
+- **Trong một nơi, handler "gần nhất" thắng.** "Khoảng cách kế thừa" là số bậc từ exception thật đi lên tới kiểu mà handler khai báo. Handler nào khai báo kiểu gần với exception thật nhất sẽ được chọn, vì nó cụ thể nhất.
+
 **Theo dõi một lỗi 404 từ đầu tới cuối.** Request là `GET /api/v1/orders/424242`. Controller gọi `service.find(424242)`, và service ném `OrderNotFoundException("Order 424242 does not exist")`. Từng bước diễn ra như sau:
 
-| Bước | Ở đâu | Chuyện gì xảy ra |
+| Bước | Spring đang làm gì | Chuyện gì xảy ra |
 |---|---|---|
-| 1 | `doDispatch`, `catch (Exception ex)` | Exception được gán vào `dispatchException`, `applyPostHandle` bị bỏ qua. |
-| 2 | `processDispatchResult` → `processHandlerException` | Xóa `Content-Type` đã đặt và `resetBuffer()` nếu response chưa commit (lỗi có thể cần content type khác thành công). |
-| 3 | Resolver 1: `DefaultErrorAttributes` (Boot, `HIGHEST_PRECEDENCE`) | Chỉ **lưu** exception vào request attribute để `/error` dùng nếu cần, rồi trả `null` (không xử lý). |
-| 4 | Resolver 2: `HandlerExceptionResolverComposite` → `ExceptionHandlerExceptionResolver` | Tìm `@ExceptionHandler`: trước tiên trong chính `OrderController`, không có thì duyệt các bean `@ControllerAdvice`. Trong `GlobalExceptionHandler` có `handleNotFound(OrderNotFoundException)` và `handleUnknown(Exception)`; `ExceptionDepthComparator` chọn handler có khoảng cách kế thừa **gần nhất**: `OrderNotFoundException` là 0, `Exception` là 2 (qua `RuntimeException`), nên `handleNotFound` thắng. |
-| 5 | Gọi `handleNotFound` | Trả `ProblemDetail` status 404; Spring tự điền `instance` = path request. Converter Jackson ghi `application/problem+json`. Resolver trả `ModelAndView` rỗng để báo "đã xử lý". |
-| 6 | `processHandlerException` | `exMv.isEmpty()` nên trả `null`: không render view. |
-| 7 | `triggerAfterCompletion(…, null)` | Interceptor nhận `ex = null` như đã phân tích ở mục 1. |
+| 1 | Method điều phối bắt exception | Exception được cất lại, `postHandle` bị bỏ qua (mục 1). |
+| 2 | Chuẩn bị xử lý lỗi | Response chưa commit nên Spring xóa phần đã ghi dở và bỏ `Content-Type` đã đặt. |
+| 3 | Resolver 0 (của Boot) | Chỉ **lưu** exception vào request attribute, rồi báo "không xử lý". |
+| 4 | Resolver `@ExceptionHandler` | Tìm trong `OrderController` trước, không có thì duyệt các `@ControllerAdvice`. Trong `GlobalExceptionHandler` có `handleNotFound(OrderNotFoundException)` và `handleUnknown(Exception)`. Khoảng cách kế thừa: `OrderNotFoundException` là 0, `Exception` là 2 (qua `RuntimeException`), nên `handleNotFound` thắng. |
+| 5 | Gọi `handleNotFound` | Trả `ProblemDetail` status 404; Spring tự điền `instance` = path request. Converter Jackson ghi `application/problem+json`. Resolver báo "đã ghi xong". |
+| 6 | Xử lý kết quả | Kết quả rỗng nên không render view. |
+| 7 | `afterCompletion` | Interceptor nhận `ex = null` như đã phân tích ở mục 1. |
 
-Bước 4 là chỗ đáng chú ý nhất. "Khoảng cách kế thừa" là số bậc từ exception thật đi lên tới kiểu mà handler khai báo. Handler nào khai báo kiểu gần với exception thật nhất sẽ được chọn, vì nó cụ thể nhất.
-
-Giờ nhìn vào code thật. Đầu tiên là vòng lặp hỏi các resolver, nằm trong `DispatcherServlet#processHandlerException` (nguyên văn phần chính):
+**Nếu muốn nhìn các luật trên trong mã nguồn** (rút gọn; để đối chiếu, không cần nhớ). Vòng lặp hỏi các resolver và ba kết cục:
 
 ```java
+// DispatcherServlet#processHandlerException (nguyên văn phần chính)
 // Check registered HandlerExceptionResolvers...
 ModelAndView exMv = null;
 if (this.handlerExceptionResolvers != null) {
     for (HandlerExceptionResolver resolver : this.handlerExceptionResolvers) {
         exMv = resolver.resolveException(request, response, handler, ex);
         if (exMv != null) {
-            break;
+            break;                          // có người nhận -> dừng
         }
     }
 }
 if (exMv != null) {
-    if (exMv.isEmpty()) {
+    if (exMv.isEmpty()) {                   // "đã ghi response xong" (REST)
         request.setAttribute(EXCEPTION_ATTRIBUTE, ex);
         return null;
     }
@@ -926,15 +986,10 @@ if (exMv != null) {
 throw ex;      // không ai xử lý -> exception thoát khỏi DispatcherServlet
 ```
 
-Đọc vòng lặp này theo ba kết cục có thể xảy ra:
-
-- **Resolver trả `null`**: "tôi không xử lý", Spring hỏi resolver tiếp theo.
-- **Resolver trả `ModelAndView` rỗng**: "tôi đã ghi response xong, không cần vẽ view". Đây là trường hợp của REST API. Spring cất exception vào request attribute rồi trả `null`, nên `processDispatchResult` không render gì.
-- **Không resolver nào nhận**: dòng cuối `throw ex` ném exception ra khỏi `DispatcherServlet`. Lúc đó Tomcat tiếp quản và chuyển tới trang `/error` (xem sơ đồ ở cuối 4.2).
-
-Resolver thứ hai trong danh sách thực ra là một **composite**, tức một resolver bọc ba resolver con bên trong. Thứ tự ba resolver con quyết định ai được ưu tiên (rút gọn phần cấu hình, `WebMvcConfigurationSupport#addDefaultHandlerExceptionResolvers`):
+Thứ tự ba resolver con trong composite:
 
 ```java
+// WebMvcConfigurationSupport#addDefaultHandlerExceptionResolvers (rút gọn)
 ExceptionHandlerExceptionResolver exceptionHandlerResolver = createExceptionHandlerExceptionResolver();
 ...
 exceptionResolvers.add(exceptionHandlerResolver);              // 1. @ExceptionHandler (controller, @ControllerAdvice)
@@ -946,17 +1001,10 @@ exceptionResolvers.add(responseStatusResolver);                // 2. @ResponseSt
 exceptionResolvers.add(new DefaultHandlerExceptionResolver()); // 3. exception chuẩn của MVC -> 4xx/5xx
 ```
 
-Ba resolver con, theo thứ tự:
-
-1. **`ExceptionHandlerExceptionResolver`** tìm và gọi các method `@ExceptionHandler` của bạn. Nó đứng đầu vì linh hoạt nhất.
-2. **`ResponseStatusExceptionResolver`** xử lý exception có gắn `@ResponseStatus` hoặc là `ResponseStatusException`, tức những exception tự mang sẵn status code.
-3. **`DefaultHandlerExceptionResolver`** là lưới an toàn: nó biết các exception hạ tầng của Spring MVC và gán status đúng, ví dụ sai HTTP method thành 405, sai `Content-Type` thành 415.
-
-Vì resolver 1 chạy trước resolver 3, một `@ExceptionHandler(Exception.class)` quá rộng có thể "nuốt" cả các exception hạ tầng trước khi resolver 3 kịp gán status đúng. Mục 4.3 sẽ quay lại chuyện này.
-
-Bên trong resolver 1, việc tìm `@ExceptionHandler` diễn ra theo thứ tự: **trong chính controller trước, rồi mới tới các `@ControllerAdvice`** (rút gọn, `getExceptionHandlerMethod`):
+Luật "controller trước, advice sau":
 
 ```java
+// ExceptionHandlerExceptionResolver#getExceptionHandlerMethod (rút gọn)
 if (handlerMethod != null) {
     // Local exception handler methods on the controller class itself.
     handlerType = handlerMethod.getBeanType();
@@ -972,7 +1020,7 @@ for (Map.Entry<ControllerAdviceBean, ExceptionHandlerMethodResolver> entry : thi
 }
 ```
 
-Khối `if` đầu tìm trong class của controller đang xử lý request; tìm thấy là trả về ngay. Chỉ khi không thấy, vòng `for` mới duyệt các advice. Với mỗi advice, Spring kiểm tra advice đó có áp dụng cho controller này không (qua các thuộc tính `basePackages`, `assignableTypes`, `annotations` trên `@ControllerAdvice`), rồi mới tìm handler khớp bên trong. Advice đầu tiên có handler khớp sẽ thắng.
+> 📎 **Để tra mã nguồn (không cần thuộc):** vòng lặp là `DispatcherServlet#processHandlerException` (gọi từ `processDispatchResult`; bước xóa response dở là `resetBuffer()`); resolver 0 của Boot là `DefaultErrorAttributes` (`HIGHEST_PRECEDENCE`); composite là `HandlerExceptionResolverComposite`; ba resolver con là `ExceptionHandlerExceptionResolver`, `ResponseStatusExceptionResolver`, `DefaultHandlerExceptionResolver`; luật "gần nhất" do `ExceptionDepthComparator` tính.
 
 Kết quả cuối cùng là response sau (output thật, test `OrderApiTest` kiểm tra các field `title`, `status`, `instance`, `orderId`):
 
@@ -997,10 +1045,10 @@ Kết quả cuối cùng là response sau (output thật, test `OrderApiTest` ki
 
 Ngoài năm field này, bạn được thêm field tùy ý như `orderId`, `errors`, `traceId`. Spring 6 hỗ trợ sẵn qua class `ProblemDetail`, interface `ErrorResponse` và class `ErrorResponseException`. Mọi exception chuẩn của Spring MVC đều implement `ErrorResponse`, tức là chúng tự mang theo một `ProblemDetail` mô tả chính mình. Đó là lý do `MethodArgumentNotValidException.getBody()` ở mục 3 đã có sẵn `detail = "Invalid request content."`.
 
-**Những lỗi nào không bao giờ tới được advice?** Mọi thứ ở trên chỉ áp dụng cho exception xảy ra **bên trong** `doDispatch`. Còn hai đường khác mà exception đi vòng qua hoàn toàn chuỗi resolver:
+**Những lỗi nào không bao giờ tới được advice?** Mọi thứ ở trên chỉ áp dụng cho exception xảy ra **bên trong** `DispatcherServlet`. Còn hai đường khác mà exception đi vòng qua hoàn toàn chuỗi resolver:
 
 ```
-Request ─► Filter chain ─► DispatcherServlet.doDispatch ─► Controller
+Request ─► Filter chain ─► DispatcherServlet ─► Controller
            │                    └─ exception ở đây ─► chuỗi HandlerExceptionResolver ─► @RestControllerAdvice   (tới advice)
            │
            ├─ Spring Security (ExceptionTranslationFilter):
@@ -1014,16 +1062,16 @@ Request ─► Filter chain ─► DispatcherServlet.doDispatch ─► Controlle
 
 Đọc sơ đồ:
 
-- **Đường của Spring Security.** Security là một filter, nằm ngoài `DispatcherServlet`. Bên trong nó có `ExceptionTranslationFilter`, chuyên bắt lỗi xác thực và phân quyền. Lỗi "chưa xác thực" (token thiếu, token hết hạn) được giao cho `AuthenticationEntryPoint`, mặc định trả 401. Lỗi "không đủ quyền" được giao cho `AccessDeniedHandler`, trả 403. Cả hai tự ghi response mà không hề biết `@RestControllerAdvice` tồn tại.
+- **Đường của Spring Security.** Security là một filter, nằm ngoài `DispatcherServlet`. Bên trong nó có một filter chuyên bắt lỗi xác thực và phân quyền (tên trong sơ đồ: `ExceptionTranslationFilter`; nói thêm được thì là điểm cộng). Lỗi "chưa xác thực" (token thiếu, token hết hạn) được giao cho `AuthenticationEntryPoint`, mặc định trả 401. Lỗi "không đủ quyền" được giao cho `AccessDeniedHandler`, trả 403. Cả hai tự ghi response mà không hề biết `@RestControllerAdvice` tồn tại.
 - **Đường của Tomcat.** Exception thoát ra từ một filter khác, hoặc không resolver nào nhận, sẽ bay tới Tomcat. Tomcat chuyển request tới `/error` (ERROR dispatch), và `BasicErrorController` của Boot trả về một JSON theo định dạng riêng của Boot.
 
 Đây là lời giải cho hiện tượng 3 ở mục 1: token hết hạn được xử lý bởi `AuthenticationEntryPoint` của Security, một thế giới riêng không có `@RestControllerAdvice`, nên body lỗi có định dạng khác hẳn.
 
 ### 4.3. Vì sao thiết kế như vậy — trade-off
 
-**Vì sao dùng một chuỗi resolver thay vì một bộ xử lý lỗi duy nhất?** Đây là mẫu **chain of responsibility**: mỗi mắt xích lo một loại việc, không lo được thì chuyển cho mắt xích sau. `@ExceptionHandler` linh hoạt nhất nên đứng đầu. `@ResponseStatus` lo những exception tự mô tả status. `DefaultHandlerExceptionResolver` đứng cuối làm lưới an toàn, biến các exception hạ tầng của MVC thành status đúng (`HttpRequestMethodNotSupportedException` thành 405, `HttpMediaTypeNotSupportedException` thành 415...). Lợi ích là bạn thêm được resolver riêng mà không phá các cái có sẵn.
+**Vì sao dùng một chuỗi resolver thay vì một bộ xử lý lỗi duy nhất?** Đây là mẫu **chain of responsibility**: mỗi mắt xích lo một loại việc, không lo được thì chuyển cho mắt xích sau. `@ExceptionHandler` linh hoạt nhất nên đứng đầu. `@ResponseStatus` lo những exception tự mô tả status. Resolver mặc định đứng cuối làm lưới an toàn, biến các exception hạ tầng của MVC thành status đúng (`HttpRequestMethodNotSupportedException` thành 405, `HttpMediaTypeNotSupportedException` thành 415...). Lợi ích là bạn thêm được resolver riêng mà không phá các cái có sẵn.
 
-Cái giá là một handler dự phòng quá rộng ở mắt xích đầu sẽ "nuốt" mọi thứ. Comment trong `GlobalExceptionHandler` của module examples chỉ ra đúng điều này. Giả sử bạn bỏ `extends ResponseEntityExceptionHandler` nhưng giữ `@ExceptionHandler(Exception.class)`. Khi đó JSON hỏng, sai HTTP method, sai content type đều bị handler dự phòng bắt mất (vì resolver 1 chạy trước resolver 3), và tất cả thành **500**. Kế thừa `ResponseEntityExceptionHandler` giải quyết việc này: nó cung cấp sẵn handler riêng cho từng exception chuẩn, cụ thể hơn `Exception`, nên chúng thắng theo luật "gần nhất trong cây kế thừa".
+Cái giá là một handler dự phòng quá rộng ở mắt xích đầu sẽ "nuốt" mọi thứ. Comment trong `GlobalExceptionHandler` của module examples chỉ ra đúng điều này. Giả sử bạn bỏ `extends ResponseEntityExceptionHandler` nhưng giữ `@ExceptionHandler(Exception.class)`. Khi đó JSON hỏng, sai HTTP method, sai content type đều bị handler dự phòng bắt mất (vì resolver `@ExceptionHandler` chạy trước resolver mặc định), và tất cả thành **500**. Kế thừa `ResponseEntityExceptionHandler` giải quyết việc này: nó cung cấp sẵn handler riêng cho từng exception chuẩn, cụ thể hơn `Exception`, nên chúng thắng theo luật "gần nhất trong cây kế thừa".
 
 **Vì sao handler trong controller thắng advice?** Lý do là handler viết riêng cho một controller hiểu ngữ cảnh của controller đó hơn. Nhưng trong thực tế, handler cục bộ làm định dạng lỗi bị phân tán khắp nơi, nên nhiều team cấm hẳn và chỉ cho phép advice.
 
@@ -1035,12 +1083,12 @@ Cái giá là một handler dự phòng quá rộng ở mắt xích đầu sẽ 
 
 **Sự cố 1: 401/403 có body khác mọi lỗi khác.**
 - Triệu chứng: client nhận 401 với body rỗng (hoặc HTML), trong khi mọi lỗi khác là `application/problem+json`.
-- Chẩn đoán: bật `logging.level.org.springframework.security=DEBUG`. Bạn sẽ thấy `ExceptionTranslationFilter` gọi entry point, và không có dòng log nào của `ExceptionHandlerExceptionResolver`, chứng tỏ advice không hề được hỏi tới.
+- Chẩn đoán: bật `logging.level.org.springframework.security=DEBUG`. Bạn sẽ thấy filter dịch exception của Security (`ExceptionTranslationFilter`) gọi entry point, và không có dòng log nào của resolver `@ExceptionHandler`, chứng tỏ advice không hề được hỏi tới.
 - Sửa: có hai cách. Cách một là cấu hình `AuthenticationEntryPoint` và `AccessDeniedHandler` tự ghi ProblemDetail. Cách hai là làm cầu nối: inject bean `HandlerExceptionResolver` (tên bean là `handlerExceptionResolver`) vào entry point, rồi gọi `resolver.resolveException(request, response, null, authException)`. Như vậy lỗi của Security được đưa vào chính chuỗi resolver và tới `@RestControllerAdvice` của bạn.
 
 **Sự cố 2: lỗi xảy ra giữa chừng khi đang stream một response lớn.**
 - Triệu chứng: client nhận 200 kèm file CSV bị cắt cụt. Log có `IllegalStateException` kiểu "Cannot call sendError() after the response has been committed", hoặc handler lỗi có chạy nhưng không đổi được status.
-- Nguyên nhân: response đã commit, tức header với status 200 đã được gửi đi. `resetBuffer()` trong `processHandlerException` thất bại (code Spring bắt `IllegalStateException` rồi bỏ qua). HTTP không cho phép đổi status sau khi đã gửi, nên không có cách nào báo lỗi cho client bằng status code nữa.
+- Nguyên nhân: response đã commit, tức header với status 200 đã được gửi đi. Bước xóa phần response ghi dở trước khi xử lý lỗi thất bại (Spring bắt `IllegalStateException` rồi bỏ qua). HTTP không cho phép đổi status sau khi đã gửi, nên không có cách nào báo lỗi cho client bằng status code nữa.
 - Sửa: validate và lấy đủ dữ liệu **trước khi** bắt đầu ghi. Với export lớn, chuyển sang xử lý bất đồng bộ (trả 202 kèm job id), hoặc cho client cách tự kiểm tra tính toàn vẹn (checksum, hay số dòng ghi ở cuối file).
 
 **Sự cố 3: lộ thông tin nội bộ, hoặc log đầy rác.**
@@ -1052,14 +1100,14 @@ Cái giá là một handler dự phòng quá rộng ở mắt xích đầu sẽ 
 **Hỏi: `@ResponseStatus`, `ResponseStatusException` và `ErrorResponseException` khác nhau thế nào?**
 Cả ba đều là cách gắn status HTTP vào exception, nhưng khác nhau ở mức linh hoạt:
 
-- `@ResponseStatus(NOT_FOUND)` đặt trên class exception và được `ResponseStatusExceptionResolver` xử lý. Đơn giản, nhưng không tùy biến được body.
+- `@ResponseStatus(NOT_FOUND)` đặt trên class exception và được resolver `@ResponseStatus` xử lý. Đơn giản, nhưng không tùy biến được body.
 - `throw new ResponseStatusException(NOT_FOUND, "...")` không cần tạo class exception riêng, tiện cho prototype. Nhược điểm là nó rải status HTTP vào tầng service, nơi lẽ ra không nên biết gì về HTTP.
 - `ErrorResponseException` (Spring 6) mang sẵn status và một `ProblemDetail`, và được `ResponseEntityExceptionHandler` xử lý. Exception nghiệp vụ kế thừa nó thì không cần viết handler riêng.
 
 Với codebase lớn, tôi thích để exception nghiệp vụ "thuần", không biết gì về HTTP, và map chúng sang status tập trung trong advice.
 
 **Hỏi: Có hai `@RestControllerAdvice` cùng xử lý một exception thì cái nào thắng?**
-`ExceptionHandlerExceptionResolver` duyệt các advice theo thứ tự `@Order` (hoặc interface `Ordered`). Nếu không khai báo thứ tự thì không nên dựa vào thứ tự nào cả. Advice **đầu tiên** có handler khớp sẽ thắng, kể cả khi advice đứng sau có handler "gần" hơn. Nói cách khác, luật "gần nhất trong cây kế thừa" chỉ áp dụng **bên trong một** advice, không áp dụng giữa các advice. Muốn tránh xung đột, hãy thu hẹp phạm vi mỗi advice bằng `basePackages`, `assignableTypes` hoặc `annotations`.
+Resolver `@ExceptionHandler` duyệt các advice theo thứ tự `@Order` (hoặc interface `Ordered`). Nếu không khai báo thứ tự thì không nên dựa vào thứ tự nào cả. Advice **đầu tiên** có handler khớp sẽ thắng, kể cả khi advice đứng sau có handler "gần" hơn. Nói cách khác, luật "gần nhất trong cây kế thừa" chỉ áp dụng **bên trong một** advice, không áp dụng giữa các advice. Muốn tránh xung đột, hãy thu hẹp phạm vi mỗi advice bằng `basePackages`, `assignableTypes` hoặc `annotations`.
 
 **Hỏi: `spring.mvc.problemdetails.enabled=true` làm gì?**
 Nó khiến Boot tự đăng ký một `@ControllerAdvice` kế thừa `ResponseEntityExceptionHandler`, để các exception chuẩn của MVC trả về ProblemDetail mà bạn không cần viết class nào. Mặc định là `false`. Nếu bạn đã tự viết advice kế thừa `ResponseEntityExceptionHandler` thì không cần bật.
@@ -1075,11 +1123,11 @@ Trả 4xx khi client có thể tự sửa request: dữ liệu sai (400), không
 
 ### 4.6. Trả lời mẫu
 
-**Bản 30 giây.** "Exception trong controller được `DispatcherServlet` đưa qua một chuỗi `HandlerExceptionResolver`. Quan trọng nhất trong chuỗi là `ExceptionHandlerExceptionResolver`: nó tìm `@ExceptionHandler` trong controller trước, rồi trong các `@RestControllerAdvice`, và chọn handler khai báo kiểu gần với exception nhất trong cây kế thừa. Tôi thường dùng một advice kế thừa `ResponseEntityExceptionHandler`, trả `ProblemDetail` theo RFC 9457, còn handler dự phòng cho `Exception` thì chỉ log chi tiết ở server. Lỗi xảy ra trong filter, như của Spring Security, không tới được advice, nên phải cấu hình riêng `AuthenticationEntryPoint` và `AccessDeniedHandler`."
+**Bản 30 giây.** "Exception trong controller được `DispatcherServlet` đưa qua một chuỗi `HandlerExceptionResolver`. Quan trọng nhất trong chuỗi là resolver gọi `@ExceptionHandler`: nó tìm `@ExceptionHandler` trong controller trước, rồi trong các `@RestControllerAdvice`, và chọn handler khai báo kiểu gần với exception nhất trong cây kế thừa. Tôi thường dùng một advice kế thừa `ResponseEntityExceptionHandler`, trả `ProblemDetail` theo RFC 9457, còn handler dự phòng cho `Exception` thì chỉ log chi tiết ở server. Lỗi xảy ra trong filter, như của Spring Security, không tới được advice, nên phải cấu hình riêng `AuthenticationEntryPoint` và `AccessDeniedHandler`."
 
-**Bản 2 phút.** "Khi controller ném exception, `doDispatch` không ném nó ra ngay mà gọi `processHandlerException`. Method này hỏi lần lượt các resolver cho tới khi có một cái trả `ModelAndView` khác null.
+**Bản 2 phút.** "Khi controller ném exception, `DispatcherServlet` không ném nó ra ngay mà giữ lại rồi hỏi lần lượt các `HandlerExceptionResolver` cho tới khi có một cái nhận xử lý.
 
-Trong Boot, resolver đầu tiên là `DefaultErrorAttributes`, nó chỉ ghi lại exception chứ không xử lý. Tiếp theo là một composite gồm ba resolver con: `ExceptionHandlerExceptionResolver` cho `@ExceptionHandler`, `ResponseStatusExceptionResolver` cho `@ResponseStatus`, và `DefaultHandlerExceptionResolver` cho các exception chuẩn của MVC.
+Trong Boot, resolver đầu tiên chỉ ghi lại exception cho trang `/error` chứ không xử lý. Tiếp theo là ba resolver theo thứ tự: một cái cho `@ExceptionHandler`, một cái cho `@ResponseStatus`, và một cái mặc định cho các exception chuẩn của MVC. (Nói thêm được tên `ExceptionHandlerExceptionResolver`, `ResponseStatusExceptionResolver`, `DefaultHandlerExceptionResolver` thì là điểm cộng.)
 
 Với `@ExceptionHandler`, handler trong chính controller được ưu tiên, sau đó mới tới các advice theo thứ tự `@Order`. Trong một advice, handler cho kiểu exception gần nhất sẽ thắng. Tôi kế thừa `ResponseEntityExceptionHandler` để mỗi exception chuẩn có handler riêng; nếu không, handler dự phòng cho `Exception` sẽ nuốt luôn cả lỗi JSON hỏng và biến nó thành 500.
 
@@ -1108,14 +1156,17 @@ Chọn sai công cụ thì hoặc không làm được (filter không biết ann
 
 ### 5.2. Bên trong hoạt động thế nào — đi từng bước
 
-Cách dễ nhất để chọn đúng công cụ là nhớ **mỗi cái nằm ở đâu** trong luồng request. Vị trí quyết định nó nhìn thấy được gì: tầng càng ngoài thì càng phủ rộng nhưng càng biết ít, tầng càng trong thì biết càng nhiều nhưng phủ càng hẹp. Ba cơ chế lồng vào nhau như các lớp vỏ hành:
+Cách dễ nhất để chọn đúng công cụ là nhớ **mỗi cái nằm ở đâu** trong luồng request. Vị trí quyết định nó nhìn thấy được gì: tầng càng ngoài thì càng phủ rộng nhưng càng biết ít, tầng càng trong thì biết càng nhiều nhưng phủ càng hẹp.
+
+**Cần nhớ:** `Filter` (thường kế thừa `OncePerRequestFilter`), `HandlerInterceptor`, Spring AOP (`@Around`), MDC, và hai cách đăng ký: `FilterRegistrationBean` / `WebMvcConfigurer.addInterceptors`.
+
+Ba cơ chế lồng vào nhau như các lớp vỏ hành:
 
 ```
 Tomcat worker thread
 └─ Filter chain (Servlet, jakarta.servlet.Filter)               thấy: request/response thô
-   CharacterEncodingFilter → FormContentFilter → RequestContextFilter
-   → Spring Security (DelegatingFilterProxy → FilterChainProxy) → RequestIdFilter (của bạn)
-   └─ DispatcherServlet.doDispatch
+   các filter Boot tự đăng ký → Spring Security → RequestIdFilter (của bạn)
+   └─ DispatcherServlet
       └─ HandlerInterceptor.preHandle / postHandle / afterCompletion   thấy: handler (class, method, annotation)
          └─ Controller (gọi bean service qua proxy)
             └─ AOP proxy (Spring AOP) quanh OrderService.place()        thấy: tham số, giá trị trả về, exception
@@ -1127,6 +1178,8 @@ Tomcat worker thread
 - **Filter** nằm ngoài cùng, thuộc chuẩn Servlet. Nó chỉ thấy request và response ở dạng thô (URL, header, byte của body), vì lúc nó chạy Spring chưa tìm handler.
 - **Interceptor** nằm trong `DispatcherServlet`, chạy sau khi đã tìm được handler, nên nó biết method controller nào sẽ chạy và method đó có annotation gì.
 - **AOP** không gắn với HTTP. Nó bọc quanh một bean bất kỳ qua proxy, nên thấy được tham số Java, giá trị trả về và exception của từng lời gọi method, bất kể lời gọi đến từ đâu.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** các filter Boot tự đăng ký là `CharacterEncodingFilter` → `FormContentFilter` → `RequestContextFilter`; Spring Security vào chuỗi qua `DelegatingFilterProxy` → `FilterChainProxy`; interceptor được gọi bên trong `DispatcherServlet.doDispatch`.
 
 Output thật từ `FilterInterceptorOrderTest` xác nhận thứ tự này. Thụt lề cho thấy filter bọc ngoài interceptor, interceptor bọc ngoài controller:
 
@@ -1214,13 +1267,13 @@ Filter còn có một khả năng riêng: nó là chỗ duy nhất **thay** đư
 ### 5.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
 **Hỏi: Spring Security là filter hay interceptor?**
-Filter. Cụ thể, Spring Security đăng ký một Servlet Filter tên `DelegatingFilterProxy`. Filter này chuyển việc cho bean `FilterChainProxy`, bên trong có một hoặc nhiều `SecurityFilterChain`. Mỗi chain lại là một danh sách filter riêng của Security, như filter xác thực, `ExceptionTranslationFilter`, `AuthorizationFilter`... Vì là filter, Security chặn được request trước khi nó chạm tới MVC, và cũng vì thế mà lỗi của nó không tới được `@ControllerAdvice`.
+Filter. Cụ thể, Spring Security đăng ký **một** Servlet Filter, filter này chuyển việc cho một bean bên trong có một hoặc nhiều `SecurityFilterChain`. Mỗi chain lại là một danh sách filter riêng của Security: filter xác thực, filter dịch exception thành 401/403, filter phân quyền... (Nói thêm được tên `DelegatingFilterProxy` → `FilterChainProxy` thì là điểm cộng.) Vì là filter, Security chặn được request trước khi nó chạm tới MVC, và cũng vì thế mà lỗi của nó không tới được `@ControllerAdvice`.
 
 **Hỏi: `@PreAuthorize` thì thuộc tầng nào?**
-AOP. Method security của Spring Security bọc bean bằng proxy và kiểm tra quyền trước khi gọi method, nên nó có cùng giới hạn self-invocation như `@Transactional` (gọi nội bộ trong cùng class thì không được kiểm tra). Điểm đáng chú ý là `AccessDeniedException` ném từ đây xảy ra **bên trong** `DispatcherServlet`, lúc gọi controller hay service. Vì vậy nó đi qua chuỗi resolver trước; chỉ khi không resolver nào nhận, nó mới bay tiếp ra tới `ExceptionTranslationFilter` và thành 403. Bẫy thật sự nằm ở đây: nếu advice có handler dự phòng `@ExceptionHandler(Exception.class)`, handler đó sẽ **nuốt** `AccessDeniedException` và trả 500. Cách sửa là khai báo handler riêng cho `AccessDeniedException` trả 403, hoặc ném lại nó.
+AOP. Method security của Spring Security bọc bean bằng proxy và kiểm tra quyền trước khi gọi method, nên nó có cùng giới hạn self-invocation như `@Transactional` (gọi nội bộ trong cùng class thì không được kiểm tra). Điểm đáng chú ý là `AccessDeniedException` ném từ đây xảy ra **bên trong** `DispatcherServlet`, lúc gọi controller hay service. Vì vậy nó đi qua chuỗi resolver trước; chỉ khi không resolver nào nhận, nó mới bay tiếp ra tới filter dịch exception của Security và thành 403. Bẫy thật sự nằm ở đây: nếu advice có handler dự phòng `@ExceptionHandler(Exception.class)`, handler đó sẽ **nuốt** `AccessDeniedException` và trả 500. Cách sửa là khai báo handler riêng cho `AccessDeniedException` trả 403, hoặc ném lại nó.
 
 **Hỏi: Interceptor có thấy request tới static resource hay `/error` không?**
-Có, với static resource. File tĩnh được phục vụ bởi `ResourceHttpRequestHandler`, và handler này cũng được gọi qua `DispatcherServlet`, nên interceptor đăng ký cho `/**` vẫn thấy. Có điều handler lúc đó không phải `HandlerMethod`, đó là lý do code interceptor luôn phải kiểm tra `instanceof HandlerMethod` trước khi đọc annotation. Còn request đã bị một filter chặn từ trước thì interceptor không bao giờ thấy.
+Có, với static resource. File tĩnh được phục vụ bởi một handler riêng của Spring MVC (`ResourceHttpRequestHandler`), và handler này cũng được gọi qua `DispatcherServlet`, nên interceptor đăng ký cho `/**` vẫn thấy. Có điều handler lúc đó không phải `HandlerMethod`, đó là lý do code interceptor luôn phải kiểm tra `instanceof HandlerMethod` trước khi đọc annotation. Còn request đã bị một filter chặn từ trước thì interceptor không bao giờ thấy.
 
 **Hỏi: Khi nào dùng `ResponseBodyAdvice` thay vì cả ba?**
 Khi cần sửa body lúc nó **vẫn còn là object Java**, ngay trước khi converter ghi ra (ví dụ bọc response, che field nhạy cảm), hoặc khi cần thêm header phụ thuộc vào body. Ba công cụ kia đều không làm được: filter chỉ thấy byte, interceptor thì đã quá muộn (mục 1), còn AOP không biết định dạng response nào đã được chọn.
@@ -1260,7 +1313,9 @@ API đặt lệnh nhận khoảng 400 request/giây. 20% request (đặt lệnh)
 
 Để hiểu vì sao một downstream chậm kéo sập cả những endpoint không liên quan, cần nắm hai thứ: Tomcat có bao nhiêu thread để phục vụ request, và một request giữ thread đó trong bao lâu.
 
-**Tomcat có bao nhiêu thread?** Các giá trị mặc định trong Spring Boot 3.5 (lấy từ `ServerProperties`):
+**Cần nhớ:** thread-per-request, `server.tomcat.threads.max` (mặc định 200), định luật Little, cascading failure, bộ ba timeout / bulkhead / circuit breaker, và virtual threads (`spring.threads.virtual.enabled`).
+
+**Tomcat có bao nhiêu thread?** Các giá trị mặc định trong Spring Boot 3.5:
 
 - `server.tomcat.threads.max = 200`: tối đa 200 worker thread xử lý request.
 - `threads.min-spare = 10`: luôn giữ sẵn ít nhất 10 worker.
@@ -1295,7 +1350,7 @@ Hiện tượng lỗi lan từ một downstream ra toàn bộ hệ thống như 
 
 **Làm sao nhận ra khi sự cố đang xảy ra?** Có hai nguồn bằng chứng:
 
-- **Thread dump**, tức ảnh chụp stack của mọi thread tại một thời điểm. Chạy `jcmd <pid> Thread.print > dump.txt` (hoặc `jstack`), rồi đếm các thread tên `http-nio-8080-exec-*`. Bạn sẽ thấy gần như cả 200 thread có **cùng một stack**: dưới cùng là lớp đọc socket (`sun.nio.ch.NioSocketImpl.read` hoặc `park`), phía trên là `RestClient`/`HttpURLConnection`/`HttpClient`, và trên nữa là method gọi ngân hàng. "200 thread cùng đứng ở một chỗ" gần như là chữ ký của bệnh này.
+- **Thread dump**, tức ảnh chụp stack của mọi thread tại một thời điểm. Chạy `jcmd <pid> Thread.print > dump.txt` (hoặc `jstack`), rồi đếm các thread tên `http-nio-8080-exec-*`. Bạn sẽ thấy gần như cả 200 thread có **cùng một stack**: trên cùng là lớp đọc socket của JDK (đang chờ dữ liệu), dưới nó là HTTP client (`RestClient`...), và dưới nữa là method gọi ngân hàng. "200 thread cùng đứng ở một chỗ" gần như là chữ ký của bệnh này.
 - **Metric.** `tomcat.threads.busy` bằng đúng `tomcat.threads.config.max` (lưu ý Boot chỉ xuất metric thread của Tomcat khi bật `server.tomcat.mbeanregistry.enabled=true`). p99 của `http.server.requests` tăng vọt ở **mọi** URI, không riêng URI gọi ngân hàng. Trong khi đó CPU lại thấp. CPU thấp mà latency cao là dấu hiệu app đang "chờ" chứ không phải đang "tính".
 
 **Sửa thế nào?** Không có một cách duy nhất, mà cần nhiều lớp bảo vệ chồng lên nhau:
@@ -1305,7 +1360,9 @@ Hiện tượng lỗi lan từ một downstream ra toàn bộ hệ thống như 
 3. **Circuit breaker** (cầu dao): khi tỉ lệ lỗi hoặc timeout vượt ngưỡng, cầu dao "ngắt", mọi lời gọi tới ngân hàng bị trả lỗi ngay (503 hoặc dữ liệu dự phòng) trong một khoảng thời gian, rồi mới thử lại dần. Nhờ vậy app không tiếp tục dồn request vào một downstream đang chết.
 4. **Health check đúng cách**: liveness probe không được phụ thuộc vào downstream. Nếu không, Kubernetes sẽ restart pod một cách vô ích, vì pod mới cũng gặp đúng downstream đó.
 
-**Virtual threads có giải quyết được không?** Từ Java 21 và Boot 3.2, bạn có thể bật `spring.threads.virtual.enabled=true`. **Virtual thread** là thread nhẹ do JVM quản lý, không ứng với một thread của hệ điều hành, nên tạo hàng triệu cái cũng được. Khi bật cờ này, Boot thay executor của Tomcat bằng một executor tạo virtual thread (nguyên văn, `spring-boot-autoconfigure` 3.5.16):
+**Virtual threads có giải quyết được không?** Từ Java 21 và Boot 3.2, bạn có thể bật `spring.threads.virtual.enabled=true`. **Virtual thread** là thread nhẹ do JVM quản lý, không ứng với một thread của hệ điều hành, nên tạo hàng triệu cái cũng được. Khi bật cờ này, Boot chỉ làm một việc: thay executor (bộ cấp thread) của Tomcat bằng một executor tạo virtual thread. Từ đó mỗi request chạy trên một virtual thread mới, tên dạng `tomcat-handler-N`, và cấu hình `threads.max` không còn tác dụng (javadoc của chính property này ghi rõ: "doesn't have an effect if virtual threads are enabled").
+
+**Nếu muốn nhìn trong mã nguồn** (nguyên văn, `spring-boot-autoconfigure` 3.5.16; để đối chiếu, không cần nhớ):
 
 ```java
 public class TomcatVirtualThreadsWebServerFactoryCustomizer
@@ -1319,7 +1376,7 @@ public class TomcatVirtualThreadsWebServerFactoryCustomizer
 }
 ```
 
-Đoạn code chỉ làm một việc: thay executor (bộ cấp thread) của Tomcat bằng `VirtualThreadExecutor`. Từ đó mỗi request chạy trên một virtual thread mới, tên dạng `tomcat-handler-N`, và cấu hình `threads.max` không còn tác dụng (javadoc trong `ServerProperties` ghi rõ: "doesn't have an effect if virtual threads are enabled").
+> 📎 **Để tra mã nguồn (không cần thuộc):** các giá trị mặc định của Tomcat nằm trong `ServerProperties`; stack thread kẹt trong dump thường có `sun.nio.ch.NioSocketImpl.read` (hoặc `park`) ở trên cùng, qua `HttpURLConnection`/`HttpClient`; executor virtual thread là `VirtualThreadExecutor`.
 
 Điều làm virtual thread khác biệt là cách nó chờ. Virtual thread thực chất chạy "nhờ" trên một số ít thread hệ điều hành thật gọi là **carrier thread** (mặc định số lượng bằng số core CPU). Khi virtual thread phải chờ socket, JVM **tháo** (unmount) nó ra khỏi carrier, và carrier đi chạy virtual thread khác. Chờ I/O vì vậy gần như không tốn gì, và giới hạn 200 biến mất.
 
@@ -1413,6 +1470,8 @@ Khách bấm "Đặt lệnh mua 200 FPT". Request tới server, lệnh được 
 ### 7.2. Bên trong hoạt động thế nào — đi từng bước
 
 Bài toán ở 7.1 xoay quanh một câu hỏi: gửi lại cùng một request có an toàn không? Để trả lời, trước hết cần hai khái niệm mà chuẩn HTTP định nghĩa cho từng method.
+
+**Cần nhớ:** safe / idempotent, header `Idempotency-Key` + unique constraint ở DB, phân trang offset vs keyset (cursor), và status code theo ý "client nên làm gì tiếp" (201 + `Location`, 409, 422, 429 + `Retry-After`).
 
 **Safe và idempotent nghĩa là gì?**
 
@@ -1598,15 +1657,16 @@ Team xây một gateway giá chứng khoán bằng WebFlux: nhận 20.000 kết 
 
 Ở MVC, mỗi request có một thread riêng, nên một request chậm chỉ làm hại chính nó. WebFlux hoạt động theo một mô hình hoàn toàn khác, và hiểu mô hình đó là hiểu vì sao 100ms JDBC có thể làm giật cả 20.000 stream.
 
-**Event loop là gì và có bao nhiêu cái?** WebFlux mặc định chạy trên server Reactor Netty. Thay vì một thread cho mỗi request, Netty dùng một số rất ít thread gọi là **event loop**, mỗi thread phục vụ hàng nghìn kết nối cùng lúc. Số event loop được tính như sau (nguyên văn `reactor.netty.resources.LoopResources`, reactor-netty 1.2.18):
+**Cần nhớ:** event loop (Reactor Netty, số loop = số core, tối thiểu 4), quy tắc "không được block trên event loop", BlockHound, Reactor `Context` thay cho `ThreadLocal`.
+
+**Event loop là gì và có bao nhiêu cái?** WebFlux mặc định chạy trên server Reactor Netty. Thay vì một thread cho mỗi request, Netty dùng một số rất ít thread gọi là **event loop**, mỗi thread phục vụ hàng nghìn kết nối cùng lúc. Số event loop bằng số core CPU, tối thiểu 4 (trừ khi bạn đặt system property để đổi). Máy 8 core có **8** event loop, tên `reactor-http-nio-1` tới `reactor-http-nio-8` (trên Linux, khi Netty dùng epoll native thì tên là `reactor-http-epoll-N`). Mỗi kết nối khi mở ra được **gắn cố định** vào một event loop và ở đó suốt đời. Nếu muốn nhìn công thức trong mã nguồn (nguyên văn, reactor-netty 1.2.18; để đối chiếu, không cần nhớ):
 
 ```java
+// reactor.netty.resources.LoopResources
 int DEFAULT_IO_WORKER_COUNT = Integer.parseInt(System.getProperty(
         ReactorNetty.IO_WORKER_COUNT,
-        "" + Math.max(Runtime.getRuntime().availableProcessors(), 4)));
+        "" + Math.max(Runtime.getRuntime().availableProcessors(), 4)));   // max(số core, 4)
 ```
-
-Nghĩa là số event loop bằng số core CPU, tối thiểu 4 (trừ khi bạn đặt system property để đổi). Máy 8 core có **8** event loop, tên `reactor-http-nio-1` tới `reactor-http-nio-8` (trên Linux, khi Netty dùng epoll native thì tên là `reactor-http-epoll-N`). Mỗi kết nối khi mở ra được **gắn cố định** vào một event loop và ở đó suốt đời.
 
 Mỗi event loop chạy một vòng lặp vô hạn, có thể hình dung bằng mã giả sau:
 
@@ -1636,18 +1696,19 @@ Giờ nhân lên với tải giờ cao điểm. Nếu mỗi giây có 80 request
 
 So sánh với MVC: Tomcat có 200 worker, một thread block chỉ ảnh hưởng đúng request của nó. WebFlux đánh đổi sự an toàn đó lấy hiệu quả: rất ít thread phục vụ rất nhiều kết nối, với điều kiện **tuyệt đối không block**.
 
-**Có công cụ nào bắt được lỗi block không?** Reactor tự phát hiện được **một** loại: gọi `Mono.block()` hay `Flux.blockFirst()` (hai method chờ đồng bộ để lấy kết quả) trên một thread không được phép block. Trước khi chờ, chúng kiểm tra thread hiện tại (nguyên văn `BlockingSingleSubscriber#blockingGet`, reactor-core 3.7.19):
+**Có công cụ nào bắt được lỗi block không?** Reactor tự phát hiện được **một** loại: gọi `Mono.block()` hay `Flux.blockFirst()` (hai method chờ đồng bộ để lấy kết quả) trên một thread không được phép block. Reactor đánh dấu một số loại thread là "non-blocking": thread của `Schedulers.parallel()`, `Schedulers.single()` (hai bộ thread dành cho việc tính toán, xem mục 10) và event loop của Netty. Trước khi chờ, `block()` kiểm tra thread hiện tại; nếu là thread non-blocking, nó ném lỗi ngay thay vì chờ. Nếu muốn nhìn trong mã nguồn (nguyên văn, reactor-core 3.7.19; để đối chiếu, không cần nhớ):
 
 ```java
+// reactor.core.publisher.BlockingSingleSubscriber#blockingGet
 final T blockingGet() {
-    if (Schedulers.isInNonBlockingThread()) {
+    if (Schedulers.isInNonBlockingThread()) {          // thread hiện tại là parallel/single/event loop?
         throw new IllegalStateException("block()/blockFirst()/blockLast() are blocking, which is not supported in thread " + Thread.currentThread().getName());
     }
     ...
 }
 ```
 
-Reactor đánh dấu một số loại thread là "non-blocking": thread của `Schedulers.parallel()`, `Schedulers.single()` (hai bộ thread dành cho việc tính toán, xem mục 10) và event loop của Netty. Nếu `block()` được gọi trên một thread như vậy, nó ném lỗi ngay thay vì chờ. Output thật của `SchedulersAndBlockingTest`:
+Output thật của `SchedulersAndBlockingTest`:
 
 ```
 [KẾT QUẢ] java.lang.IllegalStateException: block()/blockFirst()/blockLast() are blocking, which is not supported in thread parallel-2
@@ -1743,6 +1804,8 @@ Ba bug thật trong một service dùng `WebClient`:
 
 Cả ba bug ở 9.1 có chung một gốc: người viết nghĩ rằng dòng code reactive chạy ngay khi được viết ra, như code Java bình thường. Thực tế không phải vậy, và phần này giải thích vì sao.
 
+**Cần nhớ:** `Mono` / `Flux`, lazy (lắp ráp vs subscribe), `map` vs `flatMap` (và `concatMap`), `Mono.just` vs `fromCallable` / `defer`, cold vs hot và `cache()`.
+
 **Mono và Flux là gì?** `Mono<T>` là một luồng phát ra 0 hoặc 1 phần tử rồi kết thúc (complete), hoặc kết thúc bằng lỗi (error). `Flux<T>` phát ra từ 0 tới N phần tử, có thể vô hạn. Cả hai đều là `Publisher`, tức "nguồn phát dữ liệu" theo đặc tả Reactive Streams.
 
 **Điều quan trọng nhất: chúng lazy.** Một pipeline reactive có hai thời điểm tách biệt, và phải phân biệt được hai thời điểm này thì mới hiểu được các bug ở trên:
@@ -1793,7 +1856,9 @@ Quy tắc để nhớ: hễ hàm của bạn trả về `Mono`/`Flux` (gọi DB,
 | `concatMap` | 3 (giây 3), 1 (giây 4), 2 (giây 6) | **6s** | Inner trước complete mới subscribe inner sau: tuần tự, giữ thứ tự. |
 | `flatMapSequential` | 3, 1, 2 | 3s | Song song nhưng giữ kết quả về sớm trong buffer để phát đúng thứ tự nguồn. |
 
-Vì `flatMap` chạy song song, câu hỏi tiếp theo là: song song tối đa bao nhiêu? Nếu bạn không truyền tham số concurrency, mặc định là `Queues.SMALL_BUFFER_SIZE` = **256** (reactor-core 3.7.19 tính bằng `Math.max(16, Integer.parseInt(System.getProperty("reactor.bufferSize.small", "256")))`). Nghĩa là một `Flux` gồm 10.000 id, gọi `flatMap(id -> webClient...)`, sẽ bắn tới 256 request đồng thời sang downstream. Con số này dễ làm sập một service phía sau không chuẩn bị cho tải đó (xem sự cố 2 ở 9.4).
+Vì `flatMap` chạy song song, câu hỏi tiếp theo là: song song tối đa bao nhiêu? Nếu bạn không truyền tham số concurrency, mặc định là **256** (chỉnh được bằng system property `reactor.bufferSize.small`, tối thiểu 16). Nghĩa là một `Flux` gồm 10.000 id, gọi `flatMap(id -> webClient...)`, sẽ bắn tới 256 request đồng thời sang downstream. Con số này dễ làm sập một service phía sau không chuẩn bị cho tải đó (xem sự cố 2 ở 9.4).
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** hằng số mặc định là `Queues.SMALL_BUFFER_SIZE`, reactor-core 3.7.19 tính bằng `Math.max(16, Integer.parseInt(System.getProperty("reactor.bufferSize.small", "256")))`.
 
 **Bug 3: một publisher "cold" bị subscribe hai lần.** `Mono`/`Flux` tạo từ `fromCallable`, `defer` hay `WebClient` đều là **cold**: **mỗi** subscriber khiến nguồn chạy lại từ đầu. Test `cold_moiSubscriberChayLai_cache_chiChayMotLan` minh họa: subscribe một `Mono` cold hai lần thì `calls = 2`; thêm `.cache()` thì `calls = 1`, vì `cache()` chạy nguồn một lần rồi phát lại kết quả đã lưu cho subscriber đến sau.
 
@@ -1871,11 +1936,22 @@ Chỉ một cách đúng. Để biết vì sao, phải biết mỗi operator đ�
 
 **Mặc định code reactive chạy trên thread nào?** Reactor không tự tạo thread. Mặc định, code chạy trên **thread đã gọi `subscribe()`**, hoặc trên **thread phát ra tín hiệu** (ví dụ thread Netty vừa nhận response, hay thread hẹn giờ của `Flux.interval`). Muốn chuyển việc sang thread khác, bạn dùng một **Scheduler** (về bản chất là một pool thread) cùng với một trong hai operator dưới đây.
 
+**Cần nhớ:** `subscribeOn` (quyết định nguồn chạy ở đâu), `publishOn` (đổi thread cho phần phía sau), hai Scheduler `boundedElastic()` / `parallel()`, và công thức bọc code blocking: `fromCallable` + `subscribeOn(boundedElastic())`.
+
 Nhớ lại ở mục 9: trong một pipeline có hai chiều tín hiệu. Tín hiệu subscribe đi **lên** từ subscriber tới nguồn, còn dữ liệu đi **xuống** từ nguồn tới subscriber. Hai operator này, mỗi cái tác động lên một chiều.
 
-**`subscribeOn(s)` tác động lên chiều đi lên.** Nó đổi thread của chính việc **subscribe**, và vì nguồn bắt đầu chạy khi được subscribe, nó quyết định **nguồn** chạy trên thread nào. Mã nguồn (nguyên văn phần chính, `MonoSubscribeOn#subscribeOrReturn`, reactor-core 3.7.19):
+**`subscribeOn(s)` tác động lên chiều đi lên.** Nó đổi thread của chính việc **subscribe**, và vì nguồn bắt đầu chạy khi được subscribe, nó quyết định **nguồn** chạy trên thread nào. Cụ thể: khi tín hiệu subscribe đi tới `subscribeOn`, nó không đi tiếp lên nguồn ngay trên thread hiện tại. Thay vào đó, việc "subscribe vào nguồn" được giao cho một thread của scheduler. Từ thread đó, tín hiệu đi tiếp lên tới nguồn, và nguồn bắt đầu chạy trên thread đó.
+
+Vì `subscribeOn` tác động lên tín hiệu đang **đi lên** nguồn, đặt nó ở đâu trong chuỗi cũng cho cùng một kết quả: nguồn luôn chạy trên scheduler đó. Nếu có nhiều `subscribeOn`, cái **gần nguồn nhất** thắng, vì nó là cái đổi thread cuối cùng trước khi tín hiệu chạm tới nguồn.
+
+**`publishOn(s)` tác động lên chiều đi xuống.** Nó đổi thread cho các operator đứng **phía sau nó** trong chuỗi. Mỗi phần tử từ phía trên (upstream) đi tới `publishOn` không được chuyển xuống ngay, mà được bỏ vào một hàng đợi. Nếu hàng đợi đầy thì báo lỗi tràn (chi tiết này sẽ quay lại ở mục 11). Sau đó một thread của scheduler lấy phần tử ra khỏi hàng đợi và chạy tiếp phần phía dưới (downstream).
+
+Nói cách khác, `publishOn` là một **trạm trung chuyển**: phía trên vẫn chạy trên thread cũ và chỉ bỏ hàng vào kho; thread của scheduler lấy hàng ra và chạy toàn bộ phần phía dưới. Vì vậy, khác với `subscribeOn`, **vị trí đặt `publishOn` rất quan trọng**, và bạn có thể đặt nhiều cái ở nhiều chỗ để đổi thread nhiều lần.
+
+**Nếu muốn nhìn hai cơ chế này trong mã nguồn** (reactor-core 3.7.19; để đối chiếu, không cần nhớ). `subscribeOn` đẩy việc subscribe sang worker của scheduler:
 
 ```java
+// MonoSubscribeOn#subscribeOrReturn (nguyên văn phần chính)
 public CoreSubscriber<? super T> subscribeOrReturn(CoreSubscriber<? super T> actual) {
     Scheduler.Worker worker = scheduler.createWorker();
     SubscribeOnSubscriber<T> parent = new SubscribeOnSubscriber<>(source, actual, worker);
@@ -1888,27 +1964,20 @@ public CoreSubscriber<? super T> subscribeOrReturn(CoreSubscriber<? super T> act
 }
 ```
 
-Đọc đoạn này: khi tín hiệu subscribe đi tới `subscribeOn`, nó không đi tiếp lên nguồn ngay trên thread hiện tại. Thay vào đó, `worker.schedule(parent)` giao việc "subscribe vào nguồn" cho một thread của scheduler. Từ thread đó, tín hiệu đi tiếp lên tới nguồn, và nguồn bắt đầu chạy trên thread đó.
-
-Vì `subscribeOn` tác động lên tín hiệu đang **đi lên** nguồn, đặt nó ở đâu trong chuỗi cũng cho cùng một kết quả: nguồn luôn chạy trên scheduler đó. Nếu có nhiều `subscribeOn`, cái **gần nguồn nhất** thắng, vì nó là cái đổi thread cuối cùng trước khi tín hiệu chạm tới nguồn.
-
-**`publishOn(s)` tác động lên chiều đi xuống.** Nó đổi thread cho các operator đứng **phía sau nó** trong chuỗi. Mã nguồn (rút gọn, `FluxPublishOn.PublishOnSubscriber#onNext`):
+`publishOn` bỏ phần tử vào hàng đợi rồi nhờ worker lấy ra:
 
 ```java
+// FluxPublishOn.PublishOnSubscriber#onNext (rút gọn)
 public void onNext(T t) {
     ...
     if (!queue.offer(t)) {                                   // phần tử từ upstream được xếp vào hàng đợi
         error = Operators.onOperatorError(s,
                 Exceptions.failWithOverflow(Exceptions.BACKPRESSURE_ERROR_QUEUE_FULL), t, actual.currentContext());
-        done = true;
+        done = true;                                         // hàng đợi đầy -> lỗi tràn
     }
     trySchedule(this, null, t);                              // worker của scheduler lấy ra và gọi onNext phía dưới
 }
 ```
-
-Đọc đoạn này: mỗi phần tử từ phía trên (upstream) đi tới `publishOn` không được chuyển xuống ngay, mà được bỏ vào một hàng đợi. Nếu hàng đợi đầy thì báo lỗi tràn (chi tiết này sẽ quay lại ở mục 11). Sau đó `trySchedule` nhờ một thread của scheduler lấy phần tử ra khỏi hàng đợi và gọi tiếp `onNext` cho phần phía dưới (downstream).
-
-Nói cách khác, `publishOn` là một **trạm trung chuyển**: phía trên vẫn chạy trên thread cũ và chỉ bỏ hàng vào kho; thread của scheduler lấy hàng ra và chạy toàn bộ phần phía dưới. Vì vậy, khác với `subscribeOn`, **vị trí đặt `publishOn` rất quan trọng**, và bạn có thể đặt nhiều cái ở nhiều chỗ để đổi thread nhiều lần.
 
 Output thật của `SchedulersAndBlockingTest` cho thấy cả hai hành vi:
 
@@ -1930,17 +1999,19 @@ Giờ áp vào ba đề xuất ở 10.1, giả sử pipeline được framework 
 | B: `fromCallable(...).publishOn(boundedElastic())` | `reactor-http-nio-3` (thread subscribe) | Sai: `publishOn` chỉ đổi thread cho phần **sau** nó; callable là nguồn, nằm **trước**. |
 | C: `fromCallable(...).subscribeOn(boundedElastic())` | `boundedElastic-N` | **Đúng**: lazy nhờ `fromCallable`, và chính việc subscribe (chạy callable) bị đẩy sang pool dành cho blocking. |
 
-**Nên chọn Scheduler nào?** Reactor có sẵn vài scheduler, mỗi cái được thiết kế cho một loại việc. Chọn sai cũng nguy hiểm như không đổi thread (giá trị mặc định lấy từ `reactor.core.scheduler.Schedulers`, reactor-core 3.7.19):
+**Nên chọn Scheduler nào?** Reactor có sẵn vài scheduler, mỗi cái được thiết kế cho một loại việc. Chọn sai cũng nguy hiểm như không đổi thread (giá trị mặc định của reactor-core 3.7.19):
 
 | Scheduler | Kích thước | Dùng cho |
 |---|---|---|
-| `parallel()` | `DEFAULT_POOL_SIZE` = số CPU | Việc CPU-bound **không bao giờ block**; thread được đánh dấu non-blocking. |
+| `parallel()` | số CPU | Việc CPU-bound **không bao giờ block**; thread được đánh dấu non-blocking. |
 | `boundedElastic()` | tối đa `10 × số CPU` thread, mỗi thread hàng đợi tối đa `100000` task, thread rảnh bị thu hồi sau 60s | **Bọc code blocking** (JDBC, file I/O, SDK cũ). "Bounded" nghĩa là dù blocking bùng nổ, số thread vẫn bị chặn. |
 | `single()` | 1 thread | Việc nhẹ cần tuần tự. |
 | `immediate()` | thread hiện tại | Mặc định trong nhiều operator, test. |
 | `Schedulers.elastic()` | đã **xóa** ở Reactor 3.5 | Tạo thread không giới hạn, dễ làm sập app. |
 
 Reactor 3.6+ trên Java 21 có thể cho `boundedElastic` dùng virtual thread bằng system property `reactor.schedulers.defaultBoundedElasticOnVirtualThreads=true`.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** các giá trị mặc định nằm trong `reactor.core.scheduler.Schedulers` (kích thước `parallel` là hằng `DEFAULT_POOL_SIZE`); `subscribeOn` là `MonoSubscribeOn`/`FluxSubscribeOn`, `publishOn` là `FluxPublishOn`.
 
 ### 10.3. Vì sao thiết kế như vậy — trade-off
 
@@ -2009,6 +2080,8 @@ Bài toán 11.1 là chuyện kinh điển: bên sản xuất nhanh hơn bên ti�
 - `Subscription`: kênh điều khiển giữa hai bên, với hai method `request(long n)` ("gửi thêm cho tôi n phần tử") và `cancel()` ("thôi, đừng gửi nữa").
 - `Processor`: vừa là Subscriber vừa là Publisher, đứng ở giữa.
 
+**Cần nhớ:** backpressure, `Subscription.request(n)`, `limitRate`, ba chiến lược cho nguồn hot `onBackpressureBuffer(n)` / `onBackpressureDrop` / `onBackpressureLatest`, và phân biệt nguồn chậm lại được / không chậm lại được.
+
 Điểm then chốt nằm ở `request(n)`: publisher chỉ được gửi tối đa số phần tử mà subscriber đã xin. Trình tự trao đổi như sau:
 
 ```
@@ -2032,7 +2105,9 @@ Bốn thí nghiệm trong `BackpressureTest` cho thấy con số `request` thậ
 | `onBackpressureDrop` | `Flux.range(1, 100).onBackpressureDrop(dropped::add)`, consumer xin 5 | `onBackpressureDrop: nhận 5, bỏ 95` | Phần tử đến khi downstream chưa xin thì bị bỏ (và báo qua callback); luồng vẫn complete bình thường. |
 | `onBackpressureBuffer(10)` | Consumer xin 5 rồi chậm | `onBackpressureBuffer(10): nhận 15 phần tử rồi lỗi: reactor.core.Exceptions$OverflowException: The receiver is overrun by more signals than expected (bounded queue...)` | 5 giao ngay, 10 vào buffer, phần tử thứ 16 tràn: nguồn bị hủy, lỗi overflow được giao sau khi buffer xả hết. |
 
-Vì sao `limitRate(10)` xin 10 rồi sau đó lại xin 8? Trong reactor-core 3.7.19, `limitRate(prefetchRate)` thực chất là `publishOn(Schedulers.immediate(), prefetchRate)`, tức chính cái hàng đợi ở mục 10. `publishOn` xin trước đầy hàng đợi (10 phần tử), rồi mỗi khi đã tiêu thụ `prefetch - (prefetch >> 2)` phần tử thì xin bổ sung đúng chừng đó. Phép `>> 2` là chia cho 4, nên con số là `10 - 2 = 8`, tức khoảng 75% của 10. Xin theo lô như vậy đỡ tốn hơn xin từng phần tử một, mà lượng dữ liệu đang chờ vẫn không bao giờ vượt quá 10.
+Vì sao `limitRate(10)` xin 10 rồi sau đó lại xin 8? Vì `limitRate` thực chất dùng lại chính cái hàng đợi của `publishOn` ở mục 10, chỉ là không đổi thread. Hàng đợi xin trước cho đầy (10 phần tử), rồi mỗi khi đã tiêu thụ khoảng 75% thì xin bổ sung đúng chừng đó. Con số được tính là 10 trừ một phần tư của 10 làm tròn xuống, tức `10 - 2 = 8`. Xin theo lô như vậy đỡ tốn hơn xin từng phần tử một, mà lượng dữ liệu đang chờ vẫn không bao giờ vượt quá 10.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** trong reactor-core 3.7.19, `limitRate(prefetchRate)` là `publishOn(Schedulers.immediate(), prefetchRate)`; ngưỡng xin bổ sung là `prefetch - (prefetch >> 2)`.
 
 **Nguồn nào chậm lại được, nguồn nào không?** Đây là phân biệt quan trọng nhất của mục này.
 
@@ -2076,7 +2151,7 @@ Với nguồn hot, khi phần tử đến mà downstream chưa xin, bạn phải
 Bốn quy tắc chính: publisher không được gửi nhiều hơn số đã `request`; các tín hiệu phải đến tuần tự (không được gọi `onNext` đồng thời từ nhiều thread); sau `onError` hoặc `onComplete` thì không còn tín hiệu nào nữa; gọi `request(n)` với `n <= 0` là lỗi. Trong thực tế, nếu bạn dùng `Flux.create` và gọi `sink.next` từ nhiều thread, Reactor tự xếp hàng các lời gọi cho tuần tự. Còn `Flux.generate` thì chỉ cho phát một phần tử trong mỗi lần gọi.
 
 **Hỏi: `publishOn` liên quan gì tới backpressure?**
-Nhớ lại hàng đợi bên trong `publishOn` ở mục 10. Hàng đợi đó có `prefetch` mặc định là 256 (`Queues.SMALL_BUFFER_SIZE`): `publishOn` xin trước 256 phần tử từ phía trên, rồi xin bổ sung khi đã tiêu thụ 75%. Nếu phía trên không tôn trọng con số đó và gửi quá, hàng đợi tràn và ném lỗi overflow, đúng dòng `Exceptions.failWithOverflow(...)` trong mã nguồn đã xem ở mục 10.
+Nhớ lại hàng đợi bên trong `publishOn` ở mục 10. Hàng đợi đó có `prefetch` mặc định là 256: `publishOn` xin trước 256 phần tử từ phía trên, rồi xin bổ sung khi đã tiêu thụ 75%. Nếu phía trên không tôn trọng con số đó và gửi quá, hàng đợi tràn và ném lỗi overflow, đúng nhánh "hàng đợi đầy" trong mã nguồn đã xem ở mục 10.
 
 **Hỏi: Kafka consumer reactive làm backpressure thế nào?**
 Reactor Kafka chỉ `poll` khi downstream còn xin, và tạm dừng (pause) các partition khi downstream chưa xin. Nhờ vậy tốc độ đọc từ Kafka tự khớp với tốc độ xử lý. Kết hợp với việc chỉ commit offset sau khi xử lý xong một lô, để không mất dữ liệu nếu app crash giữa chừng.
@@ -2102,7 +2177,7 @@ Qua mạng, Reactor Netty chỉ đọc socket khi có nhu cầu, và TCP flow co
 ## Các câu hỏi nhanh
 
 **1. `@Controller` và `@RestController` khác nhau thế nào?**
-`@RestController` chính là `@Controller` cộng `@ResponseBody` trên mọi method. Với `@Controller` thuần, method trả `String` được hiểu là tên của một view, và `ViewResolver` sẽ tìm template (ví dụ Thymeleaf) để render ra HTML. Với `@RestController`, giá trị trả về đi qua một `HttpMessageConverter` được chọn theo `Accept`, rồi được ghi thẳng vào body. Nhìn vào `doDispatch` ở mục 1, khác biệt nằm ở chỗ với REST thì `mv` là `null`, nên bước render bị bỏ qua.
+`@RestController` chính là `@Controller` cộng `@ResponseBody` trên mọi method. Với `@Controller` thuần, method trả `String` được hiểu là tên của một view, và `ViewResolver` sẽ tìm template (ví dụ Thymeleaf) để render ra HTML. Với `@RestController`, giá trị trả về đi qua một `HttpMessageConverter` được chọn theo `Accept`, rồi được ghi thẳng vào body. Nhìn lại các bước ở mục 1, khác biệt nằm ở chỗ với REST thì không có view nào, nên bước render bị bỏ qua.
 
 **2. 401 và 403 khác nhau thế nào?**
 401 nghĩa là "chưa xác thực": không có token, token hết hạn, hoặc token sai chữ ký. Response 401 nên kèm header `WWW-Authenticate` để client biết cần xác thực theo cách nào. 403 nghĩa là "tôi biết bạn là ai, nhưng bạn không có quyền làm việc này". Tên "Unauthorized" của 401 dễ gây nhầm, nhưng đó chỉ là cách đặt tên từ lịch sử. Trong Spring Security, 401 do `AuthenticationEntryPoint` trả, còn 403 do `AccessDeniedHandler` trả.
@@ -2111,7 +2186,7 @@ Qua mạng, Reactor Netty chỉ đọc socket khi có nhu cầu, và TCP flow co
 Vì nó kéo theo nhiều rủi ro cùng lúc. Entity lộ các field nội bộ. Khi Jackson serialize và chạm vào một quan hệ lazy, hoặc nó ném `LazyInitializationException` (khi `open-in-view` tắt), hoặc nó âm thầm chạy hàng loạt query N+1 (khi bật). Quan hệ hai chiều làm Jackson lặp vô hạn. Nếu bind ngược từ request vào entity, client có thể gửi thêm field như `role` để tự nâng quyền (mass assignment). Và chỉ cần đổi một cột DB là vỡ API. Hãy dùng DTO (thường là record) và map một cách tường minh.
 
 **4. `spring.jpa.open-in-view` liên quan gì tới web?**
-Boot bật cờ này mặc định (và in cảnh báo lúc khởi động). Khi bật, `OpenEntityManagerInViewInterceptor` giữ `EntityManager`, và thường kèm theo một connection DB, mở suốt cả request cho tới khi render xong, để lazy loading trong controller hay view không bị lỗi. Cái giá là connection bị giữ lâu hơn cần thiết, và các query lazy chạy bất ngờ lúc serialize. Điều này đặc biệt nguy hiểm khi controller còn gọi HTTP chậm, vì connection DB bị chiếm suốt thời gian chờ. Với REST, nên tắt cờ này và nạp đủ dữ liệu ngay trong service.
+Boot bật cờ này mặc định (và in cảnh báo lúc khởi động). Khi bật, một interceptor web của Spring giữ `EntityManager`, và thường kèm theo một connection DB, mở suốt cả request cho tới khi render xong, để lazy loading trong controller hay view không bị lỗi. Cái giá là connection bị giữ lâu hơn cần thiết, và các query lazy chạy bất ngờ lúc serialize. Điều này đặc biệt nguy hiểm khi controller còn gọi HTTP chậm, vì connection DB bị chiếm suốt thời gian chờ. Với REST, nên tắt cờ này và nạp đủ dữ liệu ngay trong service.
 
 **5. `RestTemplate`, `RestClient`, `WebClient` chọn cái nào?**
 `RestTemplate` đang ở chế độ bảo trì, không phát triển thêm. App MVC mới nên dùng `RestClient` (có từ Spring 6.1, API dạng fluent, blocking), có thể kết hợp với HTTP Interface (`@HttpExchange`) để khai báo client chỉ bằng một interface. App WebFlux dùng `WebClient` (non-blocking). Dù chọn cái nào, hãy tạo client từ builder do Boot inject để có sẵn metric `http.client.requests` và lan truyền trace, và luôn đặt timeout.
@@ -2153,11 +2228,11 @@ Với pipeline, dùng `StepVerifier.create(mono).expectNext(...).verifyComplete(
 
 Đọc từng câu, tự trả lời thành tiếng trong 1–2 phút, rồi mở mục tương ứng để đối chiếu.
 
-1. Kể theo thứ tự các bước trong `DispatcherServlet.doDispatch` cho `POST /api/v1/orders`, và nói bước nào làm response commit. → [mục 1](#1-một-request-đi-qua-spring-mvc-từ-tomcat-tới-controller)
+1. Kể theo thứ tự các bước bên trong `DispatcherServlet` cho `POST /api/v1/orders`, và nói bước nào làm response commit. → [mục 1](#1-một-request-đi-qua-spring-mvc-từ-tomcat-tới-controller)
 2. Vì sao `afterCompletion` nhận `ex = null` dù controller ném `OrderNotFoundException`? Khi nào nó khác `null`? → [mục 1](#1-một-request-đi-qua-spring-mvc-từ-tomcat-tới-controller)
 3. Ba interceptor A, B, C; B trả `false` trong `preHandle`. Những method nào chạy? → [mục 1](#1-một-request-đi-qua-spring-mvc-từ-tomcat-tới-controller)
 4. Tham số không có annotation được resolve thế nào? Vì sao custom argument resolver không đè được `@RequestBody`? → [mục 2](#2-argument-resolver-httpmessageconverter-và-content-negotiation)
-5. Phân biệt 415 với 400 khi đọc body, và 406 khi ghi body, bằng đường đi trong mã nguồn converter. → [mục 2](#2-argument-resolver-httpmessageconverter-và-content-negotiation)
+5. Phân biệt 415 với 400 khi đọc body, và 406 khi ghi body, bằng cách Spring duyệt danh sách converter và giao hai tập định dạng. → [mục 2](#2-argument-resolver-httpmessageconverter-và-content-negotiation)
 6. Vì sao thêm `jackson-dataformat-xml` làm trình duyệt nhận XML, còn mobile app thì không? → [mục 2](#2-argument-resolver-httpmessageconverter-và-content-negotiation)
 7. Nêu ba chỗ validation chạy trong Spring MVC và exception tương ứng của mỗi chỗ. → [mục 3](#3-validation-valid-vs-validated-và-exception-tương-ứng)
 8. Vì sao `ConstraintViolationException` từ service mặc định thành 500, và đó có phải bug của Spring không? → [mục 3](#3-validation-valid-vs-validated-và-exception-tương-ứng)

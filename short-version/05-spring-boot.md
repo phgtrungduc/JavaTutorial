@@ -64,7 +64,17 @@ Tôi đã chạy đúng kịch bản trên với Boot 3.5.16 và bật cờ `--d
 
 Để trả lời "vì sao Boot luôn thấy bean của bạn trước", ta đi theo đúng trình tự Spring xử lý từ annotation trên class main cho tới lúc bean được tạo. Có sáu bước, và mấu chốt nằm ở **thứ tự** giữa chúng.
 
-**Bước 0: `@SpringBootApplication` thật ra là ba annotation gộp lại.** Bạn chỉ viết một annotation lên class main, nhưng mở mã nguồn ra sẽ thấy nó là cách viết tắt của ba thứ, mỗi thứ lo một việc (trích `SpringBootApplication.java`, rút gọn):
+**Cần nhớ:** `@SpringBootApplication`, `@EnableAutoConfiguration`, file `AutoConfiguration.imports`, `@ConditionalOnMissingBean`, `DeferredImportSelector` (loại import "hoãn lại", chạy sau cấu hình của bạn), và một ý: điều kiện được kiểm tra trên bean definition, không phải trên bean thật.
+
+**Bước 0: `@SpringBootApplication` thật ra là ba annotation gộp lại.** Bạn chỉ viết một annotation lên class main, nhưng nó là cách viết tắt của ba thứ, mỗi thứ lo một việc:
+
+- `@SpringBootConfiguration`: chính là `@Configuration`, thêm vai trò "mốc" để `@SpringBootTest` tìm ra cấu hình gốc.
+- `@EnableAutoConfiguration`: thực chất là một `@Import` trỏ tới một **selector** của auto-config. Đây là "cửa vào" của toàn bộ auto-config, và các bước sau xoay quanh nó.
+- `@ComponentScan`: không ghi `basePackages`, nên nó quét **package chứa class main và mọi package con**. Đó là lý do class main thường đặt ở package gốc của project.
+
+`@ComponentScan` này còn kèm một filter đặc biệt: nó loại khỏi việc quét những class auto-config, tức là class có `@AutoConfiguration` (hoặc có tên trong file `.imports`). Lý do là auto-config phải đi một đường riêng (bước 3) để được xử lý **sau** cấu hình của bạn. Nếu lỡ bị quét như component thường, nó sẽ bị xử lý lẫn lộn cùng lúc với cấu hình của bạn và mất đảm bảo thứ tự.
+
+**Nếu muốn nhìn trong mã nguồn** (trích `SpringBootApplication.java`, rút gọn; phần để đối chiếu, không cần nhớ):
 
 ```java
 @SpringBootConfiguration          // = @Configuration, và là "mốc" để @SpringBootTest tìm cấu hình gốc
@@ -74,18 +84,21 @@ Tôi đã chạy đúng kịch bản trên với Boot 3.5.16 và bật cờ `--d
 public @interface SpringBootApplication { ... }
 ```
 
-Hai dòng đáng chú ý nhất là `@EnableAutoConfiguration` và `@ComponentScan`:
+> 📎 **Để tra mã nguồn (không cần thuộc):** selector của auto-config là `AutoConfigurationImportSelector`; filter loại auto-config khỏi scan là `AutoConfigurationExcludeFilter` (filter còn lại, `TypeExcludeFilter`, dùng cho test slice); `@EnableAutoConfiguration` còn kèm `@AutoConfigurationPackage` để ghi nhớ package gốc.
 
-- `@EnableAutoConfiguration` thực chất là một `@Import` trỏ tới class `AutoConfigurationImportSelector`. Đây là "cửa vào" của toàn bộ auto-config, và các bước sau xoay quanh nó.
-- `@ComponentScan` không ghi `basePackages`, nên nó quét **package chứa class main và mọi package con**. Đó là lý do class main thường đặt ở package gốc của project.
-
-Còn hai filter trong `@ComponentScan` thì sao? `AutoConfigurationExcludeFilter` loại khỏi việc quét những class auto-config, tức là class vừa là `@Configuration` vừa có `@AutoConfiguration` (hoặc có tên trong file `.imports`). Lý do là auto-config phải đi một đường riêng (bước 3) để được xử lý **sau** cấu hình của bạn. Nếu lỡ bị quét như component thường, nó sẽ bị xử lý lẫn lộn cùng lúc với cấu hình của bạn và mất đảm bảo thứ tự.
-
-**Bước 1: mọi thứ diễn ra trong `refresh()`, trước khi có bean nào.** Khi `SpringApplication.run()` gọi `refresh()` (xem mục 4), một trong những việc đầu tiên là chạy `ConfigurationClassPostProcessor`. Đây là một **post-processor của registry**: một thành phần được Spring gọi để thêm hoặc sửa danh sách bean definition trước khi bean nào được tạo. Nó lấy class main làm điểm xuất phát và giao cho `ConfigurationClassParser` đọc dần các annotation.
+**Bước 1: mọi thứ diễn ra trong `refresh()`, trước khi có bean nào.** Khi `SpringApplication.run()` gọi `refresh()` (xem mục 4), một trong những việc đầu tiên là chạy một *BeanFactoryPostProcessor* đặc biệt: thành phần được Spring gọi để thêm hoặc sửa danh sách bean definition trước khi bean nào được tạo (bước 1 trong file Spring Core). Nó lấy class main làm điểm xuất phát rồi đọc dần các annotation: `@ComponentScan`, `@Import`, `@Bean`...
 
 Điểm cần nắm: ở giai đoạn này **chưa có bean nào được tạo**. Spring chỉ đang lập danh sách **bean definition**, tức là các bản mô tả kiểu "sẽ có một bean tên X, kiểu Y, tạo bằng method Z". Mọi điều kiện của auto-config cũng được kiểm tra trên danh sách này.
 
-**Bước 2: parser xử lý cấu hình của bạn trước, gác auto-config sang một bên.** Đây là bước quyết định thứ tự. Hàm `parse` có cấu trúc như sau (trích `ConfigurationClassParser.parse`, Spring 6.2.19, rút gọn):
+**Bước 2: Spring xử lý cấu hình của bạn trước, gác auto-config sang một bên.** Đây là bước quyết định thứ tự. Một **selector** là class trả về danh sách tên class cần import thêm. Selector loại thường được gọi ngay khi gặp `@Import`. Còn selector loại **deferred** (`DeferredImportSelector`, "hoãn lại") thì chỉ được ghi vào một danh sách chờ, và danh sách chờ chỉ được xử lý **sau khi** mọi class cấu hình đã đọc xong. Selector của auto-config thuộc loại deferred. Ghép lại, trình tự là:
+
+1. Spring gặp `@EnableAutoConfiguration` trên class main. Vì selector là loại deferred, nó **chỉ ghi nhớ**, chưa đọc auto-config nào.
+2. Spring tiếp tục quét component và xử lý mọi class `@Configuration` của bạn, kể cả những class tìm thấy qua scan, đệ quy tới hết.
+3. Chỉ khi toàn bộ cây cấu hình của bạn đã duyệt xong, Spring mới xử lý danh sách chờ: gọi selector để lấy danh sách auto-config.
+
+Nhờ vậy, auto-config luôn được xếp **sau** cấu hình của bạn, bất kể bạn đặt class cấu hình ở đâu.
+
+**Nếu muốn nhìn bước này trong mã nguồn** (trích Spring 6.2.19, rút gọn; phần để đối chiếu, không cần nhớ). Hàm đọc cấu hình có một vòng lặp xử lý class cấu hình, và một dòng xử lý danh sách chờ nằm **sau** vòng lặp:
 
 ```java
 public void parse(Set<BeanDefinitionHolder> configCandidates) {
@@ -94,11 +107,11 @@ public void parse(Set<BeanDefinitionHolder> configCandidates) {
         configClass = parse(annotatedBeanDef, holder.getBeanName()); // xử lý class main: @ComponentScan, @Import, @Bean...
         ...
     }
-    this.deferredImportSelectorHandler.process();   // CHỈ SAU KHI duyệt xong tất cả mới xử lý các DeferredImportSelector
+    this.deferredImportSelectorHandler.process();   // CHỈ SAU KHI duyệt xong tất cả mới xử lý danh sách chờ
 }
 ```
 
-Đoạn trên có hai phần: vòng `for` xử lý các class cấu hình, và một dòng gọi `deferredImportSelectorHandler.process()` nằm **sau** vòng lặp. Vậy cái gì được dồn lại để chạy ở dòng cuối? Câu trả lời nằm ở chỗ parser gặp một `@Import` trỏ tới selector (trong method `processImports`):
+Còn đây là chỗ một selector loại deferred bị đưa vào danh sách chờ khi gặp `@Import`:
 
 ```java
 if (selector instanceof DeferredImportSelector deferredImportSelector) {
@@ -106,17 +119,18 @@ if (selector instanceof DeferredImportSelector deferredImportSelector) {
 }
 ```
 
-Một **selector** là class trả về danh sách tên class cần import thêm. Selector loại thường được gọi ngay khi gặp. Còn selector loại **deferred** (hoãn lại) thì chỉ được ghi vào danh sách chờ.
+> 📎 **Để tra mã nguồn (không cần thuộc):** BeanFactoryPostProcessor ở bước 1 là `ConfigurationClassPostProcessor`, nó giao việc đọc annotation cho `ConfigurationClassParser`; đoạn trên là `ConfigurationClassParser.parse` và `processImports`; danh sách chờ là `deferredImportSelectorHandler`; `AutoConfigurationImportSelector` khai báo `implements DeferredImportSelector`.
 
-`AutoConfigurationImportSelector` khai báo `implements DeferredImportSelector`. Ghép lại, trình tự là:
+**Bước 3: selector đọc danh sách ứng viên và lọc thô.** Khi đến lượt, selector phải trả lời câu hỏi "có những auto-config nào cần xét?". Nó chạy một dây chuyền lọc:
 
-1. Parser gặp `@EnableAutoConfiguration` trên class main. Vì selector là loại deferred, nó **chỉ ghi nhớ**, chưa đọc auto-config nào.
-2. Parser tiếp tục quét component và xử lý mọi class `@Configuration` của bạn, kể cả những class tìm thấy qua scan, đệ quy tới hết.
-3. Chỉ khi toàn bộ cây cấu hình của bạn đã duyệt xong, dòng `deferredImportSelectorHandler.process()` mới gọi selector để lấy danh sách auto-config.
+- **Lấy ứng viên.** Đọc **mọi** file `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` có trên classpath. Mỗi jar có thể mang một file như vậy, mỗi dòng là tên một class auto-config. Riêng jar `spring-boot-autoconfigure-3.5.16.jar` đã có **156 dòng**, thêm actuator thì thêm hàng chục nữa. (Nếu đặt `spring.boot.enableautoconfiguration=false` thì dừng ngay, không có auto-config nào.)
+- **Bỏ những gì bạn đã exclude** (qua `exclude=...` hoặc property `spring.autoconfigure.exclude`). Nếu bạn exclude một class không phải auto-config, Boot ném lỗi ngay, để bắt lỗi gõ nhầm tên.
+- **Lọc thô bằng metadata.** Đây là bước tối ưu khởi động, giải thích ngay bên dưới.
+- **Ghi lại kết quả** vào report, để sau này `--debug` in ra được.
 
-Nhờ vậy, auto-config luôn được xếp **sau** cấu hình của bạn, bất kể bạn đặt class cấu hình ở đâu.
+Vì sao cần lọc thô? Muốn biết một auto-config có điều kiện gì, cách thông thường là nạp class đó vào JVM rồi đọc annotation. Làm vậy với hơn 150 class, phần lớn sẽ bị loại, là phí thời gian khởi động. Nên lúc build, Boot sinh sẵn một **file metadata**, ghi điều kiện `@ConditionalOnClass`, `@ConditionalOnWebApplication`, `@ConditionalOnBean` của từng auto-config dưới dạng chuỗi văn bản. Bước lọc thô chỉ đọc file này. Ví dụ classpath không có `org.springframework.kafka.core.KafkaTemplate` thì `KafkaAutoConfiguration` bị loại luôn mà **không cần nạp class đó vào JVM**.
 
-**Bước 3: selector đọc danh sách ứng viên và lọc thô.** Khi đến lượt, selector phải trả lời câu hỏi "có những auto-config nào cần xét?". Method làm việc đó là `getAutoConfigurationEntry` (Boot 3.5.16, nguyên văn):
+**Nếu muốn nhìn dây chuyền này trong mã nguồn** (Boot 3.5.16, nguyên văn; phần để đối chiếu, không cần nhớ):
 
 ```java
 protected AutoConfigurationEntry getAutoConfigurationEntry(AnnotationMetadata annotationMetadata) {
@@ -135,31 +149,19 @@ protected AutoConfigurationEntry getAutoConfigurationEntry(AnnotationMetadata an
 }
 ```
 
-Method này là một dây chuyền lọc, đọc từ trên xuống:
+> 📎 **Để tra mã nguồn (không cần thuộc):** đoạn trên là `AutoConfigurationImportSelector.getAutoConfigurationEntry`; đọc file `.imports` là `getCandidateConfigurations`; kiểm tra exclude sai tên là `checkExcludedClasses`; lọc thô là `getConfigurationClassFilter().filter(...)`; file metadata là `META-INF/spring-autoconfigure-metadata.properties`.
 
-- **Lấy ứng viên.** `getCandidateConfigurations` đọc **mọi** file `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` có trên classpath. Mỗi jar có thể mang một file như vậy, mỗi dòng là tên một class auto-config. Riêng jar `spring-boot-autoconfigure-3.5.16.jar` đã có **156 dòng**, thêm actuator thì thêm hàng chục nữa.
-- **Bỏ những gì bạn đã exclude** (qua `exclude=...` hoặc property `spring.autoconfigure.exclude`). Nếu bạn exclude một class không phải auto-config, `checkExcludedClasses` ném lỗi ngay, để bắt lỗi gõ nhầm tên.
-- **Lọc thô bằng `filter(...)`.** Đây là bước tối ưu khởi động, cần giải thích thêm bên dưới.
-- **Ghi lại kết quả** vào report, để sau này `--debug` in ra được.
-
-Vì sao cần lọc thô? Muốn biết một auto-config có điều kiện gì, cách thông thường là nạp class đó vào JVM rồi đọc annotation. Làm vậy với hơn 150 class, phần lớn sẽ bị loại, là phí thời gian khởi động. Nên lúc build, Boot sinh sẵn một file `META-INF/spring-autoconfigure-metadata.properties`, ghi điều kiện `@ConditionalOnClass`, `@ConditionalOnWebApplication`, `@ConditionalOnBean` của từng auto-config dưới dạng chuỗi văn bản. Bước `filter` chỉ đọc file này. Ví dụ classpath không có `org.springframework.kafka.core.KafkaTemplate` thì `KafkaAutoConfiguration` bị loại luôn mà **không cần nạp class đó vào JVM**.
-
-**Bước 4: sắp thứ tự giữa các auto-config.** Danh sách còn lại sau khi lọc cần được sắp xếp, vì có auto-config phụ thuộc vào kết quả của auto-config khác. Đoạn cuối của `AutoConfigurationGroup.selectImports` làm việc đó (nguyên văn, bỏ phần gom exclusions):
-
-```java
-processedConfigurations.removeAll(allExclusions);
-return sortAutoConfigurations(processedConfigurations, getAutoConfigurationMetadata()).stream()
-    .map((importClassName) -> new Entry(this.entries.get(importClassName), importClassName))
-    .toList();
-```
-
-Hàm `sortAutoConfigurations` sắp theo ba lớp: đầu tiên theo bảng chữ cái (để kết quả luôn ổn định giữa các lần chạy), rồi theo `@AutoConfigureOrder` (thứ tự thô bằng số), cuối cùng áp các ràng buộc `@AutoConfiguration(before = ..., after = ...)`.
+**Bước 4: sắp thứ tự giữa các auto-config.** Danh sách còn lại sau khi lọc cần được sắp xếp, vì có auto-config phụ thuộc vào kết quả của auto-config khác. Boot sắp theo ba lớp: đầu tiên theo bảng chữ cái (để kết quả luôn ổn định giữa các lần chạy), rồi theo `@AutoConfigureOrder` (thứ tự thô bằng số), cuối cùng áp các ràng buộc `@AutoConfiguration(before = ..., after = ...)`.
 
 Ràng buộc `after` là cái hay gặp nhất. Ví dụ `JdbcTemplateAutoConfiguration` khai báo `after = DataSourceAutoConfiguration.class`. Lý do: nó có điều kiện `@ConditionalOnSingleCandidate(DataSource.class)`, nghĩa là "chỉ tạo `JdbcTemplate` khi có đúng một `DataSource`". Điều kiện này chỉ trả lời đúng được khi bean definition `DataSource` (của bạn hoặc của Boot) đã được đăng ký trước đó.
 
-**Bước 5: đăng ký bean definition theo đúng thứ tự, kiểm tra điều kiện ngay lúc đăng ký.** Sau khi parse xong, Spring có một danh sách class cấu hình đã xếp thứ tự: của bạn trước, auto-config sau. `ConfigurationClassBeanDefinitionReader.loadBeanDefinitions` duyệt danh sách đó **lần lượt**. Với mỗi class, rồi mỗi method `@Bean` bên trong, nó hỏi bộ đánh giá điều kiện: "có nên bỏ qua cái này không?" (`conditionEvaluator.shouldSkip(...)`).
+> 📎 **Để tra mã nguồn (không cần thuộc):** việc sắp xếp nằm ở cuối `AutoConfigurationImportSelector.AutoConfigurationGroup.selectImports`, gọi `sortAutoConfigurations(...)`.
 
-Điều kiện kiểu "đã có bean chưa" phải được hỏi đúng lúc, không sớm hơn. `OnBeanCondition`, class đứng sau `@ConditionalOnBean` và `@ConditionalOnMissingBean`, khai báo rõ thời điểm nó muốn được hỏi:
+**Bước 5: đăng ký bean definition theo đúng thứ tự, kiểm tra điều kiện ngay lúc đăng ký.** Sau khi đọc xong, Spring có một danh sách class cấu hình đã xếp thứ tự: của bạn trước, auto-config sau. Nó duyệt danh sách đó **lần lượt**. Với mỗi class, rồi mỗi method `@Bean` bên trong, nó hỏi bộ đánh giá điều kiện: "có nên bỏ qua cái này không?".
+
+Điều kiện kiểu "đã có bean chưa" phải được hỏi đúng lúc, không sớm hơn. Spring có hai pha đánh giá điều kiện: pha **đọc cấu hình** (lúc đọc class cấu hình) và pha **đăng ký bean** (lúc đăng ký từng bean definition). Điều kiện đứng sau `@ConditionalOnBean` và `@ConditionalOnMissingBean` khai báo rõ là chỉ muốn được hỏi ở pha sau, vì ở pha đọc cấu hình danh sách bean còn chưa đầy đủ. Kết quả là câu hỏi "đã có bean `DataSource` chưa?" được trả lời bằng cách **tra registry bean definition tại đúng thời điểm đó**, không tạo bean nào. Registry ở đây là danh sách các bean definition đã đăng ký tới lúc ấy.
+
+**Nếu muốn nhìn trong mã nguồn** (phần để đối chiếu, không cần nhớ), class đứng sau hai annotation này khai báo pha của nó như sau:
 
 ```java
 class OnBeanCondition extends FilteringSpringBootCondition implements ConfigurationCondition {
@@ -169,19 +171,19 @@ class OnBeanCondition extends FilteringSpringBootCondition implements Configurat
     }
 ```
 
-Spring có hai pha đánh giá điều kiện: pha **parse** (lúc đọc class cấu hình) và pha **`REGISTER_BEAN`** (lúc đăng ký từng bean definition). `OnBeanCondition` chọn pha sau, vì ở pha parse danh sách bean còn chưa đầy đủ. Kết quả là câu hỏi "đã có bean `DataSource` chưa?" được trả lời bằng cách **tra registry bean definition tại đúng thời điểm đó**, không tạo bean nào. Registry ở đây là danh sách các bean definition đã đăng ký tới lúc ấy.
+> 📎 **Để tra mã nguồn (không cần thuộc):** vòng duyệt đăng ký là `ConfigurationClassBeanDefinitionReader.loadBeanDefinitions`, câu hỏi "có bỏ qua không" là `conditionEvaluator.shouldSkip(...)`; class đứng sau `@ConditionalOnBean`/`@ConditionalOnMissingBean` là `OnBeanCondition`; hai pha là `ConfigurationPhase.PARSE_CONFIGURATION` và `ConfigurationPhase.REGISTER_BEAN`.
 
 **Ghép tất cả lại cho kịch bản ở 1.1.** Bảng dưới theo dõi registry qua từng bước, với app có `DbConfig.myDataSource()`. Hãy để ý cột giữa: nó cho thấy vào lúc auto-config hỏi, bean của bạn đã nằm sẵn trong registry.
 
 | Bước | Registry bean definition kiểu `DataSource` | Giải thích |
 |---|---|---|
-| 1. Parse class main | (trống) | Gặp `@EnableAutoConfiguration`, selector bị **gác lại**. |
-| 2. Component scan thấy `DbConfig` | (chưa, mới parse) | `DbConfig` được ghi nhận là class cấu hình, `myDataSource()` là một bean method. |
-| 3. `deferredImportSelectorHandler.process()` | (chưa) | Đọc 156+ ứng viên, lọc, sắp thứ tự; `DataSourceAutoConfiguration` qua được vì có `javax.sql.DataSource` trên classpath. |
-| 4. `loadBeanDefinitions(DbConfig)` | `myDataSource` | Class của bạn nằm trước trong danh sách, definition của bạn vào registry trước. |
-| 5. `loadBeanDefinitions(DataSourceAutoConfiguration...)` | `myDataSource` | `PooledDataSourceConfiguration` có `@ConditionalOnMissingBean(DataSource.class)`: tra registry thấy `myDataSource`, điều kiện **sai**, cả class lồng bị bỏ qua. |
-| 6. `JdbcTemplateAutoConfiguration` | `myDataSource` | `@ConditionalOnSingleCandidate(DataSource.class)` đúng (đúng một ứng viên), `JdbcTemplate` được đăng ký và sẽ inject `myDataSource`. |
-| 7. `finishBeanFactoryInitialization` | | Bây giờ mới tạo bean thật. Chỉ có một pool. |
+| 1. Đọc class main | (trống) | Gặp `@EnableAutoConfiguration`, selector bị **gác lại**. |
+| 2. Component scan thấy `DbConfig` | (chưa, mới đọc) | `DbConfig` được ghi nhận là class cấu hình, `myDataSource()` là một bean method. |
+| 3. Xử lý danh sách chờ: gọi selector auto-config | (chưa) | Đọc 156+ ứng viên, lọc, sắp thứ tự; `DataSourceAutoConfiguration` qua được vì có `javax.sql.DataSource` trên classpath. |
+| 4. Đăng ký definition của `DbConfig` | `myDataSource` | Class của bạn nằm trước trong danh sách, definition của bạn vào registry trước. |
+| 5. Đăng ký definition của `DataSourceAutoConfiguration` | `myDataSource` | Phần tạo pool (`PooledDataSourceConfiguration`) có `@ConditionalOnMissingBean(DataSource.class)`: tra registry thấy `myDataSource`, điều kiện **sai**, cả class lồng bị bỏ qua. |
+| 6. Đăng ký definition của `JdbcTemplateAutoConfiguration` | `myDataSource` | `@ConditionalOnSingleCandidate(DataSource.class)` đúng (đúng một ứng viên), `JdbcTemplate` được đăng ký và sẽ inject `myDataSource`. |
+| 7. Tạo mọi singleton | | Bây giờ mới tạo bean thật. Chỉ có một pool. |
 
 Nếu bước 4 và 5 đổi chỗ, bước 5 sẽ không thấy gì trong registry và đăng ký thêm `dataSource` của Boot. Toàn bộ "phép màu lùi lại" chỉ là **thứ tự xử lý cộng một câu tra registry**.
 
@@ -237,7 +239,7 @@ Lý do nằm ở bước 5 phía trên. Các class cấu hình của **chính �
 - **Phát hiện:** chạy `--debug`. Một auto-config bị loại bởi điều kiện sẽ nằm trong *Negative matches* kèm lý do; còn auto-config **không có tên ở bất kỳ mục nào** (cả positive lẫn negative) nghĩa là nó **chưa bao giờ được đọc**: dấu hiệu của đăng ký sai chỗ.
 - **Sửa:** chuyển sang file `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` và đánh dấu class bằng `@AutoConfiguration`.
 
-**Sự cố 3: package của thư viện trùng với package gốc của service.** Công ty đặt mọi thứ dưới `com.acme`, nên `@SpringBootApplication` ở `com.acme.OrderApplication` quét luôn cả `com.acme.audit.autoconfigure` của thư viện. Ở bước 0 ta đã thấy `AutoConfigurationExcludeFilter` loại class auto-config khỏi scan. Nhưng filter này chỉ nhận ra class **ngoài** có `@AutoConfiguration`; class `@Configuration` **lồng bên trong** thì lọt qua.
+**Sự cố 3: package của thư viện trùng với package gốc của service.** Công ty đặt mọi thứ dưới `com.acme`, nên `@SpringBootApplication` ở `com.acme.OrderApplication` quét luôn cả `com.acme.audit.autoconfigure` của thư viện. Ở bước 0 ta đã thấy `@ComponentScan` có một filter loại class auto-config khỏi scan. Nhưng filter này chỉ nhận ra class **ngoài** có `@AutoConfiguration`; class `@Configuration` **lồng bên trong** thì lọt qua.
 
 Tôi chạy thử: một class `@AutoConfiguration` (không có trong `.imports`) chứa `static class Inner` có `@Configuration`, đặt trong package được quét. Kết quả in ra `[OUTER] false [INNER] true`. Nghĩa là bean của class ngoài không được tạo, nhưng bean của class lồng **lại được tạo** như component thường. Nó bỏ qua toàn bộ điều kiện của class ngoài và bị xử lý cùng lúc với cấu hình của bạn, nên mất luôn đảm bảo thứ tự.
 
@@ -247,7 +249,7 @@ Tôi chạy thử: một class `@AutoConfiguration` (không có trong `.imports`
 ### 1.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
 **Hỏi: `DeferredImportSelector` khác `ImportSelector` thường ở điểm nào?**
-Đáp: Khác nhau ở thời điểm được gọi. `ImportSelector` thường được gọi **ngay** khi parser gặp `@Import`, nên các class nó trả về được xử lý xen giữa cấu hình của người dùng. `DeferredImportSelector` thì được gọi **sau khi mọi class `@Configuration` đã parse xong**, ở dòng `deferredImportSelectorHandler.process()` cuối hàm `parse`. Ngoài ra nó có khái niệm `Group`: kết quả của nhiều selector được gom vào một nhóm rồi sắp thứ tự chung. `AutoConfigurationGroup` dùng chính cơ chế này để áp before/after trên toàn bộ danh sách auto-config.
+Đáp: Khác nhau ở thời điểm được gọi. `ImportSelector` thường được gọi **ngay** khi parser gặp `@Import`, nên các class nó trả về được xử lý xen giữa cấu hình của người dùng. `DeferredImportSelector` thì được gọi **sau khi mọi class `@Configuration` đã đọc xong**, ở bước xử lý danh sách chờ (bước 2, 1.2). Ngoài ra nó có khái niệm nhóm (`Group`): kết quả của nhiều selector được gom vào một nhóm rồi sắp thứ tự chung. Auto-config dùng chính cơ chế này để áp before/after trên toàn bộ danh sách auto-config (nói thêm được tên nhóm `AutoConfigurationGroup` thì là điểm cộng).
 
 **Hỏi: `@ConditionalOnMissingBean` không ghi kiểu thì so với cái gì?**
 Đáp: Khi đặt trên method `@Bean` mà không ghi gì, nó lấy **kiểu trả về của chính method đó**. Ví dụ `@Bean @ConditionalOnMissingBean public AuditClient auditClient(...)` nghĩa là "chỉ tạo nếu chưa có bean nào kiểu `AuditClient`". Ngoài kiểu, bạn còn lọc được theo `name`, theo `annotation`, và chọn phạm vi tìm bằng `search`: `SearchStrategy.ALL` tìm cả context cha, `CURRENT` chỉ tìm trong context hiện tại. Report luôn in rõ hai thông tin này, dạng `types: ...; SearchStrategy: all`.
@@ -266,7 +268,7 @@ Tôi chạy thử: một class `@AutoConfiguration` (không có trong `.imports`
 3. Nếu auto-config có `@ConditionalOnProperty` thì đặt property đó thành giá trị tắt.
 4. Tự khai báo bean của bạn để auto-config lùi lại (chỉ thay đúng bean đó).
 
-Với hai cách đầu, nếu bạn exclude một class không phải auto-config, `checkExcludedClasses` ném `IllegalStateException` để bắt lỗi gõ nhầm tên.
+Với hai cách đầu, nếu bạn exclude một class không phải auto-config, Boot ném `IllegalStateException` ngay lúc khởi động để bắt lỗi gõ nhầm tên.
 
 **Hỏi: Có bao nhiêu auto-config, và chúng có làm khởi động chậm không?**
 Đáp: Jar `spring-boot-autoconfigure` 3.5.16 liệt kê 156 class, actuator thêm nhiều nữa. Trong app ví dụ (web + actuator + jdbc), report ghi nhận **492** chỗ có điều kiện (tính cả class, class lồng và method `@Bean`), trong đó 193 khớp đầy đủ. Phần lớn bị loại ngay ở bước lọc bằng metadata, nên rất rẻ. Thứ làm khởi động chậm thường là việc **bên trong** bean, như Hibernate dựng metamodel, Flyway chạy migration, hay kết nối dịch vụ ngoài, chứ không phải bản thân việc đánh giá điều kiện.
@@ -276,9 +278,9 @@ Với hai cách đầu, nếu bạn exclude một class không phải auto-confi
 
 ### 1.6. Trả lời mẫu
 
-- **Bản 30 giây.** "`@EnableAutoConfiguration` import `AutoConfigurationImportSelector`, một `DeferredImportSelector`, nên nó chỉ chạy sau khi Spring đã parse xong toàn bộ cấu hình của tôi. Nó đọc danh sách class từ các file `AutoConfiguration.imports` trên classpath, loại exclude, lọc nhanh bằng metadata, sắp theo before/after, rồi đăng ký từng class như một `@Configuration` có điều kiện. Vì bean definition của tôi đã nằm sẵn trong registry, `@ConditionalOnMissingBean` của auto-config thấy nó và lùi lại."
+- **Bản 30 giây.** "`@EnableAutoConfiguration` import một selector loại `DeferredImportSelector`, nên nó chỉ chạy sau khi Spring đã parse xong toàn bộ cấu hình của tôi. Nó đọc danh sách class từ các file `AutoConfiguration.imports` trên classpath, loại exclude, lọc nhanh bằng metadata, sắp theo before/after, rồi đăng ký từng class như một `@Configuration` có điều kiện. Vì bean definition của tôi đã nằm sẵn trong registry, `@ConditionalOnMissingBean` của auto-config thấy nó và lùi lại."
 
-- **Bản 2 phút.** "Mọi thứ xảy ra trong `refresh()`, ở bước `ConfigurationClassPostProcessor`, khi chưa có bean nào được tạo mà chỉ có bean definition. Parser bắt đầu từ class main: component scan, xử lý các class `@Configuration` của tôi. Khi gặp `@Import(AutoConfigurationImportSelector)`, vì đây là `DeferredImportSelector` nên nó chỉ ghi nhớ; cuối hàm `parse` mới gọi. Selector đọc file `META-INF/spring/...AutoConfiguration.imports` của mọi jar (Boot 3.5 có khoảng 156 class trong jar autoconfigure), loại exclude, dùng `spring-autoconfigure-metadata.properties` để loại những class thiếu dependency mà không cần nạp class, rồi sắp theo `@AutoConfiguration(after/before)`. Sau đó bean definition được đăng ký theo thứ tự: của tôi trước, auto-config sau, và `OnBeanCondition` đánh giá ở pha `REGISTER_BEAN` bằng cách tra registry. Ví dụ tôi tự khai báo `DataSource` thì `PooledDataSourceConfiguration` bị bỏ, `--debug` in rõ 'found beans of type DataSource myDataSource'. Cái giá là điều kiện xét trên definition nên kiểu trả về của `@Bean` phải cụ thể, và `@ConditionalOnMissingBean` trong cấu hình của chính app thì phụ thuộc thứ tự quét, tôi từng thấy nó tạo hai bean chỉ vì đổi tên class. Khi nâng Boot 3 cũng phải chuyển auto-config nội bộ từ `spring.factories` sang file `.imports`, nếu không nó im lặng biến mất."
+- **Bản 2 phút.** "Mọi thứ xảy ra trong `refresh()`, ở bước `BeanFactoryPostProcessor`, khi chưa có bean nào được tạo mà chỉ có bean definition. Spring bắt đầu từ class main: component scan, xử lý các class `@Configuration` của tôi. Khi gặp `@Import` trỏ tới selector của auto-config, vì đây là `DeferredImportSelector` nên nó chỉ ghi nhớ; đọc xong toàn bộ cấu hình của tôi mới gọi. Selector đọc file `META-INF/spring/...AutoConfiguration.imports` của mọi jar (Boot 3.5 có khoảng 156 class trong jar autoconfigure), loại exclude, dùng một file metadata sinh lúc build để loại những class thiếu dependency mà không cần nạp class, rồi sắp theo `@AutoConfiguration(after/before)`. Sau đó bean definition được đăng ký theo thứ tự: của tôi trước, auto-config sau, và điều kiện bean được đánh giá ở pha đăng ký bean bằng cách tra registry. Ví dụ tôi tự khai báo `DataSource` thì phần auto-config tạo pool bị bỏ, `--debug` in rõ 'found beans of type DataSource myDataSource'. Cái giá là điều kiện xét trên definition nên kiểu trả về của `@Bean` phải cụ thể, và `@ConditionalOnMissingBean` trong cấu hình của chính app thì phụ thuộc thứ tự quét, tôi từng thấy nó tạo hai bean chỉ vì đổi tên class. Khi nâng Boot 3 cũng phải chuyển auto-config nội bộ từ `spring.factories` sang file `.imports`, nếu không nó im lặng biến mất."
 
 ▶ Chạy thử: `mvn -q -f 05-spring-boot/examples/pom.xml test -Dtest=AuditAutoConfigurationTest` — kịch bản tạo bean, lùi lại khi người dùng tự khai báo, tắt bằng property, thiếu class (`FilteredClassLoader`); thử xóa `@ConditionalOnMissingBean` trong [`AuditAutoConfiguration`](../05-spring-boot/examples/src/main/java/com/tutorial/springboot/audit/AuditAutoConfiguration.java) để thấy test "lùi lại" fail.
 📖 Bản full: [Phần 2: @SpringBootApplication](../05-spring-boot/01-spring-boot-auto-config.md#phần-2-springbootapplication), [Phần 3: Auto-configuration hoạt động thế nào](../05-spring-boot/01-spring-boot-auto-config.md#phần-3-auto-configuration-hoạt-động-thế-nào)
@@ -297,10 +299,14 @@ Team platform phát hành thư viện audit. Một service báo "không thấy a
 
 Để điều tra nhanh như vậy, bạn cần một thứ: bản báo cáo mà Boot ghi lại cho từng quyết định auto-config, gọi là **condition evaluation report**. Phần này giải thích report đến từ đâu, cách đọc nó, rồi ngữ nghĩa chính xác của từng loại điều kiện.
 
-**Report được tạo ra thế nào?** Mỗi điều kiện của Boot (lớp cha chung là `SpringBootCondition`) sau khi đánh giá xong đều ghi kết quả vào một object chung của context tên `ConditionEvaluationReport`. Kết quả gồm hai phần: đúng hay sai, và một câu giải thích bằng chữ. Selector ở mục 1 cũng ghi vào đó các class bị exclude và bị lọc thô. Có hai cách để xem report này:
+**Cần nhớ:** `--debug` và `/actuator/conditions` (hai cách xem report), `/actuator/env/{key}` (tìm nguồn của property), `@ConditionalOnClass`, `@ConditionalOnProperty` cùng tham số `matchIfMissing`, và `FailureAnalyzer` (báo cáo khi khởi động hỏng).
+
+**Report được tạo ra thế nào?** Mỗi điều kiện của Boot sau khi đánh giá xong đều ghi kết quả vào một object report chung của context. Kết quả gồm hai phần: đúng hay sai, và một câu giải thích bằng chữ. Selector ở mục 1 cũng ghi vào đó các class bị exclude và bị lọc thô. Có hai cách để xem report này:
 
 - Bật `debug=true` (hoặc chạy với `--debug`): Boot in toàn bộ report ra log khi khởi động. Nếu ứng dụng khởi động **thất bại** mà bạn chưa bật debug, Boot chỉ in một dòng nhắc: "To display the condition evaluation report re-run your application with 'debug' enabled."
 - Gọi `/actuator/conditions` lúc ứng dụng đang chạy: trả về đúng dữ liệu đó dưới dạng JSON.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** lớp cha chung của điều kiện Boot là `SpringBootCondition`; object report là `ConditionEvaluationReport`; mỗi kết quả là một `ConditionOutcome`. Tên trong ngoặc cuối mỗi dòng report (`OnClassCondition`, `OnBeanCondition`, `OnPropertyCondition`) là class cài đặt của từng annotation.
 
 **Đọc một report thật.** Tôi chạy app ví dụ với `--debug --tutorial.audit.enabled=false` (Boot 3.5.16), tức là cố ý tắt thư viện audit. Report có bốn mục, trích ra như sau:
 
@@ -404,7 +410,7 @@ Báo cáo nói rõ bốn điều: property nào (`oms.maxOrderQty`), giá trị 
 
 ### 2.3. Vì sao thiết kế như vậy — trade-off
 
-**Vì sao mỗi điều kiện tự sinh câu giải thích?** Mỗi điều kiện không chỉ trả về đúng/sai mà trả về một object `ConditionOutcome` kèm câu giải thích. Lý do: auto-config là "phép màu", và phép màu không debug được thì không ai dám dùng trên production. Boot chấp nhận tốn thêm một chút bộ nhớ để giữ report trong context, đổi lại mọi quyết định đều truy vết được. So với .NET, nơi `TryAdd` không để lại dấu vết gì, đây là điểm mạnh thật sự của Boot.
+**Vì sao mỗi điều kiện tự sinh câu giải thích?** Mỗi điều kiện không chỉ trả về đúng/sai mà trả về một kết quả kèm câu giải thích. Lý do: auto-config là "phép màu", và phép màu không debug được thì không ai dám dùng trên production. Boot chấp nhận tốn thêm một chút bộ nhớ để giữ report trong context, đổi lại mọi quyết định đều truy vết được. So với .NET, nơi `TryAdd` không để lại dấu vết gì, đây là điểm mạnh thật sự của Boot.
 
 **Vì sao `@ConditionalOnProperty` mặc định không coi "property vắng mặt" là đúng?** Vì nguyên tắc an toàn mặc định: tính năng chỉ bật khi được yêu cầu rõ ràng. Thư viện nào muốn "mặc định bật" phải nói rõ bằng `matchIfMissing = true`. Cái giá là người dùng phải đọc tài liệu mới biết mặc định là bật hay tắt; khi không chắc, `/actuator/conditions` trả lời được.
 
@@ -428,7 +434,7 @@ Báo cáo nói rõ bốn điều: property nào (`oms.maxOrderQty`), giá trị 
 Đáp: `--debug` (hoặc `debug=true`) chỉ bật DEBUG cho một nhóm logger lõi (web container, Hibernate, Boot) và **in condition evaluation report**; code của bạn vẫn log ở mức INFO. Còn `logging.level.root=debug` bật DEBUG cho mọi thứ, ồn hơn nhiều, nhưng lại không in report theo cách gọn như vậy.
 
 **Hỏi: Viết một điều kiện tùy biến thế nào?**
-Đáp: Bạn kế thừa `SpringBootCondition` và cài method `getMatchOutcome(...)`. Method này trả về `ConditionOutcome.match(...)` hoặc `noMatch(...)` kèm một câu giải thích; câu đó chính là dòng sẽ hiện trong report. Sau đó gắn điều kiện bằng `@Conditional(MyCondition.class)`, hoặc tạo một annotation riêng mang sẵn `@Conditional` đó cho dễ đọc. Nếu cần gộp nhiều điều kiện theo logic OR ("chỉ cần một cái đúng"), kế thừa `AnyNestedCondition`. Chính `DataSourceAutoConfiguration.PooledDataSourceCondition` trong report đầy đủ là một `AnyNestedCondition`, và report in kết quả dạng "1 matched 1 did not".
+Đáp: Bạn kế thừa `SpringBootCondition` và cài method `getMatchOutcome(...)`. Method này trả về `ConditionOutcome.match(...)` hoặc `noMatch(...)` kèm một câu giải thích; câu đó chính là dòng sẽ hiện trong report. Sau đó gắn điều kiện bằng `@Conditional(MyCondition.class)`, hoặc tạo một annotation riêng mang sẵn `@Conditional` đó cho dễ đọc. Nếu cần gộp nhiều điều kiện theo logic OR ("chỉ cần một cái đúng"), kế thừa `AnyNestedCondition`. Chính điều kiện chọn pool của `DataSourceAutoConfiguration` trong report đầy đủ là một `AnyNestedCondition`, và report in kết quả dạng "1 matched 1 did not".
 
 **Hỏi: Điều kiện đặt trên class và trên method `@Bean` khác gì?**
 Đáp: Điều kiện trên class mà sai thì **toàn bộ** method `@Bean` và class lồng bên trong bị bỏ; report ghi "Ancestor ... did not match" cho các class lồng. Điều kiện trên method chỉ ảnh hưởng đúng bean đó. Vì vậy auto-config thường chia như sau: `@ConditionalOnClass` đặt ở cấp class, vì nó rẻ và được lọc sớm bằng metadata; `@ConditionalOnMissingBean` đặt ở cấp method, để người dùng ghi đè được từng bean riêng lẻ.
@@ -448,7 +454,7 @@ Lưu ý từ Boot 3, `env` và `configprops` mặc định che giá trị thành
 
 ### 2.6. Trả lời mẫu
 
-- **Bản 30 giây.** "Các điều kiện chính là `@ConditionalOnClass` cho 'thêm jar là có tính năng', `@ConditionalOnMissingBean` để người dùng ghi đè, `@ConditionalOnProperty` để bật tắt bằng cấu hình. Mỗi điều kiện ghi kết quả kèm lý do vào `ConditionEvaluationReport`; tôi xem bằng `--debug` hoặc `/actuator/conditions`, rồi dùng `/actuator/env/{key}` để biết property đến từ nguồn nào."
+- **Bản 30 giây.** "Các điều kiện chính là `@ConditionalOnClass` cho 'thêm jar là có tính năng', `@ConditionalOnMissingBean` để người dùng ghi đè, `@ConditionalOnProperty` để bật tắt bằng cấu hình. Mỗi điều kiện ghi kết quả kèm lý do vào condition evaluation report; tôi xem bằng `--debug` hoặc `/actuator/conditions`, rồi dùng `/actuator/env/{key}` để biết property đến từ nguồn nào."
 
 - **Bản 2 phút.** "Khi một bean không được tạo, tôi chạy `--debug` và tìm tên auto-config. Positive matches là áp dụng, Negative matches là bị loại kèm điều kiện nào sai và điều kiện nào vẫn đúng; tên dạng `A.B` là class lồng, `A#b` là method `@Bean`, và 'Ancestor did not match' nghĩa là bị loại vì class bao ngoài. Nếu tên không xuất hiện ở đâu thì auto-config chưa từng được đọc, thường do còn đăng ký trong `spring.factories` sau khi lên Boot 3. Với điều kiện property, tôi phân biệt 'did not find property' với 'found different value', rồi hỏi `/actuator/env/{key}` để thấy nguồn nào thắng. Ví dụ hay gặp: thêm một SDK làm Spring Security lên classpath, mọi endpoint trả 401 và log in generated password; `mvn dependency:tree` chỉ ra ai kéo vào, report chỉ ra auto-config security mới khớp. Điều kiện bean tôi chỉ dùng trong auto-config, vì trong cấu hình của app thứ tự xử lý không được đảm bảo."
 
@@ -472,6 +478,8 @@ Thư viện `audit-client` gửi audit event tới một service trung tâm. Hi�
 ### 3.2. Bên trong hoạt động thế nào — đi từng bước
 
 Một starter thực chất là một auto-config (như mục 1) do bạn tự viết, cộng với một gói dependency tiện lợi. Phần này đi qua cách tổ chức và năm bước để viết một starter cho bài toán trên.
+
+**Cần nhớ:** `@AutoConfiguration` + file `.imports`, ba lớp điều kiện (`@ConditionalOnClass`, `@ConditionalOnProperty`, `@ConditionalOnMissingBean`), `ObjectProvider` cho dependency tùy chọn, interface customizer, và `ApplicationContextRunner` để test.
 
 **Cấu trúc hai module.** Boot tự tổ chức các starter chính thức theo quy ước này, và bạn nên theo:
 
@@ -557,7 +565,7 @@ private final ApplicationContextRunner runner = new ApplicationContextRunner()
 }
 
 @Test void thieuEndpoint_contextFailNgayLucKhoiDong() {
-    runner.run(ctx -> assertThat(ctx).hasFailed());   // root cause: BindValidationException
+    runner.run(ctx -> assertThat(ctx).hasFailed());   // nguyên nhân gốc: lỗi validation lúc bind
 }
 ```
 
@@ -573,7 +581,9 @@ Test cuối khi chạy thật in ra: `thiếu endpoint -> Error creating bean wi
 | Ghi đè | `withBean(AuditClient.class, ...)` | vẫn một bean, chính là bean của "service" |
 | Tắt | `acme.audit.enabled=false` | không có bean |
 | Thiếu thư viện | `FilteredClassLoader(AuditClient.class)` | không có bean, không lỗi |
-| Cấu hình sai | thiếu `endpoint` | context **fail** với `BindValidationException` |
+| Cấu hình sai | thiếu `endpoint` | context **fail** vì lỗi validation lúc bind |
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** exception gốc khi validation lúc bind thất bại là `BindValidationException`, được bọc trong `ConfigurationPropertiesBindException`.
 
 ### 3.3. Vì sao thiết kế như vậy — trade-off
 
@@ -631,7 +641,52 @@ Service đặt lệnh cần nạp danh mục mã chứng khoán (vài trăm ngh�
 
 ### 4.2. Bên trong hoạt động thế nào — đi từng bước
 
-Toàn bộ quá trình khởi động nằm gọn trong một method. Đọc nó một lần là có ngay "bản đồ" cho mọi câu hỏi ở trên. Tôi đánh số (1) đến (8) ở các dòng quan trọng để phần sau dẫn chiếu (trích `SpringApplication.run`, Boot 3.5.16, rút gọn: bỏ phần đo thời gian và log):
+Toàn bộ quá trình khởi động nằm gọn trong một method, `SpringApplication.run`. Nắm thứ tự các bước của nó một lần là có ngay "bản đồ" cho mọi câu hỏi ở trên.
+
+**Cần nhớ:** Environment được chuẩn bị trước khi có context, `refresh()` là nơi bean ra đời, `ApplicationStartedEvent` (liveness đúng) → runner (`ApplicationRunner`/`CommandLineRunner`) → `ApplicationReadyEvent` (readiness đúng).
+
+Nhìn tổng thể, khởi động có ba khối: trước `refresh()` là chuẩn bị (cấu hình, tạo context rỗng), `refresh()` là lúc bean được tạo, và sau đó là các bước "báo cáo trạng thái" cùng runner.
+
+**Đi qua từng bước.** Mỗi bước nói nó làm gì và bạn cần rút ra điều gì.
+
+- **Bước 0, `new SpringApplication(...)`** (chạy trước cả method `run`). Boot đoán loại ứng dụng từ classpath: có Spring MVC và Servlet thì là `SERVLET`, chỉ có WebFlux thì là `REACTIVE`, còn lại là `NONE`. Nó cũng nạp các `ApplicationListener` và `ApplicationContextInitializer` khai báo trong `spring.factories`. Hệ quả: chỉ cần thêm `spring-boot-starter-web` là đổi luôn loại context.
+- **Bước 1, báo "đang khởi động".** Đây là event sớm nhất, `ApplicationStartingEvent`. Lúc này chưa có cấu hình, chưa có context, nên một listener viết dưới dạng `@Component` **không thể** nghe được event này: bean của nó chưa tồn tại.
+- **Bước 2, chuẩn bị Environment.** Boot tạo Environment và thêm vào các nguồn cấu hình có sẵn: tham số dòng lệnh, biến môi trường, system properties. Rồi nó phát `ApplicationEnvironmentPreparedEvent`. Hai việc quan trọng xảy ra khi xử lý event này, theo đúng thứ tự:
+  1. Nạp `application.yml`, các file theo profile và `spring.config.import` (cơ chế "config data", mục 5).
+  2. Cấu hình hệ thống logging, dựa trên cấu hình vừa nạp.
+
+  Hệ quả: logging được cấu hình **ở đây**, trước khi có bean nào. Vì vậy đặt `logging.*` trong một file nạp bằng `@PropertySource` sẽ không có tác dụng, vì file đó chỉ được đọc ở bước 5, quá muộn.
+- **Bước 3, tạo context rỗng đúng loại.** Với `SERVLET`, đó là loại context biết cách dựng web server nhúng.
+- **Bước 4, chuẩn bị context.** Gắn Environment vào context, chạy các initializer, đăng ký class main làm điểm xuất phát cho cấu hình, và áp các cờ `spring.main.*` như `allow-bean-definition-overriding`, `allow-circular-references`, `lazy-initialization`. Phát `ApplicationContextInitializedEvent` rồi `ApplicationPreparedEvent`. Một điều nên nhớ: trong Boot, việc **ghi đè bean definition mặc định bị tắt**, nên hai bean trùng tên là lỗi khởi động chứ không phải cái sau đè cái trước.
+- **Bước 5, `refresh()`.** Đây là phần của Spring Framework, nơi mọi bean ra đời (4 bước trong file Spring Core). Theo thứ tự:
+  1. Các `BeanFactoryPostProcessor` chạy: component scan và nạp auto-config thành bean definition (toàn bộ mục 1).
+  2. Đăng ký các `BeanPostProcessor`, những trạm sẽ bọc proxy cho bean ở bước sau.
+  3. **Tạo** Tomcat nhúng, nhưng chưa nhận kết nối.
+  4. Tạo mọi singleton không lazy. `@PostConstruct` của bạn chạy ở đây.
+  5. Start các bean có vòng đời (`SmartLifecycle`); trong đó có một bean chuyên **start** Tomcat. Phát `ServletWebServerInitializedEvent` và `ContextRefreshedEvent`.
+
+  Hệ quả quan trọng: từ cuối bước 5, port đã mở và **có thể nhận request**, dù runner còn chưa chạy.
+- **Bước 6, báo "đã khởi động".** Phát `ApplicationStartedEvent` và đặt liveness thành `CORRECT`. Vì liveness đúng từ trước khi runner chạy, một runner chạy lâu sẽ không làm Kubernetes tưởng ứng dụng chết, miễn là probe trỏ đúng chỗ (sự cố 1 ở 4.4).
+- **Bước 7, chạy runner.** Lấy mọi bean `ApplicationRunner` và `CommandLineRunner`, sắp theo `@Order`, rồi gọi **lần lượt trên thread main**. Runner nào ném exception thì đi vào nhánh xử lý lỗi khởi động (phát `ApplicationFailedEvent`, `FailureAnalyzer` in báo cáo), và ứng dụng **không khởi động**. Mọi lỗi từ bước 1 tới bước 7 đều đi chung nhánh này.
+- **Bước 8, báo "sẵn sàng".** Phát `ApplicationReadyEvent` và đặt readiness thành `ACCEPTING_TRAFFIC`. Nếu dùng readiness probe, Kubernetes chỉ bắt đầu gửi traffic từ đây.
+
+Bước 6 và bước 8 làm nhiều hơn việc phát event: chúng còn **đổi trạng thái sẵn sàng** của ứng dụng. Hai trạng thái này là **liveness** (ứng dụng còn sống, không cần khởi động lại) và **readiness** (ứng dụng sẵn sàng nhận request). Chúng chính là thứ mà probe của Kubernetes hỏi tới (mục 8). Điểm mấu chốt: liveness bật ở bước 6, **trước** runner; readiness bật ở bước 8, **sau** runner.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** tên method của từng bước trong `run`: (1) `listeners.starting`, (2) `prepareEnvironment`, (3) `createApplicationContext`, (4) `prepareContext`, (5) `refreshContext`, (6) `listeners.started`, (7) `callRunners`, (8) `listeners.ready`; nhánh lỗi là `handleRunFailure`. Ở bước 2, listener nạp file là `EnvironmentPostProcessorApplicationListener` → `ConfigDataEnvironmentPostProcessor`, listener cấu hình logging là `LoggingApplicationListener`. Context ở bước 3 là `AnnotationConfigServletWebServerApplicationContext`. Năm bước con của bước 5 lần lượt là `invokeBeanFactoryPostProcessors`, `registerBeanPostProcessors`, `onRefresh`, `finishBeanFactoryInitialization`, `finishRefresh` (bean start Tomcat là `WebServerStartStopLifecycle`). Người đổi trạng thái liveness/readiness ở bước 6 và 8 là `EventPublishingRunListener`.
+
+Tóm tắt các event và hệ quả trên một bảng:
+
+| Bước | Event phát ra | Điều rút ra |
+|---|---|---|
+| 1. Báo đang khởi động | `ApplicationStartingEvent` | Listener `@Component` không nghe được. |
+| 2. Chuẩn bị Environment | `ApplicationEnvironmentPreparedEvent` | Cấu hình được nạp và logging được cấu hình ở đây. |
+| 4. Chuẩn bị context | `ApplicationContextInitializedEvent`, `ApplicationPreparedEvent` | Hai bean trùng tên là lỗi khởi động. |
+| 5. `refresh()` | `ServletWebServerInitializedEvent`, `ContextRefreshedEvent` | Bean được tạo; cuối bước, Tomcat đã nhận kết nối. |
+| 6. Báo đã khởi động | `ApplicationStartedEvent`, liveness `CORRECT` | Runner chậm không làm liveness fail. |
+| 7. Chạy runner | | Runner ném lỗi thì ứng dụng không khởi động. |
+| 8. Báo sẵn sàng | `ApplicationReadyEvent`, readiness `ACCEPTING_TRAFFIC` | Traffic qua readiness probe bắt đầu vào. |
+
+**Nếu muốn nhìn các bước này trong mã nguồn:** đây là phần để đối chiếu, không cần nhớ; các số (1) đến (8) ở comment ứng với các bước ở trên (trích `SpringApplication.run`, Boot 3.5.16, rút gọn: bỏ phần đo thời gian và log):
 
 ```java
 public ConfigurableApplicationContext run(String... args) {
@@ -665,9 +720,7 @@ public ConfigurableApplicationContext run(String... args) {
 }
 ```
 
-Nhìn tổng thể, method có ba khối: trước `refreshContext` là chuẩn bị (cấu hình, tạo context rỗng), `refreshContext` là lúc bean được tạo, và sau đó là các bước "báo cáo trạng thái" cùng runner. Để ý thêm cấu trúc hai khối `try`: mọi lỗi từ (1) tới (7), kể cả runner, đều đi vào `handleRunFailure` và làm ứng dụng dừng; còn bước (8) nằm trong khối `try` riêng.
-
-Hai dòng (6) và (8) làm nhiều hơn tên gọi của chúng. Mỗi dòng gọi sang `EventPublishingRunListener`, và listener này không chỉ phát event mà còn **đổi trạng thái sẵn sàng** của ứng dụng (nguyên văn):
+Để ý cấu trúc hai khối `try`: mọi lỗi từ (1) tới (7), kể cả runner, đều đi vào nhánh xử lý lỗi và làm ứng dụng dừng; còn bước (8) nằm trong khối `try` riêng. Và đây là chỗ bước (6), (8) đổi trạng thái sẵn sàng (nguyên văn):
 
 ```java
 public void started(ConfigurableApplicationContext context, Duration timeTaken) {
@@ -679,43 +732,6 @@ public void ready(ConfigurableApplicationContext context, Duration timeTaken) {
     AvailabilityChangeEvent.publish(context, ReadinessState.ACCEPTING_TRAFFIC); // "gửi request cho tôi được rồi"
 }
 ```
-
-Hai trạng thái này là **liveness** (ứng dụng còn sống, không cần khởi động lại) và **readiness** (ứng dụng sẵn sàng nhận request). Chúng chính là thứ mà probe của Kubernetes hỏi tới (mục 8). Điểm mấu chốt: liveness bật ở (6), **trước** runner; readiness bật ở (8), **sau** runner.
-
-**Đi qua từng bước.** Bây giờ ta đi lần lượt, mỗi bước nói nó làm gì và bạn cần rút ra điều gì.
-
-- **Bước 0, `new SpringApplication(...)`** (chạy trước cả method `run`). Boot đoán loại ứng dụng từ classpath: có Spring MVC và Servlet thì là `SERVLET`, chỉ có WebFlux thì là `REACTIVE`, còn lại là `NONE`. Nó cũng nạp các `ApplicationListener` và `ApplicationContextInitializer` khai báo trong `spring.factories`. Hệ quả: chỉ cần thêm `spring-boot-starter-web` là đổi luôn loại context.
-- **Bước 1, `starting`.** Đây là event sớm nhất, `ApplicationStartingEvent`. Lúc này chưa có cấu hình, chưa có context, nên một listener viết dưới dạng `@Component` **không thể** nghe được event này: bean của nó chưa tồn tại.
-- **Bước 2, `prepareEnvironment`.** Boot tạo Environment và thêm vào các nguồn cấu hình có sẵn: tham số dòng lệnh, biến môi trường, system properties. Rồi nó phát `ApplicationEnvironmentPreparedEvent`. Hai listener quan trọng nghe event này, theo đúng thứ tự:
-  1. `EnvironmentPostProcessorApplicationListener` chạy `ConfigDataEnvironmentPostProcessor`, thứ nạp `application.yml`, các file theo profile và `spring.config.import`.
-  2. `LoggingApplicationListener` cấu hình hệ thống logging, dựa trên cấu hình vừa nạp.
-
-  Hệ quả: logging được cấu hình **ở đây**, trước khi có bean nào. Vì vậy đặt `logging.*` trong một file nạp bằng `@PropertySource` sẽ không có tác dụng, vì file đó chỉ được đọc ở bước 5, quá muộn.
-- **Bước 3, `createApplicationContext`.** Tạo context rỗng đúng loại. Với `SERVLET`, đó là `AnnotationConfigServletWebServerApplicationContext`, loại context biết cách dựng web server nhúng.
-- **Bước 4, `prepareContext`.** Gắn Environment vào context, chạy các initializer, đăng ký class main làm điểm xuất phát cho cấu hình, và áp các cờ `spring.main.*` như `allow-bean-definition-overriding`, `allow-circular-references`, `lazy-initialization`. Phát `ApplicationContextInitializedEvent` rồi `ApplicationPreparedEvent`. Một điều nên nhớ: trong Boot, việc **ghi đè bean definition mặc định bị tắt**, nên hai bean trùng tên là lỗi khởi động chứ không phải cái sau đè cái trước.
-- **Bước 5, `refresh()`.** Đây là phần của Spring Framework, nơi mọi bean ra đời. Theo thứ tự:
-  1. `invokeBeanFactoryPostProcessors`: component scan và nạp auto-config thành bean definition (toàn bộ mục 1).
-  2. `registerBeanPostProcessors`: đăng ký các post-processor, những thứ sẽ bọc proxy cho bean ở bước sau.
-  3. `onRefresh()`: **tạo** Tomcat nhúng, nhưng chưa nhận kết nối.
-  4. `finishBeanFactoryInitialization`: tạo mọi singleton không lazy. `@PostConstruct` của bạn chạy ở đây.
-  5. `finishRefresh()`: start các bean có vòng đời (`SmartLifecycle`). Trong đó có `WebServerStartStopLifecycle`, và chính nó **start** Tomcat. Phát `ServletWebServerInitializedEvent` và `ContextRefreshedEvent`.
-
-  Hệ quả quan trọng: từ cuối bước 5, port đã mở và **có thể nhận request**, dù runner còn chưa chạy.
-- **Bước 6, `started`.** Phát `ApplicationStartedEvent` và đặt liveness thành `CORRECT`. Vì liveness đúng từ trước khi runner chạy, một runner chạy lâu sẽ không làm Kubernetes tưởng ứng dụng chết, miễn là probe trỏ đúng chỗ (sự cố 1 ở 4.4).
-- **Bước 7, `callRunners`.** Lấy mọi bean `ApplicationRunner` và `CommandLineRunner`, sắp theo `@Order`, rồi gọi **lần lượt trên thread main**. Runner nào ném exception thì đi vào `handleRunFailure`, và ứng dụng **không khởi động**.
-- **Bước 8, `ready`.** Phát `ApplicationReadyEvent` và đặt readiness thành `ACCEPTING_TRAFFIC`. Nếu dùng readiness probe, Kubernetes chỉ bắt đầu gửi traffic từ đây.
-
-Tóm tắt các event và hệ quả trên một bảng:
-
-| Bước | Event phát ra | Điều rút ra |
-|---|---|---|
-| 1. `starting` | `ApplicationStartingEvent` | Listener `@Component` không nghe được. |
-| 2. `prepareEnvironment` | `ApplicationEnvironmentPreparedEvent` | Cấu hình được nạp và logging được cấu hình ở đây. |
-| 4. `prepareContext` | `ApplicationContextInitializedEvent`, `ApplicationPreparedEvent` | Hai bean trùng tên là lỗi khởi động. |
-| 5. `refresh()` | `ServletWebServerInitializedEvent`, `ContextRefreshedEvent` | Bean được tạo; cuối bước, Tomcat đã nhận kết nối. |
-| 6. `started` | `ApplicationStartedEvent`, liveness `CORRECT` | Runner chậm không làm liveness fail. |
-| 7. `callRunners` | | Runner ném lỗi thì ứng dụng không khởi động. |
-| 8. `ready` | `ApplicationReadyEvent`, readiness `ACCEPTING_TRAFFIC` | Traffic qua readiness probe bắt đầu vào. |
 
 **Kiểm chứng bằng log thật.** Tôi chạy app ví dụ với `debug` để thấy cả dòng log khi trạng thái thay đổi. Đoạn log dưới cho thấy đúng thứ tự 6 → 7 → 8:
 
@@ -746,7 +762,7 @@ Kết luận cho bài toán: warm-up cache bắt buộc đặt trong `Applicatio
 
 **Vì sao Environment được chuẩn bị trước cả context?** Vì rất nhiều quyết định ở các bước sau phụ thuộc cấu hình: profile nào đang bật, tạo loại context nào, logging ở mức nào, có lazy init không. Context cũng cần Environment hoàn chỉnh để đánh giá `@Profile` và `@ConditionalOnProperty`. Cái giá là những nguồn nạp muộn, như `@PropertySource`, không ảnh hưởng được các quyết định sớm này.
 
-**Vì sao web server được tạo ở `onRefresh` nhưng chỉ start ở `finishRefresh`?** Tạo sớm để những bean cần thông tin của server (ví dụ `ServletContext`) có cái để dùng khi chúng được tạo. Start muộn để không nhận request trong lúc singleton còn đang được tạo dở. Cái giá: trong khoảng từ cuối bước 5 tới bước 8, port đã mở nhưng readiness chưa bật. Nếu hệ thống của bạn chỉ kiểm tra "port có mở không" thay vì dùng readiness probe, traffic có thể vào khi runner chưa xong.
+**Vì sao web server được tạo giữa `refresh()` nhưng chỉ start ở cuối `refresh()`?** Tạo sớm để những bean cần thông tin của server (ví dụ `ServletContext`) có cái để dùng khi chúng được tạo. Start muộn để không nhận request trong lúc singleton còn đang được tạo dở. Cái giá: trong khoảng từ cuối bước 5 tới bước 8, port đã mở nhưng readiness chưa bật. Nếu hệ thống của bạn chỉ kiểm tra "port có mở không" thay vì dùng readiness probe, traffic có thể vào khi runner chưa xong.
 
 **Vì sao tách `ApplicationStartedEvent` và `ApplicationReadyEvent`?** Để tạo ra một khoảng thời gian "context đã sống nhưng chưa nhận traffic" dành cho runner. Trong khoảng đó liveness đã đúng (đừng khởi động lại tôi) nhưng readiness chưa đúng (đừng gửi request cho tôi). Hai trạng thái này ánh xạ thẳng sang hai loại probe của Kubernetes.
 
@@ -771,13 +787,13 @@ Kết luận cho bài toán: warm-up cache bắt buộc đặt trong `Applicatio
 ### 4.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
 **Hỏi: `ApplicationRunner` và `CommandLineRunner` khác nhau thế nào? Thứ tự giữa chúng?**
-Đáp: Chúng khác nhau ở tham số nhận vào. `ApplicationRunner.run(ApplicationArguments)` nhận object đã phân tích sẵn, có `getOptionNames()`, `getOptionValues("symbol")`, `getNonOptionArgs()`. `CommandLineRunner.run(String...)` nhận mảng thô. Về thứ tự, nhiều người tưởng "mọi `ApplicationRunner` chạy trước", nhưng không phải: cả hai được gom chung vào một danh sách (Boot 3.5 gom qua interface cha `Runner`, xem `callRunners`) rồi sắp bằng `@Order` hoặc `Ordered`. Ví dụ trong repo đặt `@Order(1)` cho `CommandLineRunner` và nó chạy trước.
+Đáp: Chúng khác nhau ở tham số nhận vào. `ApplicationRunner.run(ApplicationArguments)` nhận object đã phân tích sẵn, có `getOptionNames()`, `getOptionValues("symbol")`, `getNonOptionArgs()`. `CommandLineRunner.run(String...)` nhận mảng thô. Về thứ tự, nhiều người tưởng "mọi `ApplicationRunner` chạy trước", nhưng không phải: cả hai được gom chung vào một danh sách rồi sắp bằng `@Order` hoặc `Ordered`. Ví dụ trong repo đặt `@Order(1)` cho `CommandLineRunner` và nó chạy trước.
 
 **Hỏi: `ContextRefreshedEvent` và `ApplicationReadyEvent` khác nhau thế nào, nên nghe cái nào?**
 Đáp: `ContextRefreshedEvent` là event của Spring Framework, phát ở cuối `refresh()`, tức **trước** runner. Nó còn có thể phát **nhiều lần**, ví dụ mỗi context con refresh lại phát một lần. `ApplicationReadyEvent` là của Boot, phát đúng một lần sau khi runner chạy xong, khi ứng dụng thật sự sẵn sàng. Logic kiểu "làm gì đó khi ứng dụng sẵn sàng" nên nghe `ApplicationReadyEvent`.
 
 **Hỏi: Runner ném exception thì sao? Còn listener `ApplicationReadyEvent` ném exception?**
-Đáp: Nhìn lại cấu trúc hai khối `try` trong `run`. Runner nằm trong khối thứ nhất, nên exception của nó đi vào `handleRunFailure`: phát `ApplicationFailedEvent`, `FailureAnalyzer` in báo cáo, context đóng lại, `run` ném lại exception và ứng dụng thoát. Listener `ApplicationReadyEvent` nằm trong khối thứ hai, nhưng khối đó cũng gọi `handleRunFailure`, nên ứng dụng cũng dừng. Vì vậy những việc không bắt buộc chạy sau ready nên tự bắt lỗi, đừng để một lỗi gửi thông báo kéo sập cả service.
+Đáp: Runner chạy bên trong phần khởi động có bắt lỗi, nên exception của nó đi vào nhánh xử lý lỗi khởi động: phát `ApplicationFailedEvent`, `FailureAnalyzer` in báo cáo, context đóng lại, `run` ném lại exception và ứng dụng thoát. Listener `ApplicationReadyEvent` nằm trong một khối bắt lỗi riêng, nhưng khối đó cũng đi vào cùng nhánh xử lý lỗi, nên ứng dụng cũng dừng. Vì vậy những việc không bắt buộc chạy sau ready nên tự bắt lỗi, đừng để một lỗi gửi thông báo kéo sập cả service.
 
 **Hỏi: Lazy initialization (`spring.main.lazy-initialization=true`) giúp gì, hại gì?**
 Đáp: Khi bật, bean chỉ được tạo vào lần đầu có ai dùng tới, nên khởi động nhanh hơn rõ rệt. Cái giá là lỗi cấu hình, như bean thiếu dependency hay cấu hình sai, không lộ ra lúc khởi động nữa mà lộ ra ở **request đầu tiên** trên production; request đầu tiên cũng chậm hơn. Nó hợp cho môi trường dev. Trên production thường tắt, hoặc chỉ đánh `@Lazy` cho vài bean nặng mà hiếm dùng.
@@ -786,13 +802,13 @@ Kết luận cho bài toán: warm-up cache bắt buộc đặt trong `Applicatio
 Đáp: Đăng ký trong `META-INF/spring.factories` với key `org.springframework.context.ApplicationListener`, hoặc gọi `SpringApplication.addListeners` trước `run`. Boot 3 chỉ bỏ việc dùng `spring.factories` để **đăng ký auto-config**. Các điểm mở rộng hoạt động trước khi có context (listener, `ApplicationContextInitializer`, `EnvironmentPostProcessor`, `FailureAnalyzer`) vẫn dùng nó, vì lúc chúng cần được tìm thấy thì chưa có context nào để component scan cả.
 
 **Hỏi: Khi nào Tomcat thật sự nhận kết nối, và có nguy cơ gì?**
-Đáp: Ở `finishRefresh`, cuối bước 5, tức là trước khi runner chạy. Nếu load balancer chỉ kiểm tra port có mở không, request có thể vào khi runner chưa xong việc warm-up. Trên Kubernetes, readiness probe trỏ vào `/actuator/health/readiness` giải quyết được chuyện này, vì readiness chỉ bật ở bước 8.
+Đáp: Ở cuối `refresh()` (cuối bước 5), tức là trước khi runner chạy. Nếu load balancer chỉ kiểm tra port có mở không, request có thể vào khi runner chưa xong việc warm-up. Trên Kubernetes, readiness probe trỏ vào `/actuator/health/readiness` giải quyết được chuyện này, vì readiness chỉ bật ở bước 8.
 
 ### 4.6. Trả lời mẫu
 
 - **Bản 30 giây.** "`run` phát `ApplicationStartingEvent`, chuẩn bị Environment (nạp file cấu hình, profile, rồi cấu hình logging), tạo context đúng loại, rồi `refresh()`: component scan và auto-config tạo bean definition, tạo embedded Tomcat, tạo singleton, start Tomcat. Sau đó `ApplicationStartedEvent` với liveness `CORRECT`, chạy các runner theo `@Order`, cuối cùng `ApplicationReadyEvent` với readiness `ACCEPTING_TRAFFIC`."
 
-- **Bản 2 phút.** "Tôi chia thành ba giai đoạn. Trước context: `SpringApplication` đoán loại ứng dụng từ classpath, phát `ApplicationStartingEvent`, rồi chuẩn bị Environment; trong lúc xử lý `ApplicationEnvironmentPreparedEvent`, `ConfigDataEnvironmentPostProcessor` nạp `application.yml` và file theo profile, rồi `LoggingApplicationListener` cấu hình logging. Vì thế listener cho các event này không thể là `@Component`, và `logging.*` trong `@PropertySource` vô tác dụng. Giai đoạn `refresh()`: `ConfigurationClassPostProcessor` làm component scan và nạp auto-config thành bean definition, `onRefresh` tạo Tomcat, singleton được tạo (`@PostConstruct` chạy ở đây), `finishRefresh` start Tomcat. Sau refresh: `ApplicationStartedEvent` và liveness đúng, runner chạy tuần tự trên thread main, rồi `ApplicationReadyEvent` và readiness nhận traffic. Ứng dụng thực tế: warm-up cache bắt buộc tôi đặt trong `ApplicationRunner`, vì bean đã có proxy và Kubernetes chưa gửi traffic; kèm `startupProbe` đủ dài để pod không bị giết. Việc không bắt buộc thì nghe `ApplicationReadyEvent` và chạy async."
+- **Bản 2 phút.** "Tôi chia thành ba giai đoạn. Trước context: `SpringApplication` đoán loại ứng dụng từ classpath, phát `ApplicationStartingEvent`, rồi chuẩn bị Environment; trong lúc xử lý `ApplicationEnvironmentPreparedEvent`, Boot nạp `application.yml` và file theo profile, rồi mới cấu hình logging. Vì thế listener cho các event này không thể là `@Component`, và `logging.*` trong `@PropertySource` vô tác dụng. Giai đoạn `refresh()`: một `BeanFactoryPostProcessor` làm component scan và nạp auto-config thành bean definition, Tomcat được tạo, singleton được tạo (`@PostConstruct` chạy ở đây), cuối cùng Tomcat được start. Sau refresh: `ApplicationStartedEvent` và liveness đúng, runner chạy tuần tự trên thread main, rồi `ApplicationReadyEvent` và readiness nhận traffic. Ứng dụng thực tế: warm-up cache bắt buộc tôi đặt trong `ApplicationRunner`, vì bean đã có proxy và Kubernetes chưa gửi traffic; kèm `startupProbe` đủ dài để pod không bị giết. Việc không bắt buộc thì nghe `ApplicationReadyEvent` và chạy async."
 
 ▶ Chạy thử: `mvn -q -f 05-spring-boot/examples/pom.xml test -Dtest=StartupRunnersTest` — so [`StartupRunners`](../05-spring-boot/examples/src/main/java/com/tutorial/springboot/app/runner/StartupRunners.java): `CommandLineRunner` (args thô) với `ApplicationRunner` (option đã tách), thứ tự `@Order`; thử ném exception trong một runner để thấy ứng dụng dừng khởi động.
 📖 Bản full: [Phần 10: Luồng khởi động SpringApplication.run](../05-spring-boot/01-spring-boot-auto-config.md#phần-10-luồng-khởi-động-springapplicationrun)
@@ -810,6 +826,8 @@ Service đặt lệnh có giới hạn khối lượng mỗi lệnh `oms.max-ord
 ### 5.2. Bên trong hoạt động thế nào — đi từng bước
 
 Để trả lời "ai sai", trước hết cần hiểu Spring lưu cấu hình thế nào và tra cứu ra sao. Sau đó là hai chủ đề hay gây lỗi: cách viết tên property trong biến môi trường, và profile.
+
+**Cần nhớ:** thứ tự ưu tiên các nguồn (dòng lệnh > system property > biến môi trường > file), relaxed binding, `spring.profiles.active` và profile group, `spring.config.import`, `/actuator/env/{key}`.
 
 **Environment là một danh sách có thứ tự các nguồn cấu hình.** Mỗi nơi có thể chứa property (tham số dòng lệnh, biến môi trường, một file yml...) được Spring bọc thành một **`PropertySource`**. Environment giữ các `PropertySource` này trong một danh sách có thứ tự. Khi code hỏi `environment.getProperty("oms.max-order-qty")`, Spring duyệt danh sách **từ đầu** và trả về giá trị của nguồn **đầu tiên** có key đó; các nguồn phía sau không được nhìn tới nữa. Vậy "thứ tự ưu tiên" mà mọi người hay nhắc chính là thứ tự trong danh sách này. Rút gọn từ tài liệu Boot, từ cao xuống thấp:
 
@@ -894,7 +912,9 @@ oms:
 - **Profile group** (`spring.profiles.group.prod`) gom nhiều profile nhỏ dưới một tên. Trong ví dụ, bật `prod` là bật luôn `proddb` và `monitoring`. Group chỉ được khai báo trong file **không** theo profile.
 - Document thứ hai có `on-profile: prod`, nên giá trị `100000` chỉ có hiệu lực khi profile `prod` bật; nếu không, giá trị `500000` ở document đầu được dùng.
 
-Một quy tắc mới từ Boot 2.4 hay làm hỏng cấu hình cũ: đặt `spring.profiles.active` hoặc `spring.profiles.include` **bên trong file hoặc document theo profile** là **lỗi khởi động** (`InvalidConfigDataPropertyException`). Lý do: profile quyết định file nào được nạp, nên nếu một file theo profile lại được phép bật thêm profile khác, việc nạp file sẽ thành một vòng lặp khó đoán. Muốn "bật prod là bật thêm monitoring" thì dùng profile group.
+Một quy tắc mới từ Boot 2.4 hay làm hỏng cấu hình cũ: đặt `spring.profiles.active` hoặc `spring.profiles.include` **bên trong file hoặc document theo profile** là **lỗi khởi động**. Lý do: profile quyết định file nào được nạp, nên nếu một file theo profile lại được phép bật thêm profile khác, việc nạp file sẽ thành một vòng lặp khó đoán. Muốn "bật prod là bật thêm monitoring" thì dùng profile group.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** exception của lỗi này là `InvalidConfigDataPropertyException`; việc nạp file cấu hình do `ConfigDataEnvironmentPostProcessor` đảm nhận (bước 2 mục 4).
 
 **Điều tra "property không ăn".** Công cụ quan trọng nhất của chủ đề này là `GET /actuator/env/oms.max-order-qty`. Nó trả về giá trị đang thắng, kèm **mọi** nguồn có chứa key đó, theo đúng thứ tự ưu tiên. Tên nguồn trông như `commandLineArgs`, `systemProperties`, `systemEnvironment`, hay `Config resource 'class path resource [application-prod.yml]' via location 'optional:classpath:/'`. Nhìn danh sách này là biết ngay ai đang ghi đè ai. Từ Boot 3, giá trị bị che thành `******`, trừ khi bạn đặt `management.endpoint.env.show-values` (ví dụ `when-authorized`, chỉ hiện cho người đã xác thực).
 
@@ -902,7 +922,7 @@ Một quy tắc mới từ Boot 2.4 hay làm hỏng cấu hình cũ: đặt `spr
 
 **Vì sao thứ tự như vậy?** Quy luật đã nói ở trên: **càng gần lúc chạy và càng cụ thể cho lần chạy, càng ưu tiên cao.** Tham số dòng lệnh là thứ người vận hành gõ cho đúng lần chạy này. Biến môi trường được đặt cho cả một môi trường triển khai. File trong jar là mặc định chung cho mọi nơi. Thiết kế này phục vụ nguyên tắc **12-factor**: build một lần, còn cấu hình thuộc về môi trường. Cái giá là một giá trị có thể bị ghi đè ở năm chỗ khác nhau, nên bắt buộc phải có công cụ truy vết như `/actuator/env`.
 
-**Vì sao `@PropertySource` có ưu tiên thấp và được nạp "muộn"?** Vì nó là cơ chế của Spring Framework, không phải của Boot. Nó chỉ được xử lý khi `ConfigurationClassPostProcessor` parse class cấu hình, tức là bên trong `refresh()` (bước 5 mục 4). Lúc đó logging và các quyết định sớm của `SpringApplication` đều đã xong. Nó cũng không đọc được YAML nếu không viết thêm code. Cách thay thế là `spring.config.import`, được xử lý cùng các file cấu hình ngay từ bước 2.
+**Vì sao `@PropertySource` có ưu tiên thấp và được nạp "muộn"?** Vì nó là cơ chế của Spring Framework, không phải của Boot. Nó chỉ được xử lý khi Spring đọc class cấu hình, tức là bên trong `refresh()` (bước 5 mục 4). Lúc đó logging và các quyết định sớm của `SpringApplication` đều đã xong. Nó cũng không đọc được YAML nếu không viết thêm code. Cách thay thế là `spring.config.import`, được xử lý cùng các file cấu hình ngay từ bước 2.
 
 **Vì sao cần relaxed binding?** Biến môi trường trên Linux không chứa được dấu `.` và `-` một cách tiện lợi, và mỗi nền tảng lại có thói quen đặt tên riêng. Relaxed binding cho phép code chỉ dùng một tên chuẩn duy nhất mà vẫn nhận được giá trị từ mọi nguồn. Cái giá là `@Value` chỉ hỗ trợ một phần: bạn phải viết đúng tên chuẩn kebab-case trong `@Value` thì mới khớp được biến môi trường.
 
@@ -965,9 +985,11 @@ Service đặt lệnh có bộ cấu hình rủi ro: `oms.exchange`, `oms.max-or
 
 Hai cơ chế này khác nhau từ gốc: `@Value` xử lý **từng chuỗi một** lúc inject, còn `@ConfigurationProperties` bind **cả một cây** cấu hình vào một object rồi mới kiểm tra. Ta xem từng cái.
 
-**`@Value`: tra từng chuỗi lúc inject.** Với `@Value("${oms.max-order-qty:500000}") int maxQty;`, việc xử lý diễn ra lúc Spring inject vào bean (do `AutowiredAnnotationBeanPostProcessor` đảm nhận, cùng thành phần xử lý `@Autowired`). Spring làm ba việc: tra placeholder `${...}` trong Environment; nếu không có thì lấy phần sau dấu `:` làm mặc định; rồi chuyển chuỗi thành kiểu đích (`int`). Ngoài placeholder, `@Value` còn nhận biểu thức **SpEL** viết trong `#{...}`, ví dụ `#{${oms.fee-rate} * 100}`. Điểm mấu chốt cho bài toán: ngoài việc chuyển kiểu, không có ràng buộc nào cả. `0` là một `int` hợp lệ, nên nó lọt qua.
+**Cần nhớ:** `@ConfigurationProperties` + `@Validated` (cấu hình sai thì không khởi động), constructor binding với record, `@DefaultValue`, và khác biệt khi gõ sai tên key (`@Value` fail, `@ConfigurationProperties` im lặng).
 
-**`@ConfigurationProperties`: bind cả cây bằng `Binder`.** Ở đây bạn khai báo một record mô tả toàn bộ nhóm cấu hình, kèm ràng buộc. Record trong ví dụ:
+**`@Value`: tra từng chuỗi lúc inject.** Với `@Value("${oms.max-order-qty:500000}") int maxQty;`, việc xử lý diễn ra lúc Spring inject vào bean, do chính trạm `BeanPostProcessor` xử lý `@Autowired` đảm nhận. Spring làm ba việc: tra placeholder `${...}` trong Environment; nếu không có thì lấy phần sau dấu `:` làm mặc định; rồi chuyển chuỗi thành kiểu đích (`int`). Ngoài placeholder, `@Value` còn nhận biểu thức **SpEL** viết trong `#{...}`, ví dụ `#{${oms.fee-rate} * 100}`. Điểm mấu chốt cho bài toán: ngoài việc chuyển kiểu, không có ràng buộc nào cả. `0` là một `int` hợp lệ, nên nó lọt qua.
+
+**`@ConfigurationProperties`: bind cả cây rồi mới kiểm tra.** Ở đây bạn khai báo một record mô tả toàn bộ nhóm cấu hình, kèm ràng buộc. Record trong ví dụ:
 
 ```java
 @ConfigurationProperties(prefix = "oms")
@@ -986,10 +1008,12 @@ Khi bean được tạo, chuyện gì xảy ra? Bảng dưới đi qua năm bư�
 | Bước | Việc | Ví dụ với `--oms.max-order-qty=0` |
 |---|---|---|
 | 1 | Boot thấy record có một constructor → **constructor binding** (từ Boot 3 không cần `@ConstructorBinding` khi chỉ có một constructor). | |
-| 2 | `Binder` duyệt từng tham số, tìm property `oms.exchange`, `oms.max-order-qty`... qua mọi property source, áp dụng relaxed binding. | Tìm thấy `oms.max-order-qty = "0"` trong `commandLineArgs`. |
+| 2 | Bộ binder của Boot duyệt từng tham số, tìm property `oms.exchange`, `oms.max-order-qty`... qua mọi property source, áp dụng relaxed binding. | Tìm thấy `oms.max-order-qty = "0"` trong `commandLineArgs`. |
 | 3 | Chuyển kiểu: `"3s"` → `Duration.ofSeconds(3)`, `"[VNM, FPT]"` → `List`, `"10MB"` → `DataSize`, chuỗi → enum. | `"0"` → `0`. |
 | 4 | Vì có `@Validated` và có Hibernate Validator trên classpath (`spring-boot-starter-validation`), Boot chạy Bean Validation trên object vừa bind. | `@Min(1)` vi phạm. |
-| 5 | Vi phạm → `BindValidationException` bọc trong `ConfigurationPropertiesBindException` → context fail → `FailureAnalyzer` in báo cáo. | `Property: oms.maxOrderQty, Value: "0", Origin: ... "commandLineArgs", Reason: must be greater than or equal to 1` (đã chạy thật, mục 2). |
+| 5 | Vi phạm → ném lỗi validation → context fail → `FailureAnalyzer` in báo cáo. | `Property: oms.maxOrderQty, Value: "0", Origin: ... "commandLineArgs", Reason: must be greater than or equal to 1` (đã chạy thật, mục 2). |
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** trạm xử lý `@Value` ở trên là `AutowiredAnnotationBeanPostProcessor`; bộ binder ở bước 2 là class `Binder`; lỗi ở bước 5 là `BindValidationException` bọc trong `ConfigurationPropertiesBindException`.
 
 Điểm khác biệt quyết định nằm ở bước 4 và 5: có một bước kiểm tra nghiệp vụ chạy ngay khi khởi động, và lỗi ở đó làm ứng dụng dừng. Bước 2 cũng đáng chú ý: **constructor binding** nghĩa là Boot gọi constructor của record với các giá trị tìm được, thay vì tạo object rỗng rồi gọi setter. Vì vậy object properties là bất biến.
 
@@ -1051,13 +1075,13 @@ Trước khi bàn lý do, đây là bảng so sánh tổng hợp những gì đ�
 Đáp: Được. Khai báo `Map<String, ExchangeLimits> exchanges`, và YAML viết `oms.exchanges.HOSE.max-qty: 500000`, trong đó `HOSE` thành key của map. Có hai lưu ý. Nếu key map chứa ký tự đặc biệt như dấu chấm hay `/`, phải bọc trong `"[...]"` ở YAML, nếu không nó bị hiểu là một cấp lồng. Và map được bind **gộp** từ nhiều nguồn: key ở file chung và key ở file profile cùng có mặt trong map, chứ không phải nguồn ưu tiên cao thay thế cả map.
 
 **Hỏi: Validation của properties chạy lúc nào so với `@PostConstruct` của bean khác?**
-Đáp: Validation chạy ngay khi bean properties được tạo, tức là khi bean đầu tiên cần nó được tạo, hoặc muộn nhất là khi mọi singleton được tạo ở `finishBeanFactoryInitialization`. Vì bean phụ thuộc luôn được tạo sau, mọi bean dùng nó đều nhận được object đã hợp lệ. Và lỗi validation làm `refresh()` thất bại trước khi Tomcat bắt đầu nhận kết nối, nên không có request nào chạy với cấu hình sai.
+Đáp: Validation chạy ngay khi bean properties được tạo, tức là khi bean đầu tiên cần nó được tạo, hoặc muộn nhất là ở bước tạo mọi singleton trong `refresh()`. Vì bean phụ thuộc luôn được tạo sau, mọi bean dùng nó đều nhận được object đã hợp lệ. Và lỗi validation làm `refresh()` thất bại trước khi Tomcat bắt đầu nhận kết nối, nên không có request nào chạy với cấu hình sai.
 
 ### 6.6. Trả lời mẫu
 
-- **Bản 30 giây.** "`@Value` resolve từng placeholder lúc inject, hỗ trợ SpEL, hợp cho một hai giá trị lẻ. Cấu hình của ứng dụng tôi dùng record `@ConfigurationProperties`: bind cả cây bằng `Binder` với relaxed binding và chuyển kiểu `Duration`, `DataSize`, và kèm `@Validated` thì cấu hình sai làm ứng dụng không khởi động, báo rõ property, giá trị và nguồn."
+- **Bản 30 giây.** "`@Value` resolve từng placeholder lúc inject, hỗ trợ SpEL, hợp cho một hai giá trị lẻ. Cấu hình của ứng dụng tôi dùng record `@ConfigurationProperties`: bind cả cây với relaxed binding và chuyển kiểu `Duration`, `DataSize`, và kèm `@Validated` thì cấu hình sai làm ứng dụng không khởi động, báo rõ property, giá trị và nguồn."
 
-- **Bản 2 phút.** "Khác biệt cốt lõi là `@Value` chỉ chuyển kiểu, còn `@ConfigurationProperties` là binding có cấu trúc kèm validation. Với record một constructor, Boot 3 tự constructor binding: `Binder` tìm từng tham số qua mọi property source, chuyển `3s` thành `Duration`, rồi chạy Bean Validation nếu có `@Validated` và Hibernate Validator trên classpath. Giá trị `0` cho `@Min(1)` làm context fail với báo cáo 'Property oms.maxOrderQty, Value 0, Origin commandLineArgs', nên lỗi nằm trong pipeline deploy, không phải trên production. Cần biết hai bẫy: key gõ sai bị bỏ qua im lặng vì `ignoreUnknownFields` mặc định true, nên validation là bắt buộc; và record lồng không có key nào thì là null, dùng `@DefaultValue` rỗng hoặc `@NotNull @Valid`. Ngoài ra nó bất biến, test bằng `new`, có gợi ý IDE và hiện trong `/actuator/configprops`. `@Value` tôi chỉ dùng cho giá trị lẻ hoặc khi cần SpEL."
+- **Bản 2 phút.** "Khác biệt cốt lõi là `@Value` chỉ chuyển kiểu, còn `@ConfigurationProperties` là binding có cấu trúc kèm validation. Với record một constructor, Boot 3 tự constructor binding: tìm từng tham số qua mọi property source, chuyển `3s` thành `Duration`, rồi chạy Bean Validation nếu có `@Validated` và Hibernate Validator trên classpath. Giá trị `0` cho `@Min(1)` làm context fail với báo cáo 'Property oms.maxOrderQty, Value 0, Origin commandLineArgs', nên lỗi nằm trong pipeline deploy, không phải trên production. Cần biết hai bẫy: key gõ sai bị bỏ qua im lặng vì `ignoreUnknownFields` mặc định true, nên validation là bắt buộc; và record lồng không có key nào thì là null, dùng `@DefaultValue` rỗng hoặc `@NotNull @Valid`. Ngoài ra nó bất biến, test bằng `new`, có gợi ý IDE và hiện trong `/actuator/configprops`. `@Value` tôi chỉ dùng cho giá trị lẻ hoặc khi cần SpEL."
 
 ▶ Chạy thử: xem [`OmsProperties`](../05-spring-boot/examples/src/main/java/com/tutorial/springboot/app/config/OmsProperties.java) và [`AuditProperties`](../05-spring-boot/examples/src/main/java/com/tutorial/springboot/audit/AuditProperties.java); `mvn -q -f 05-spring-boot/examples/pom.xml test -Dtest=PropertyPrecedenceTest` có kịch bản `--oms.max-order-qty=0` làm ứng dụng không khởi động.
 📖 Bản full: [Phần 7: @Value vs @ConfigurationProperties](../05-spring-boot/01-spring-boot-auto-config.md#phần-7-value-vs-configurationproperties)
@@ -1076,25 +1100,27 @@ Service đặt lệnh gọi sang gateway của sàn để kiểm tra hạn mức
 
 Để trả lời câu hỏi đó, cần biết một request đi qua những chặng nào trong Tomcat trước khi tới code của bạn, và mỗi chặng có giới hạn bao nhiêu.
 
+**Cần nhớ:** ba con số mặc định `threads.max` = 200, `max-connections` = 8192, `accept-count` = 100; hàng đợi task không giới hạn; và ý "Tomcat tạo thêm thread trước, hết quyền tạo mới xếp hàng".
+
 **Đường đi của một kết nối qua connector NIO của Tomcat.** Connector là phần của Tomcat nhận kết nối mạng; loại mặc định (Boot 3.5, Tomcat 10.1) là **NIO**, tức dùng I/O không chặn: một thread có thể theo dõi nhiều kết nối cùng lúc. Một kết nối đi qua bốn chặng:
 
 1. **Backlog của hệ điều hành.** Kernel hoàn tất bắt tay TCP và để kết nối mới vào một hàng đợi, chờ ứng dụng nhận. Độ dài hàng đợi này là `accept-count`.
 2. **Acceptor thread.** Một thread của Tomcat gọi `accept()` để nhận kết nối từ backlog, và đếm số kết nối đang giữ. Đạt `max-connections` thì nó ngừng nhận.
 3. **Poller thread.** Theo dõi mọi kết nối đang mở bằng **selector** của NIO (cơ chế hỏi hệ điều hành "kết nối nào vừa có dữ liệu?"). Kết nối nào có request mới thì Poller đóng gói thành một task.
-4. **Worker pool.** Task được đưa vào hàng đợi `TaskQueue`, rồi một worker thread (tên dạng `http-nio-8080-exec-N`) lấy ra và chạy code của bạn.
+4. **Worker pool.** Task được đưa vào hàng đợi task của pool, rồi một worker thread (tên dạng `http-nio-8080-exec-N`) lấy ra và chạy code của bạn.
 
 ```
 Client ──TCP──▶ [Backlog OS: accept-count=100] ──accept()──▶ Acceptor thread
                                                                │ (đếm kết nối, tối đa max-connections=8192)
                                                                ▼
                                                          Poller thread (NIO selector: kết nối nào có dữ liệu?)
-                                                               │ có request → tạo SocketProcessor
+                                                               │ có request → tạo task
                                                                ▼
-                                     [TaskQueue: không giới hạn] ──▶ Worker pool "http-nio-8080-exec-N"
+                                   [Hàng đợi task: không giới hạn] ──▶ Worker pool "http-nio-8080-exec-N"
                                                                        (min-spare=10, threads.max=200)
 ```
 
-Mỗi chặng có một giới hạn, và Boot cho phép chỉnh qua property. Các con số mặc định dưới đây tôi đã kiểm tra trong source (`ServerProperties` của Boot 3.5.16 và `AbstractEndpoint` của Tomcat 10.1.55):
+Mỗi chặng có một giới hạn, và Boot cho phép chỉnh qua property. Các con số mặc định dưới đây tôi đã kiểm tra trong source của Boot 3.5.16 và Tomcat 10.1.55:
 
 | Thuộc tính Boot | Mặc định | Ý nghĩa |
 |---|---|---|
@@ -1105,9 +1131,19 @@ Mỗi chặng có một giới hạn, và Boot cho phép chỉnh qua property. C
 | `server.tomcat.accept-count` | 100 | Độ dài backlog của **hệ điều hành** cho kết nối mới, dùng khi Tomcat đã đạt `max-connections` và ngừng gọi `accept()`. |
 | `server.tomcat.connection-timeout` | không đặt → Tomcat dùng 60 s | Thời gian chờ dữ liệu request sau khi kết nối. |
 
+> 📎 **Để tra mã nguồn (không cần thuộc):** giá trị mặc định nằm ở `ServerProperties` (Boot) và `AbstractEndpoint` (Tomcat); hàng đợi task là class `TaskQueue` của Tomcat; task được Poller tạo ra là `SocketProcessor`.
+
 Hai con số cần để ý nhất là hàng đợi task "không giới hạn" và `max-connections` lớn gấp 40 lần số thread. Cả hai sẽ giải thích triệu chứng ở bài toán 7.1. Nhưng trước đó còn một câu hỏi: khi request tới, pool tạo thêm thread hay cho request vào hàng đợi?
 
-**Pool của Tomcat tạo thêm thread trước, hết quyền tạo mới xếp hàng.** Điều này ngược với `ThreadPoolExecutor` chuẩn của JDK. Pool chuẩn hoạt động như sau: khi số thread đã bằng **core** (số thread tối thiểu), task mới được cho vào hàng đợi; chỉ khi hàng đợi **đầy** mới tạo thêm thread vượt core. Với hàng đợi không giới hạn, pool chuẩn sẽ không bao giờ vượt core. Tomcat vẫn dùng `ThreadPoolExecutor`, nhưng thay hàng đợi bằng class `TaskQueue` của riêng nó với method `offer` (đưa task vào hàng) được viết lại (Tomcat 10.1.55, nguyên văn):
+**Pool của Tomcat tạo thêm thread trước, hết quyền tạo mới xếp hàng.** Điều này ngược với `ThreadPoolExecutor` chuẩn của JDK. Pool chuẩn hoạt động như sau: khi số thread đã bằng **core** (số thread tối thiểu), task mới được cho vào hàng đợi; chỉ khi hàng đợi **đầy** mới tạo thêm thread vượt core. Với hàng đợi không giới hạn, pool chuẩn sẽ không bao giờ vượt core. Tomcat vẫn dùng `ThreadPoolExecutor`, nhưng thay hàng đợi bằng một hàng đợi của riêng nó, viết lại thao tác "đưa task vào hàng". Mẹo nằm ở chỗ `ThreadPoolExecutor` hiểu "đưa vào hàng thất bại" là "hàng đợi đầy, hãy tạo thread mới". Hàng đợi của Tomcat xét ba trường hợp:
+
+- **Đã đủ 200 thread:** không thể tạo thêm, nên cho vào hàng đợi thật.
+- **Còn thread rảnh** (số task đã nộp không vượt số thread): cho vào hàng, sẽ có thread rảnh lấy ngay, không cần tạo mới.
+- **Mọi thread đều bận nhưng chưa tới 200:** báo "thất bại" dù hàng đợi chẳng hề đầy. `ThreadPoolExecutor` bị "lừa" và tạo thêm một thread.
+
+Kết quả là pool lớn dần tới 200 thread trước, chỉ khi hết quyền tạo thread mới bắt đầu xếp hàng. Lý do thiết kế: với web server, bắt request ngồi chờ trong khi vẫn còn có thể tạo thread để xử lý ngay là tăng latency vô ích.
+
+**Nếu muốn nhìn trong mã nguồn** (Tomcat 10.1.55, nguyên văn; phần để đối chiếu, không cần nhớ). Comment gốc tiếng Anh của từng nhánh ứng với ba trường hợp trên:
 
 ```java
 public boolean offer(Runnable o) {
@@ -1132,23 +1168,19 @@ public boolean offer(Runnable o) {
 }
 ```
 
-Mẹo nằm ở chỗ `ThreadPoolExecutor` hiểu "`offer` trả `false`" là "hàng đợi đầy, hãy tạo thread mới". Đọc các nhánh theo thứ tự:
-
-- **Đã đủ 200 thread** (nhánh thứ hai): không thể tạo thêm, nên cho vào hàng đợi thật.
-- **Còn thread rảnh** (nhánh thứ ba, số task đã nộp không vượt số thread): cho vào hàng, sẽ có thread rảnh lấy ngay, không cần tạo mới.
-- **Mọi thread đều bận nhưng chưa tới 200** (nhánh thứ tư): trả `false` dù hàng đợi chẳng hề đầy. `ThreadPoolExecutor` bị "lừa" và tạo thêm một thread.
-
-Kết quả là pool lớn dần tới 200 thread trước, chỉ khi hết quyền tạo thread mới bắt đầu xếp hàng. Lý do thiết kế: với web server, bắt request ngồi chờ trong khi vẫn còn có thể tạo thread để xử lý ngay là tăng latency vô ích.
+> 📎 **Để tra mã nguồn (không cần thuộc):** đoạn trên là method `offer` của class `TaskQueue` (Tomcat); trường hợp "báo thất bại" là nhánh `return false`.
 
 **Trace bài toán 7.1.** Giờ ghép các chặng lại với số liệu của bài toán. Giả sử có 100 request/giây, mỗi request giữ thread 5 giây vì gateway chậm. Sức xử lý tối đa là 200 thread chia 5 giây, tức **40 request/giây**. Mỗi giây có 60 request vào mà không được xử lý kịp. Theo dõi chúng dồn đi đâu:
 
-| Thời điểm | Worker bận | TaskQueue | Kết nối Tomcat giữ | Backlog OS | Client thấy gì |
+| Thời điểm | Worker bận | Hàng đợi task | Kết nối Tomcat giữ | Backlog OS | Client thấy gì |
 |---|---|---|---|---|---|
 | t = 0 s | 10 → tăng dần | 0 | nhỏ | 0 | Bình thường. |
 | t ≈ 2 s | **200** (đạt max) | bắt đầu tăng | ~200 | 0 | Request mới vào hàng đợi, latency bắt đầu tăng. Không có lỗi. |
 | t = 60 s | 200 | ~3.600 | ~3.800 | 0 | Request mới phải chờ ~3.600/40 = 90 s trong hàng đợi. Client có timeout 10 s đã bỏ cuộc, nhưng Tomcat **vẫn** sẽ xử lý request đó khi tới lượt (việc vô ích). |
-| t ≈ 135 s | 200 | ~8.000 | **8192** (đạt max) | bắt đầu đầy | Acceptor dừng ở `countUpOrAwaitConnection()`, không gọi `accept()` nữa. Kernel vẫn hoàn tất bắt tay TCP và giữ kết nối trong backlog. |
+| t ≈ 135 s | 200 | ~8.000 | **8192** (đạt max) | bắt đầu đầy | Acceptor đứng chờ có chỗ trống, không gọi `accept()` nữa. Kernel vẫn hoàn tất bắt tay TCP và giữ kết nối trong backlog. |
 | t ≈ 137 s | 200 | ~8.000 | 8192 | **100** (đầy) | Kernel bỏ qua gói bắt tay của kết nối mới (Linux mặc định `tcp_abort_on_overflow=0`, không gửi RST): client thấy timeout (`connect timed out` hoặc read timeout tùy lúc); trên một số OS/cấu hình là `connection refused`. |
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** chỗ Acceptor đứng chờ khi đủ `max-connections` là `countUpOrAwaitConnection()` trong `AbstractEndpoint`.
 
 Bảng cho thấy hàng đợi lấp đầy theo đúng thứ tự từ trong ra ngoài: thread trước, rồi hàng đợi task, rồi giới hạn kết nối, cuối cùng mới tới backlog của hệ điều hành. Một chi tiết ở dòng t = 60 s rất đáng nhớ: client đã bỏ cuộc sau 10 giây, nhưng request của nó vẫn nằm trong hàng đợi, và Tomcat vẫn sẽ tốn 5 giây thread để xử lý một request không còn ai chờ kết quả.
 
@@ -1159,7 +1191,7 @@ Kết luận cho bài toán, trả lời từng triệu chứng:
 - **Latency tăng vọt** là biểu hiện chính của quá tải, vì hàng đợi task không giới hạn.
 - **`connect timed out` chỉ xuất hiện ở cuối**, khi cả 8192 kết nối và 100 chỗ backlog đều đầy. Việc "từ chối request" chỉ xảy ra ở **tầng TCP**, không phải trong Tomcat.
 
-> 💡 Hình dung đời thường: ngân hàng có 200 quầy giao dịch (worker thread). Khách vào sảnh lấy số và ngồi chờ (TaskQueue); sảnh rất rộng. Sảnh chứa tối đa 8192 người (max-connections); đầy thì bảo vệ đóng cửa, khách mới phải đứng xếp hàng ngoài vỉa hè, tối đa 100 người (accept-count). Vỉa hè do "thành phố" quản lý, tức là hệ điều hành, không phải ngân hàng. Vỉa hè cũng đầy thì khách đến sau đứng chờ mãi không ai mở cửa, rồi bỏ về (timeout).
+> 💡 Hình dung đời thường: ngân hàng có 200 quầy giao dịch (worker thread). Khách vào sảnh lấy số và ngồi chờ (hàng đợi task); sảnh rất rộng. Sảnh chứa tối đa 8192 người (max-connections); đầy thì bảo vệ đóng cửa, khách mới phải đứng xếp hàng ngoài vỉa hè, tối đa 100 người (accept-count). Vỉa hè do "thành phố" quản lý, tức là hệ điều hành, không phải ngân hàng. Vỉa hè cũng đầy thì khách đến sau đứng chờ mãi không ai mở cửa, rồi bỏ về (timeout).
 
 ### 7.3. Vì sao thiết kế như vậy — trade-off
 
@@ -1178,21 +1210,23 @@ Kết luận cho bài toán, trả lời từng triệu chứng:
 
 **Sự cố 1 (bài toán 7.1): dịch vụ phía sau chậm làm cạn thread pool.**
 
-- **Phát hiện:** lấy thread dump bằng `jcmd <pid> Thread.print` hoặc `/actuator/threaddump`. Bạn sẽ thấy gần như cả 200 thread `http-nio-8080-exec-*` cùng đứng ở một chỗ: trạng thái `RUNNABLE` trong `SocketInputStream.read` hoặc `NioSocketImpl.read` của HTTP client (đang chờ đọc phản hồi từ gateway), hoặc `TIMED_WAITING` với cùng một stack. Về metric, `tomcat.threads.busy` bằng `tomcat.threads.config.max`. Lưu ý Boot chỉ xuất metric thread của Tomcat khi bật `server.tomcat.mbeanregistry.enabled=true`.
+- **Phát hiện:** lấy thread dump bằng `jcmd <pid> Thread.print` hoặc `/actuator/threaddump`. Bạn sẽ thấy gần như cả 200 thread `http-nio-8080-exec-*` cùng đứng ở một chỗ: trạng thái `RUNNABLE` ở frame đọc socket của HTTP client (đang chờ đọc phản hồi từ gateway), hoặc `TIMED_WAITING` với cùng một stack. Về metric, `tomcat.threads.busy` bằng `tomcat.threads.config.max`. Lưu ý Boot chỉ xuất metric thread của Tomcat khi bật `server.tomcat.mbeanregistry.enabled=true`.
 - **Sửa:** đặt connect timeout và read timeout cho HTTP client, vì nhiều client mặc định **không có** timeout. Thêm circuit breaker và bulkhead cho lời gọi gateway, để khi gateway chậm thì request fail nhanh thay vì chiếm thread.
 
 **Sự cố 2: 200 thread tranh nhau 10 connection DB.**
 
-- **Triệu chứng:** log có dòng `HikariPool-1 - Connection is not available, request timed out after 30000ms` (exception `SQLTransientConnectionException`), và latency nhảy theo bậc 30 giây, đúng bằng thời gian chờ connection tối đa. Thread dump cho thấy nhiều thread đứng chờ ở `HikariPool.getConnection`.
+- **Triệu chứng:** log có dòng `HikariPool-1 - Connection is not available, request timed out after 30000ms` (exception `SQLTransientConnectionException`), và latency nhảy theo bậc 30 giây, đúng bằng thời gian chờ connection tối đa. Thread dump cho thấy nhiều thread đứng chờ ở bước xin connection của Hikari.
 - **Chẩn đoán:** metric `hikaricp.connections.pending` (số thread đang chờ connection) lớn hơn 0 kéo dài, trong khi `hikaricp.connections.active` đã chạm max.
 - **Sửa:** tìm các transaction giữ connection quá lâu, ví dụ gọi HTTP bên trong `@Transactional`, hoặc `open-in-view=true` giữ connection suốt cả request, rồi rút ngắn chúng. Chỉ tăng pool sau khi đã sửa những chỗ đó, và tính sao cho số pod nhân kích thước pool không vượt `max_connections` của DB.
+
+> 📎 **Để tra khi đọc thread dump (không cần thuộc):** frame đọc socket ở sự cố 1 thường là `SocketInputStream.read` hoặc `NioSocketImpl.read`; frame chờ connection ở sự cố 2 là `HikariPool.getConnection`.
 
 **Sự cố 3: load balancer thỉnh thoảng trả 502/504 dù ứng dụng không quá tải.** Nguyên nhân thường là timeout keep-alive giữa hai bên bị lệch. Load balancer giữ kết nối rảnh tới Tomcat lâu hơn Tomcat chịu giữ (`keep-alive-timeout` của Tomcat mặc định bằng `connection-timeout`). Tomcat đóng kết nối trước, nhưng load balancer chưa biết, vẫn gửi request vào kết nối đã đóng và nhận lỗi. Cách sửa: đặt timeout keep-alive của Tomcat **lớn hơn** idle timeout của load balancer, để bên đóng trước luôn là load balancer.
 
 ### 7.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
 **Hỏi: Vậy `accept-count` có phải "số request được xếp hàng khi hết 200 thread" không?**
-Đáp: Không. Đây là hiểu lầm rất phổ biến, một phần vì Javadoc của Boot viết "when all possible request processing threads are in use", câu vốn chỉ đúng với connector BIO đời cũ (mỗi kết nối một thread). Với NIO, khi hết thread, request xếp hàng trong `TaskQueue` của Tomcat. Còn `accept-count` là độ dài backlog của socket ở tầng hệ điều hành, và chỉ được dùng tới khi Tomcat đã đạt `max-connections` và ngừng gọi `accept()`.
+Đáp: Không. Đây là hiểu lầm rất phổ biến, một phần vì Javadoc của Boot viết "when all possible request processing threads are in use", câu vốn chỉ đúng với connector BIO đời cũ (mỗi kết nối một thread). Với NIO, khi hết thread, request xếp hàng trong hàng đợi task của Tomcat. Còn `accept-count` là độ dài backlog của socket ở tầng hệ điều hành, và chỉ được dùng tới khi Tomcat đã đạt `max-connections` và ngừng gọi `accept()`.
 
 **Hỏi: Tomcat mặc định xử lý bao nhiêu request đồng thời, và throughput tối đa là bao nhiêu?**
 Đáp: Xử lý đồng thời 200 request. Throughput tối đa xấp xỉ số thread chia cho thời gian xử lý trung bình, theo **định luật Little** (số việc đang làm = tốc độ đến × thời gian mỗi việc). Mỗi request 50 ms thì được khoảng 4.000 request/giây, nếu CPU đủ; mỗi request 5 giây thì chỉ còn 40. Vậy thứ quyết định throughput là thời gian chờ I/O, không phải số thread.
@@ -1204,13 +1238,13 @@ Kết luận cho bài toán, trả lời từng triệu chứng:
 Đáp: Loại `spring-boot-starter-tomcat` ra khỏi `spring-boot-starter-web` bằng exclusion, rồi thêm `spring-boot-starter-jetty`. Undertow thì đã bị bỏ ở Boot 4 vì chưa hỗ trợ Servlet 6.1. Còn WebFlux mặc định chạy trên **Reactor Netty**, mô hình khác hẳn: một số ít thread event loop (thường bằng số core) xử lý mọi kết nối. Vì thế code không bao giờ được chặn trên event loop; một lời gọi chặn là cả server đứng theo.
 
 **Hỏi: Fat jar của Boot chạy Tomcat nhúng thế nào?**
-Đáp: File jar của Boot có `BOOT-INF/classes` chứa code của bạn và `BOOT-INF/lib` chứa nguyên các jar phụ thuộc, nằm lồng bên trong. `Main-Class` trong manifest là `JarLauncher` của Boot, không phải class main của bạn. Launcher tạo một classloader biết đọc jar lồng trong jar, rồi mới gọi `main` của bạn (ghi ở `Start-Class`). Tomcat chỉ là một thư viện trong `BOOT-INF/lib`, được `ServletWebServerFactory` khởi tạo ở `onRefresh` (bước 5 mục 4).
+Đáp: File jar của Boot có `BOOT-INF/classes` chứa code của bạn và `BOOT-INF/lib` chứa nguyên các jar phụ thuộc, nằm lồng bên trong. `Main-Class` trong manifest là một launcher của Boot (`JarLauncher`, nói thêm được thì là điểm cộng), không phải class main của bạn. Launcher tạo một classloader biết đọc jar lồng trong jar, rồi mới gọi `main` của bạn (ghi ở `Start-Class`). Tomcat chỉ là một thư viện trong `BOOT-INF/lib`, được một factory của Boot khởi tạo giữa `refresh()` (bước 5 mục 4).
 
 ### 7.6. Trả lời mẫu
 
 - **Bản 30 giây.** "Tomcat NIO mặc định có 200 worker thread, giữ tối đa 8192 kết nối, và backlog của OS là 100. Hết thread thì request xếp hàng trong hàng đợi task không giới hạn, nên quá tải trước hết là latency tăng; chỉ khi đủ 8192 kết nối và backlog đầy thì kết nối mới bị timeout hoặc refused ở tầng TCP. Throughput xấp xỉ số thread chia thời gian xử lý."
 
-- **Bản 2 phút.** "Tomcat có ba lớp: backlog của OS (`accept-count` 100), Acceptor nhận kết nối tới `max-connections` 8192, và pool worker 200 thread. Pool của Tomcat dùng `TaskQueue` trả false trong `offer` để tạo thread tới max trước rồi mới xếp hàng, và hàng đợi mặc định không giới hạn. Vì vậy khi dịch vụ phía sau chậm, ví dụ 5 giây, throughput rơi xuống 40 request/giây, hàng đợi phình ra, latency lên hàng chục giây mà log không có lỗi, CPU thấp; client bỏ cuộc nhưng Tomcat vẫn xử lý request đó. Đến khi đủ 8192 kết nối thì Acceptor dừng, backlog 100 đầy, client mới thấy connect timeout. Tôi chẩn đoán bằng thread dump và metric `tomcat.threads.busy`, và sửa ở gốc: timeout, circuit breaker, bulkhead cho lời gọi ra ngoài, chứ không tăng thread vô tội vạ vì nút thắt sẽ chuyển sang pool DB 10 connection của Hikari. Với Java 21 tôi cân nhắc virtual threads, nhưng khi đó phải tự giới hạn truy cập tài nguyên phía sau."
+- **Bản 2 phút.** "Tomcat có ba lớp: backlog của OS (`accept-count` 100), Acceptor nhận kết nối tới `max-connections` 8192, và pool worker 200 thread. Hàng đợi của pool Tomcat 'giả vờ đầy' khi mọi thread bận để ép pool tạo thread tới max trước rồi mới xếp hàng (nói được tên `TaskQueue` thì là điểm cộng), và hàng đợi mặc định không giới hạn. Vì vậy khi dịch vụ phía sau chậm, ví dụ 5 giây, throughput rơi xuống 40 request/giây, hàng đợi phình ra, latency lên hàng chục giây mà log không có lỗi, CPU thấp; client bỏ cuộc nhưng Tomcat vẫn xử lý request đó. Đến khi đủ 8192 kết nối thì Acceptor dừng, backlog 100 đầy, client mới thấy connect timeout. Tôi chẩn đoán bằng thread dump và metric `tomcat.threads.busy`, và sửa ở gốc: timeout, circuit breaker, bulkhead cho lời gọi ra ngoài, chứ không tăng thread vô tội vạ vì nút thắt sẽ chuyển sang pool DB 10 connection của Hikari. Với Java 21 tôi cân nhắc virtual threads, nhưng khi đó phải tự giới hạn truy cập tài nguyên phía sau."
 
 📖 Bản full: [11.1. Embedded server](../05-spring-boot/01-spring-boot-auto-config.md#111-embedded-server)
 
@@ -1232,6 +1266,8 @@ Cụm 12 pod `order-service`. Manifest cũ dùng `/actuator/health` cho cả liv
 
 Mục 4 đã cho thấy Boot đổi trạng thái liveness và readiness trong lúc khởi động. Phần này nhìn lại hai trạng thái đó một cách đầy đủ, rồi xem chúng được đưa ra ngoài cho Kubernetes thế nào.
 
+**Cần nhớ:** `/actuator/health/liveness` và `/actuator/health/readiness` (hai health group, mặc định không gồm DB), `startupProbe`, `AvailabilityChangeEvent` để tự đổi trạng thái, và `management.server.port` + `management.endpoints.web.exposure.include` để giấu Actuator.
+
 **Hai trạng thái do Boot quản lý.** Boot có một bean tên `ApplicationAvailability`, giữ hai giá trị trả lời hai câu hỏi khác nhau:
 
 - `LivenessState` (`CORRECT` hoặc `BROKEN`) trả lời: "bên trong ứng dụng còn ổn không, hay đã hỏng tới mức phải khởi động lại?"
@@ -1244,7 +1280,7 @@ Hai giá trị này đổi khi có ai đó phát `AvailabilityChangeEvent`. Boot
 | Đang `refresh()`, runner chưa chạy | (chưa có) | (chưa có) |
 | `ApplicationStartedEvent` (sau refresh) | `CORRECT` | |
 | Runner chạy xong, `ApplicationReadyEvent` | | `ACCEPTING_TRAFFIC` |
-| Bắt đầu shutdown (`ServletWebServerApplicationContext.doClose`) | | `REFUSING_TRAFFIC` |
+| Bắt đầu shutdown (bước đầu tiên khi đóng context, mục 9) | | `REFUSING_TRAFFIC` |
 | Ứng dụng tự phát hiện vấn đề | `AvailabilityChangeEvent.publish(ctx, LivenessState.BROKEN)` | `AvailabilityChangeEvent.publish(ctx, ReadinessState.REFUSING_TRAFFIC)` |
 
 Dòng cuối cho thấy code của bạn cũng có thể tự phát event, ví dụ báo `BROKEN` khi phát hiện ứng dụng hỏng không tự hồi phục được (sự cố 3 ở 8.4).
@@ -1254,9 +1290,13 @@ Dòng cuối cho thấy code của bạn cũng có thể tự phát event, ví d
 - Group `liveness`, ở `/actuator/health/liveness`, chỉ gồm `livenessState`.
 - Group `readiness`, ở `/actuator/health/readiness`, chỉ gồm `readinessState`.
 
-Bạn có thể thấy điều này trong source của `AvailabilityProbesHealthEndpointGroups`, dòng `getOrCreateProbeGroup(addAdditionalPaths, LIVENESS, "/livez", "livenessState")`: group liveness được tạo với đúng một thành phần. Điểm mấu chốt cho bài toán 8.1: hai group này **không** gồm `db` hay indicator tự viết như `exchangeConnection`.
+Điểm mấu chốt cho bài toán 8.1: hai group này **không** gồm `db` hay indicator tự viết như `exchangeConnection`.
 
-**Khi nào hai group này tồn tại?** Chúng không phải lúc nào cũng có; một điều kiện quyết định việc đó (trích `AvailabilityProbesAutoConfiguration.ProbesCondition`, rút gọn):
+> 📎 **Để tra mã nguồn (không cần thuộc):** hai group được tạo trong `AvailabilityProbesHealthEndpointGroups`, dòng `getOrCreateProbeGroup(addAdditionalPaths, LIVENESS, "/livez", "livenessState")`: group liveness được tạo với đúng một thành phần.
+
+**Khi nào hai group này tồn tại?** Chúng không phải lúc nào cũng có. Boot quyết định theo thứ tự ưu tiên: nếu bạn đặt property `management.endpoint.health.probes.enabled` thì giá trị đó quyết định luôn. Nếu không đặt, Boot kiểm tra xem có đang chạy trên Kubernetes không; có thì tự bật. Các trường hợp còn lại thì tắt. Boot nhận ra Kubernetes nhờ các biến môi trường `KUBERNETES_SERVICE_HOST` và `KUBERNETES_SERVICE_PORT` mà Kubernetes tự đặt cho mọi pod. Vì vậy chạy ở máy local bạn sẽ không thấy hai endpoint này, trừ khi đặt `management.endpoint.health.probes.enabled=true`.
+
+**Nếu muốn nhìn trong mã nguồn** (trích `AvailabilityProbesAutoConfiguration.ProbesCondition`, rút gọn; phần để đối chiếu, không cần nhớ):
 
 ```java
 ConditionOutcome outcome = onProperty(environment, message, "management.endpoint.health.probes.enabled");
@@ -1268,8 +1308,6 @@ if (CloudPlatform.getActive(environment) == CloudPlatform.KUBERNETES) {
 ...
 return ConditionOutcome.noMatch(message.because("not running on a supported cloud platform"));
 ```
-
-Đọc theo thứ tự ưu tiên: nếu bạn đặt property `management.endpoint.health.probes.enabled` thì giá trị đó quyết định luôn. Nếu không đặt, Boot kiểm tra xem có đang chạy trên Kubernetes không; có thì tự bật. Các trường hợp còn lại thì tắt. Boot nhận ra Kubernetes nhờ các biến môi trường `KUBERNETES_SERVICE_HOST` và `KUBERNETES_SERVICE_PORT` mà Kubernetes tự đặt cho mọi pod. Vì vậy chạy ở máy local bạn sẽ không thấy hai endpoint này, trừ khi đặt `management.endpoint.health.probes.enabled=true`.
 
 Thêm một tùy chọn hữu ích: `management.endpoint.health.probes.add-additional-paths=true` mở thêm `/livez` và `/readyz` trên **port chính** của ứng dụng. Nó có ích khi Actuator chạy ở port riêng, vì probe nên kiểm tra chính port đang phục vụ traffic.
 
@@ -1363,6 +1401,8 @@ Mỗi lần rolling update `order-service` (12 pod), monitoring ghi nhận 30 đ
 
 "Graceful shutdown" (tắt êm) nghĩa là khi được yêu cầu tắt, ứng dụng ngừng nhận việc mới nhưng làm cho xong những request đang dở, rồi mới thoát. Phần này đi qua cấu hình, trình tự Spring tắt từng thứ, và cuối cùng là lý do vì sao chỉ bật graceful vẫn chưa đủ trên Kubernetes.
 
+**Cần nhớ:** `server.shutdown=graceful`, `spring.lifecycle.timeout-per-shutdown-phase`, SIGTERM (tắt êm) khác SIGKILL (giết ngay), `preStop` và `terminationGracePeriodSeconds`, bẫy PID 1 trong Docker.
+
 **Cấu hình.** Từ Boot 3.4, graceful đã là mặc định; trong `ServerProperties` của 3.5.16 có dòng `private Shutdown shutdown = Shutdown.GRACEFUL;`. Viết tường minh thì như sau:
 
 ```yaml
@@ -1377,7 +1417,17 @@ spring:
 
 `timeout-per-shutdown-phase` là thời gian tối đa Spring chờ cho **mỗi nhóm** thành phần dừng lại (khái niệm "phase" giải thích ngay dưới). Hết thời gian mà request chưa xong thì bị cắt.
 
-**Chuỗi sự kiện khi nhận SIGTERM.** SIGTERM là tín hiệu hệ điều hành gửi để yêu cầu process tắt (Kubernetes gửi nó khi xóa pod). Khi nhận SIGTERM, JVM chạy các **shutdown hook**, tức những đoạn code đã đăng ký trước để chạy lúc JVM tắt. Boot đăng ký một hook như vậy (`SpringApplicationShutdownHook`), và hook này gọi `context.close()`. Với ứng dụng web, việc đóng context bắt đầu ở method sau (trích `ServletWebServerApplicationContext.doClose`, Boot 3.5.16, nguyên văn):
+**Chuỗi sự kiện khi nhận SIGTERM.** SIGTERM là tín hiệu hệ điều hành gửi để yêu cầu process tắt (Kubernetes gửi nó khi xóa pod). Khi nhận SIGTERM, JVM chạy các **shutdown hook**, tức những đoạn code đã đăng ký trước để chạy lúc JVM tắt. Boot đăng ký một hook như vậy, và hook này gọi `context.close()`. Với ứng dụng web, việc đóng context đi qua ba bước, theo thứ tự có chủ đích:
+
+1. **Chuyển readiness sang `REFUSING_TRAFFIC`**, trước cả khi dừng bất cứ thứ gì, để báo ra ngoài rằng đừng gửi request mới nữa.
+2. **Dừng các thành phần có vòng đời theo phase.** Những bean có vòng đời start/stop (cài `SmartLifecycle`, như web server, Kafka consumer, scheduler) được gán một số **phase**. Lúc khởi động, phase thấp start trước; lúc tắt thì ngược lại, phase cao dừng trước. Nhờ vậy thứ phụ thuộc vào thứ khác sẽ dừng trước thứ nó phụ thuộc. Graceful shutdown của web server là một thành phần như vậy, và khi tới lượt nó làm đúng hai việc của "tắt êm":
+   - **Đóng connector**, tức là ngừng nhận kết nối mới. Từ lúc này, kết nối mới tới port bị từ chối.
+   - **Chờ các request đang xử lý chạy xong.** Nếu tất cả xong, log ghi `Graceful shutdown complete`. Nếu bị cắt ngang do hết thời gian, log ghi `Graceful shutdown aborted with one or more requests still active`.
+3. **Hủy bean**: chạy các method `@PreDestroy` và `DisposableBean`, đóng Hikari pool (log `HikariPool-1 - Shutdown initiated...`), đóng Kafka producer. Vì bước này đến **sau** khi request đã xong, request đang chạy không bị mất connection DB giữa chừng. Web server bị hủy hẳn ở cuối cùng.
+
+Trước khi bắt đầu chờ ở bước 2, Boot in dòng `Commencing graceful shutdown. Waiting for active requests to complete`; thấy dòng này trong log là biết graceful shutdown đã bắt đầu. Nếu sau `timeout-per-shutdown-phase` vẫn còn request, Spring thôi chờ phase đó, Tomcat bị dừng và các request còn lại bị cắt.
+
+**Nếu muốn nhìn các bước này trong mã nguồn** (Boot 3.5.16, nguyên văn; phần để đối chiếu, không cần nhớ). Đây là chỗ đóng context của ứng dụng web, với bước 1 ở dòng đầu:
 
 ```java
 protected void doClose() {
@@ -1392,9 +1442,7 @@ protected void doClose() {
 }
 ```
 
-Thứ tự ở đây có chủ đích. Việc đầu tiên, trước cả khi dừng bất cứ thứ gì, là chuyển readiness sang `REFUSING_TRAFFIC`, để báo ra ngoài rằng đừng gửi request mới nữa. Sau đó mới tới phần đóng context của Spring Framework (`super.doClose()`), và web server bị hủy hẳn ở cuối cùng.
-
-**Bên trong `super.doClose()`: dừng các thành phần theo phase.** Những bean có vòng đời start/stop (cài `SmartLifecycle`, như web server, Kafka consumer, scheduler) được gán một số **phase**. Lúc khởi động, phase thấp start trước; lúc tắt thì ngược lại, phase cao dừng trước. Nhờ vậy thứ phụ thuộc vào thứ khác sẽ dừng trước thứ nó phụ thuộc. Graceful shutdown của web server nằm trong bean `WebServerGracefulShutdownLifecycle`, có phase `SmartLifecycle.DEFAULT_PHASE - 1024`, và khi tới lượt nó gọi phần tắt êm của Tomcat (trích `org.springframework.boot.web.embedded.tomcat.GracefulShutdown`, nguyên văn):
+Còn đây là phần tắt êm của Tomcat, chạy khi tới lượt ở bước 2:
 
 ```java
 private void doShutdown(GracefulShutdownCallback callback, CountDownLatch shutdownUnderway) {
@@ -1418,14 +1466,7 @@ private void doShutdown(GracefulShutdownCallback callback, CountDownLatch shutdo
 }
 ```
 
-Method này làm đúng hai việc của "tắt êm":
-
-1. **Đóng connector**, tức là ngừng nhận kết nối mới. Từ lúc này, kết nối mới tới port bị từ chối.
-2. **Chờ các request đang xử lý chạy xong** (`awaitInactiveOrAborted`). Nếu tất cả xong, log ghi `Graceful shutdown complete`. Nếu bị cắt ngang do hết thời gian, log ghi `Graceful shutdown aborted with one or more requests still active`.
-
-Trước khi vào method này, Boot in dòng `Commencing graceful shutdown. Waiting for active requests to complete`; thấy dòng này trong log là biết graceful shutdown đã bắt đầu. Nếu sau `timeout-per-shutdown-phase` vẫn còn request, Spring thôi chờ phase đó, Tomcat bị dừng và các request còn lại bị cắt.
-
-Bước cuối cùng là **hủy bean**: chạy các method `@PreDestroy` và `DisposableBean`, đóng Hikari pool (log `HikariPool-1 - Shutdown initiated...`), đóng Kafka producer. Vì bước này đến **sau** khi request đã xong, request đang chạy không bị mất connection DB giữa chừng.
+> 📎 **Để tra mã nguồn (không cần thuộc):** shutdown hook của Boot là `SpringApplicationShutdownHook`; đoạn đầu là `ServletWebServerApplicationContext.doClose`; thành phần graceful của web server là bean `WebServerGracefulShutdownLifecycle` (phase `SmartLifecycle.DEFAULT_PHASE - 1024`); đoạn thứ hai là `org.springframework.boot.web.embedded.tomcat.GracefulShutdown.doShutdown`, bước chờ là `awaitInactiveOrAborted`.
 
 **Cuộc đua trên Kubernetes.** Tới đây có vẻ đã đủ: ngừng nhận mới, làm xong việc cũ. Nhưng trên Kubernetes còn một vấn đề nằm ngoài ứng dụng. Khi Kubernetes quyết định xóa một pod, hai việc xảy ra **song song**, không chờ nhau:
 
@@ -1512,7 +1553,7 @@ Một biến thể của sự cố này: task `@Async` hoặc task trong một `
 
 - **Bản 30 giây.** "Graceful shutdown, mặc định từ Boot 3.4, khi nhận SIGTERM sẽ chuyển readiness sang `REFUSING_TRAFFIC`, Tomcat đóng connector để ngừng nhận kết nối mới, chờ request đang chạy tối đa `timeout-per-shutdown-phase` (30 s), rồi hủy bean và đóng pool. Trên Kubernetes tôi thêm `preStop sleep` vài giây vì việc gỡ pod khỏi load balancer chạy song song với SIGTERM, và đặt `terminationGracePeriodSeconds` lớn hơn preStop cộng timeout."
 
-- **Bản 2 phút.** "Lỗi 502 khi deploy thường do hai nguyên nhân. Thứ nhất là cuộc đua: Kubernetes gửi SIGTERM và gỡ pod khỏi EndpointSlice cùng lúc, nhưng kube-proxy và Ingress cần vài giây để cập nhật; nếu pod đóng connector ngay, request trong mấy giây đó bị từ chối. `preStop sleep 10` cho pod tiếp tục phục vụ trong lúc load balancer cập nhật, sau đó SIGTERM mới tới. Thứ hai là ứng dụng không tắt có trật tự: tôi bật `server.shutdown=graceful`, khi đó `doClose` phát readiness `REFUSING`, `WebServerGracefulShutdownLifecycle` đóng connector và chờ request đang chạy tới timeout, log 'Graceful shutdown complete' hoặc 'aborted', rồi `@PreDestroy` và đóng Hikari. `terminationGracePeriodSeconds` phải lớn hơn preStop cộng timeout, nếu không SIGKILL cắt ngang. Một bẫy hay gặp là Dockerfile dùng shell form khiến `sh` là PID 1 và nuốt SIGTERM, JVM không bao giờ biết mình bị tắt. Cuối cùng, graceful không thay được idempotency: OOM kill hay mất node vẫn cắt request, nên nghiệp vụ quan trọng cần idempotency key và một transaction trọn vẹn."
+- **Bản 2 phút.** "Lỗi 502 khi deploy thường do hai nguyên nhân. Thứ nhất là cuộc đua: Kubernetes gửi SIGTERM và gỡ pod khỏi EndpointSlice cùng lúc, nhưng kube-proxy và Ingress cần vài giây để cập nhật; nếu pod đóng connector ngay, request trong mấy giây đó bị từ chối. `preStop sleep 10` cho pod tiếp tục phục vụ trong lúc load balancer cập nhật, sau đó SIGTERM mới tới. Thứ hai là ứng dụng không tắt có trật tự: tôi bật `server.shutdown=graceful`, khi đó việc đóng context trước hết chuyển readiness sang `REFUSING`, rồi thành phần graceful của web server đóng connector và chờ request đang chạy tới timeout, log 'Graceful shutdown complete' hoặc 'aborted', rồi `@PreDestroy` và đóng Hikari. `terminationGracePeriodSeconds` phải lớn hơn preStop cộng timeout, nếu không SIGKILL cắt ngang. Một bẫy hay gặp là Dockerfile dùng shell form khiến `sh` là PID 1 và nuốt SIGTERM, JVM không bao giờ biết mình bị tắt. Cuối cùng, graceful không thay được idempotency: OOM kill hay mất node vẫn cắt request, nên nghiệp vụ quan trọng cần idempotency key và một transaction trọn vẹn."
 
 📖 Bản full: [11.2. Graceful shutdown](../05-spring-boot/01-spring-boot-auto-config.md#112-graceful-shutdown)
 
@@ -1554,7 +1595,9 @@ MDC là một map gắn với thread (dựa trên **ThreadLocal**), dùng để 
 Vì mỗi tổ hợp giá trị tag là một time series riêng mà Prometheus phải lưu; một triệu user nghĩa là một triệu series cho mỗi metric. Đừng dùng `userId`, `orderId` hay URL thô làm tag. Hãy dùng tag có ít giá trị (loại khách hàng, sàn, URI template `/orders/{id}`), và để chi tiết của từng sự kiện cho log và trace. Có thể chặn từ gốc bằng `MeterFilter`, ví dụ `maximumAllowableTags`.
 
 **9. `spring.jpa.open-in-view` là gì, vì sao nên tắt?**
-Mặc định nó là `true`. Khi đó Boot đăng ký `OpenEntityManagerInViewInterceptor`, giữ `EntityManager` mở suốt cả request, để lazy loading vẫn chạy được ngay cả lúc controller serialize object ra JSON. Boot in cảnh báo khi khởi động nếu bạn không đặt rõ giá trị. Có hai hệ quả xấu: query bị chạy ngầm ở ngoài tầng service, dễ sinh lỗi N+1; và connection DB có thể bị giữ lâu hơn cần thiết, góp phần làm cạn pool (sự cố 2 mục 7). Với REST API, nên đặt `false` và lấy đủ dữ liệu ngay trong service, bằng fetch join, entity graph hoặc DTO projection.
+Mặc định nó là `true`. Khi đó Boot đăng ký một interceptor giữ `EntityManager` mở suốt cả request, để lazy loading vẫn chạy được ngay cả lúc controller serialize object ra JSON. Boot in cảnh báo khi khởi động nếu bạn không đặt rõ giá trị. Có hai hệ quả xấu: query bị chạy ngầm ở ngoài tầng service, dễ sinh lỗi N+1; và connection DB có thể bị giữ lâu hơn cần thiết, góp phần làm cạn pool (sự cố 2 mục 7). Với REST API, nên đặt `false` và lấy đủ dữ liệu ngay trong service, bằng fetch join, entity graph hoặc DTO projection.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** interceptor đó là `OpenEntityManagerInViewInterceptor`.
 
 **10. Lazy initialization và các cách làm khởi động nhanh hơn?**
 Luôn đo trước, bằng `BufferingApplicationStartup` và `/actuator/startup`. Sau đó có các hướng, từ dễ tới khó:
@@ -1570,7 +1613,7 @@ Trên Kubernetes, đừng quên CPU limit: đặt thấp quá thì khởi độn
 Không. Với `List`, nguồn ưu tiên cao hơn **thay toàn bộ** list: file prod khai báo `symbols: [VNM]` thì list chỉ còn đúng một phần tử, không cộng thêm vào list trong file chung. Với `Map` thì ngược lại, các key từ nhiều nguồn được **gộp**, key nào trùng thì nguồn ưu tiên cao thắng. Đây là chỗ hay gây bất ngờ khi tách cấu hình theo profile.
 
 **12. `@SpringBootTest` và test slice (`@WebMvcTest`, `@DataJpaTest`) liên quan gì tới auto-config?**
-`@SpringBootTest` dựng toàn bộ ứng dụng với mọi auto-config. Test slice thì chỉ dựng "một lát" của ứng dụng. Nó dùng `@ImportAutoConfiguration` để chỉ bật một tập auto-config liên quan; ví dụ `@WebMvcTest` có MVC, Jackson, validation nhưng không có DataSource. Nó cũng dùng một `TypeExcludeFilter` để component scan chỉ lấy controller, advice, converter. Nhờ vậy test nhanh hơn và cô lập hơn; bean nằm ngoài lát đó phải được mock bằng `@MockitoBean`.
+`@SpringBootTest` dựng toàn bộ ứng dụng với mọi auto-config. Test slice thì chỉ dựng "một lát" của ứng dụng. Nó dùng `@ImportAutoConfiguration` để chỉ bật một tập auto-config liên quan; ví dụ `@WebMvcTest` có MVC, Jackson, validation nhưng không có DataSource. Nó cũng dùng một filter loại trừ để component scan chỉ lấy controller, advice, converter (filter này nằm sẵn trong `@ComponentScan` của `@SpringBootApplication`, xem đoạn mã ở bước 0 mục 1). Nhờ vậy test nhanh hơn và cô lập hơn; bean nằm ngoài lát đó phải được mock bằng `@MockitoBean`.
 
 **13. Hai bean trùng tên thì sao?**
 Boot mặc định đặt `spring.main.allow-bean-definition-overriding=false`, khác với Spring Framework thuần vốn cho phép. Vì vậy hai bean definition cùng tên làm ứng dụng không khởi động, với `BeanDefinitionOverrideException`, và FailureAnalyzer gợi ý đổi tên hoặc bật overriding. Đây là chủ đích: ngày trước, việc bean sau âm thầm ghi đè bean trước từng gây ra những lỗi rất khó tìm. Theo cùng tinh thần, từ Boot 2.6, vòng phụ thuộc giữa các bean (circular reference) cũng bị cấm mặc định (`spring.main.allow-circular-references=false`).
@@ -1584,8 +1627,8 @@ Khi cần thêm hoặc sửa nguồn cấu hình **trước** khi context đư�
 
 Hãy tự trả lời thành tiếng từng câu, rồi mở mục tương ứng để đối chiếu.
 
-1. Vì sao tự khai báo `DataSource` thì Boot không tạo thêm? Kể đúng thứ tự xử lý trong `ConfigurationClassParser`. → [1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
-2. `AutoConfigurationImportSelector.getAutoConfigurationEntry` làm những bước gì? → [1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+1. Vì sao tự khai báo `DataSource` thì Boot không tạo thêm? Kể đúng thứ tự Spring xử lý cấu hình của bạn và auto-config, và vai trò của `DeferredImportSelector`. → [1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+2. Từ file `.imports` tới danh sách auto-config cuối cùng, Boot lọc qua những bước nào? Vì sao có bước lọc bằng metadata mà không nạp class? → [1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 3. Vì sao `@ConditionalOnMissingBean` trong cấu hình của app có thể tạo hai bean? Bạn đã thấy ví dụ nào? → [1.4](#14-khi-chạy-thật-production-lỗi-hay-gặp-triệu-chứng-cách-phát-hiện-cách-sửa)
 4. Vì sao kiểu trả về của method `@Bean` phải khai báo cụ thể? → [1.3](#13-vì-sao-thiết-kế-như-vậy--trade-off)
 5. Nâng Boot 3, thư viện nội bộ mất bean mà không có lỗi: vì sao, phát hiện bằng report thế nào? → [1.4](#14-khi-chạy-thật-production-lỗi-hay-gặp-triệu-chứng-cách-phát-hiện-cách-sửa)

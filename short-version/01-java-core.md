@@ -30,7 +30,7 @@
 - **Tầng hiểu cơ chế**: bạn giải thích được hashCode được "trộn" ra sao, vị trí lưu được tính thế nào, chuyện gì xảy ra khi hai key đụng nhau, khi map phải nới rộng, khi một ngăn chứa quá nhiều phần tử.
 - **Tầng từng gặp sự cố**: bạn kể được những lỗi thật như key bị sửa làm entry "biến mất", HashMap dùng chung giữa nhiều thread, hay `computeIfAbsent` gọi lồng vào chính nó.
 
-Một câu trả lời ở mức senior cần đi được tới mã nguồn của method `putVal` (nơi HashMap thật sự thêm phần tử) và giải thích được vì sao kích thước mảng bên trong luôn là lũy thừa của 2.
+Một câu trả lời ở mức senior cần đi được tới mã nguồn của method thật sự thêm phần tử vào HashMap, và giải thích được vì sao kích thước mảng bên trong luôn là lũy thừa của 2.
 
 ### 1.1. Bài toán cụ thể
 
@@ -63,14 +63,16 @@ Vậy tại sao `equals` viết đúng mà `contains` vẫn trả `false`? Câu 
 
 Ta sẽ đi theo đúng đường mà một lời gọi `put` đi qua: trộn hashCode, chọn ngăn, tìm key trong ngăn, rồi nới rộng khi map đầy. Hiểu đường đi này thì câu hỏi "vì sao thiếu `hashCode` thì `contains` sai" sẽ tự có lời giải.
 
-**HashMap bên trong là một mảng các "ngăn chứa".** Mảng này tên là `table`, mỗi ô của nó gọi là một **bucket** (ngăn chứa). Mỗi cặp key/value bạn `put` vào được bọc trong một object `Node`, và node này ghi lại bốn thứ: hash của key, key, value, và tham chiếu `next` tới node kế tiếp trong cùng ngăn.
+**Cần nhớ:** `hashCode` và `equals`, bucket (ngăn), collision, load factor 0.75, resize, treeify (đổi ngăn thành cây).
+
+**HashMap bên trong là một mảng các "ngăn chứa".** Mỗi ô của mảng gọi là một **bucket** (ngăn chứa). Mỗi cặp key/value bạn `put` vào được bọc trong một object nhỏ gọi là **node**, và node này ghi lại bốn thứ: hash của key, key, value, và tham chiếu tới node kế tiếp trong cùng ngăn.
 
 ```java
 // Hình dạng của một Node (rút gọn từ java.util.HashMap.Node)
 class Node<K,V> { final int hash; final K key; V value; Node<K,V> next; }
 ```
 
-Chuyện hai key khác nhau rơi vào cùng một ngăn là bình thường và có tên là **collision** (va chạm). Khi đó các node trong ngăn được xâu thành một danh sách liên kết qua `next`. Nếu danh sách trong một ngăn quá dài, HashMap đổi nó thành cây đỏ đen (các node đổi thành `TreeNode`) để tìm nhanh hơn.
+Chuyện hai key khác nhau rơi vào cùng một ngăn là bình thường và có tên là **collision** (va chạm). Khi đó các node trong ngăn được xâu thành một danh sách liên kết. Nếu danh sách trong một ngăn quá dài, HashMap đổi nó thành cây đỏ đen (các node đổi thành node dạng cây) để tìm nhanh hơn.
 
 Có vài con số bạn nên thuộc vì interviewer hay hỏi:
 
@@ -79,6 +81,8 @@ Có vài con số bạn nên thuộc vì interviewer hay hỏi:
 - Một ngăn đổi thành cây khi danh sách dài hơn **8** node, nhưng chỉ khi map đã có ít nhất **64** ngăn. Cây co lại còn **6** node thì quay về danh sách.
 
 Một chi tiết nhỏ: `new HashMap<>()` chưa cấp mảng nào. Mảng chỉ được tạo ở lần `put` đầu tiên, giống cách ArrayList làm (mục 3.2).
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** mảng ngăn là field `table`; node là class `HashMap.Node` (field `hash`, `key`, `value`, `next`), node dạng cây là `TreeNode`; các hằng số: `DEFAULT_INITIAL_CAPACITY` (16), `DEFAULT_LOAD_FACTOR` (0.75), `TREEIFY_THRESHOLD` (8), `MIN_TREEIFY_CAPACITY` (64), `UNTREEIFY_THRESHOLD` (6).
 
 **Bước 1: trộn hashCode.** Trước khi dùng hashCode của key để chọn ngăn, HashMap "trộn" nó một chút. Đây là toàn bộ mã của bước này:
 
@@ -103,7 +107,18 @@ Cả hai số 65536 và 131072 đều có 4 bit thấp bằng 0. Không trộn t
 
 **Bước 2: chọn ngăn.** HashMap tính vị trí ngăn bằng công thức `index = (n - 1) & hash`, trong đó `n` là số ngăn. Vì `n` luôn là lũy thừa của 2, số `n - 1` có dạng toàn bit 1 ở phần thấp (ví dụ `15 = 0b1111`). AND với một số như vậy nghĩa là "chỉ giữ lại 4 bit thấp của hash", và kết quả đúng bằng `hash % 16` với hash không âm. Khác biệt là phép AND rẻ hơn phép chia rất nhiều.
 
-**Bước 3: tìm key trong ngăn và thêm vào.** Toàn bộ logic này nằm trong method `putVal`. Đoạn mã dưới là nguyên văn (chỉ bỏ Javadoc), các nhãn (a) đến (i) ở cuối dòng đánh dấu từng nhánh để tiện theo dõi:
+**Bước 3: tìm key trong ngăn và thêm vào.** Đây là phần lõi của `put`. Đi theo từng nhánh, các nhãn (a) đến (i) sẽ khớp với comment trong mã nguồn bên dưới:
+
+- **(a)**: lần `put` đầu tiên, mảng chưa có, nên HashMap cấp mảng 16 ngăn (dùng chung method resize).
+- **(b)**: ngăn được chọn đang trống, chỉ cần đặt node mới vào là xong.
+- **(c), (d), (e), (g)**: ngăn đã có node. HashMap so key mới với node đầu (c); nếu ngăn là cây thì giao cho cây xử lý (d); nếu là danh sách thì đi dọc danh sách, gặp key trùng thì dừng (g), đi hết mà không gặp thì nối node mới vào **cuối** danh sách (e).
+- **(f)**: vừa nối xong mà danh sách đã dài hơn 8 thì thử đổi ngăn này thành cây.
+- **(h)**: tìm thấy key đã có, chỉ ghi đè value rồi trả về value cũ. Chú ý nhánh này `return` sớm, nên không tăng `modCount` (bộ đếm số lần thay đổi cấu trúc, dùng ở mục 4).
+- **(i)**: thêm mới thành công thì tăng `size`, và nếu vượt ngưỡng thì nới rộng mảng.
+
+Điều kiện nhận diện "cùng key" xuất hiện hai lần: *hash bằng nhau*, **và** *cùng reference hoặc `equals` đúng*. Thứ tự các phép so sánh được chọn có chủ ý. So hai số `int` trước vì gần như miễn phí, và loại được hầu hết các key khác. Tiếp theo so reference bằng `==`, cũng rất rẻ. Chỉ khi hai phép đó chưa quyết định được, HashMap mới gọi `equals`, vốn có thể đắt (ví dụ so hai chuỗi dài từng ký tự).
+
+**Nếu muốn nhìn các nhánh này trong mã nguồn:** đoạn dưới là nguyên văn (chỉ bỏ Javadoc). Đây là phần để đối chiếu, không cần nhớ tên biến; chỉ cần dò theo các nhãn (a)–(i):
 
 ```java
 // java.util.HashMap.putVal
@@ -150,35 +165,39 @@ final V putVal(int hash, K key, V value, boolean onlyIfAbsent, boolean evict) {
 }
 ```
 
-Đọc đoạn mã này theo các nhánh chính:
-
-- **(a)**: lần `put` đầu tiên, mảng chưa có, nên gọi `resize()` để cấp mảng 16 ngăn.
-- **(b)**: ngăn được chọn đang trống, chỉ cần đặt node mới vào là xong.
-- **(c), (d), (e), (g)**: ngăn đã có node. HashMap so key mới với node đầu (c); nếu ngăn là cây thì giao cho cây xử lý (d); nếu là danh sách thì đi dọc danh sách, gặp key trùng thì dừng (g), đi hết mà không gặp thì nối node mới vào **cuối** danh sách (e).
-- **(f)**: vừa nối xong mà danh sách đã dài hơn 8 thì thử đổi ngăn này thành cây.
-- **(h)**: tìm thấy key đã có, chỉ ghi đè value rồi trả về value cũ. Chú ý nhánh này `return` sớm, nên không tăng `modCount` (bộ đếm số lần thay đổi cấu trúc, dùng ở mục 4).
-- **(i)**: thêm mới thành công thì tăng `size`, và nếu vượt ngưỡng thì nới rộng mảng.
-
-Điều kiện nhận diện "cùng key" xuất hiện hai lần trong mã: `p.hash == hash && (k == key || key.equals(k))`. Thứ tự các phép so sánh được chọn có chủ ý. So hai số `int` trước vì gần như miễn phí, và loại được hầu hết các key khác. Tiếp theo so reference bằng `==`, cũng rất rẻ. Chỉ khi hai phép đó chưa quyết định được, HashMap mới gọi `equals`, vốn có thể đắt (ví dụ so hai chuỗi dài từng ký tự).
+> 📎 **Để tra mã nguồn (không cần thuộc):** method thêm phần tử là `putVal` (gọi từ `put`, `putIfAbsent`...); điều kiện "cùng key" là `p.hash == hash && (k == key || key.equals(k))`; nhánh (d) là `TreeNode.putTreeVal`, nhánh (f) là `treeifyBin`, ngưỡng là `threshold`.
 
 **Thử theo dõi một ví dụ cụ thể.** Ta thực hiện ba lời gọi `put("Aa", 1)`, `put("BB", 2)`, `put("Aa", 99)` trên một `new HashMap<>()`. Hai chuỗi "Aa" và "BB" được chọn vì chúng nổi tiếng có cùng hashCode. Công thức hashCode của String (xem mục 2.2) cho `"Aa"` là `65*31 + 97 = 2112` và cho `"BB"` là `66*31 + 66 = 2112`.
 
 | Bước | Trạng thái | Giải thích |
 |---|---|---|
-| `new HashMap<>()` | `table = null`, `threshold = 0`, `size = 0` | Chưa cấp mảng nào. |
+| `new HashMap<>()` | chưa có mảng, ngưỡng = 0, `size = 0` | Chưa cấp mảng nào. |
 | `put("Aa",1)`: hash | `2112 ^ (2112 >>> 16) = 2112 ^ 0 = 2112` | 2112 nhỏ hơn 65536 nên 16 bit cao bằng 0, trộn không đổi gì. |
-| `put("Aa",1)`: (a) | `resize()` → `table` 16 ô, `threshold = 12` | Lần đầu nên cấp mảng mặc định, ngưỡng là 16 × 0.75. |
+| `put("Aa",1)`: (a) | cấp mảng 16 ngăn, ngưỡng = 12 | Lần đầu nên cấp mảng mặc định, ngưỡng là 16 × 0.75. |
 | `put("Aa",1)`: index | `15 & 2112 = 0` | 2112 = `1000 0100 0000`, 4 bit thấp đều 0. |
-| `put("Aa",1)`: (b) | `table[0] = Node(Aa,1)`, `modCount = 1`, `size = 1` | Bucket trống, tạo node mới. |
+| `put("Aa",1)`: (b) | ngăn 0 = [Aa=1], `modCount = 1`, `size = 1` | Bucket trống, tạo node mới. |
 | `put("BB",2)`: index | hash 2112, index 0 | Cùng bucket với "Aa": collision. |
-| `put("BB",2)`: (c) | `p.hash == 2112` đúng, nhưng `"Aa".equals("BB")` sai | Hash bằng nhau chưa đủ, phải qua `equals`. |
-| `put("BB",2)`: (e) | `table[0] = Aa → BB`, `modCount = 2`, `size = 2` | `binCount = 0 < 7` nên chưa treeify. |
-| `put("Aa",99)`: (c) | Gặp ngay node đầu khớp, `e = Node(Aa)` | Hash bằng và `equals` đúng. |
+| `put("BB",2)`: (c) | hash của node đầu là 2112, khớp; nhưng `"Aa".equals("BB")` sai | Hash bằng nhau chưa đủ, phải qua `equals`. |
+| `put("BB",2)`: (e) | ngăn 0 = Aa → BB, `modCount = 2`, `size = 2` | Danh sách mới có 2 node, còn xa ngưỡng 8, nên chưa đổi thành cây. |
+| `put("Aa",99)`: (c) | Gặp ngay node đầu khớp (node "Aa") | Hash bằng và `equals` đúng. |
 | `put("Aa",99)`: (h) | value đổi thành 99, trả về `1`; `modCount` vẫn là 2 | Ghi đè value không phải thay đổi cấu trúc, nên không tăng `modCount` (liên quan mục 4). |
 
 **Giờ quay lại `OrderKey` thiếu `hashCode()`.** Khi class không override `hashCode`, nó dùng bản mặc định của `Object`, trả về **identity hash**: một con số gắn với từng object cụ thể (thường do JVM sinh ngẫu nhiên), không liên quan gì tới nội dung. Hai object `new OrderKey("ACC-1","C-100")` có nội dung giống hệt nhau nhưng identity hash khác nhau, nên gần như chắc chắn rơi vào hai ngăn khác nhau. `contains` đi tới ngăn của object thứ hai, thấy ngăn trống hoặc chỉ toàn node có hash khác, rồi kết luận "không có". Trong suốt quá trình đó, **`equals` của bạn không hề được gọi**. Vì thế contract mới bắt buộc: *hai object equals nhau thì hashCode phải bằng nhau*.
 
-**Bước 4: nới rộng mảng (resize).** Khi số phần tử vượt ngưỡng (`threshold`, bằng capacity × 0.75), `resize()` tạo một mảng mới gấp đôi rồi chia lại các node vào mảng mới. Câu hỏi là: mỗi node đi về ngăn nào trong mảng mới? Đoạn mã dưới là phần chia lại một ngăn dạng danh sách (nguyên văn, đã bỏ phần khởi tạo):
+**Bước 4: nới rộng mảng (resize).** Khi số phần tử vượt ngưỡng (bằng capacity × 0.75), HashMap tạo một mảng mới gấp đôi rồi chia lại các node vào mảng mới. Câu hỏi là: mỗi node đi về ngăn nào trong mảng mới?
+
+HashMap không tính lại index từ đầu. Với mỗi ngăn cũ `j`, nó chia các node thành hai danh sách: danh sách "lo" ở lại ngăn `j`, và danh sách "hi" chuyển sang ngăn `j + capacity cũ`. Việc chia chỉ dựa vào **một bit** của hash: AND hash với capacity cũ, ra 0 thì vào "lo", khác 0 thì vào "hi".
+
+Vì sao chỉ cần một bit? Khi capacity tăng từ 16 lên 32, công thức chọn ngăn đổi từ "giữ 4 bit thấp" thành "giữ 5 bit thấp". Bốn bit cũ không đổi, nên index mới chỉ khác index cũ ở **bit thứ năm** (bit có giá trị 16, chính là capacity cũ). Bit đó bằng 0 thì node ở lại ngăn cũ, bằng 1 thì node sang ngăn cũ cộng 16.
+
+Ví dụ với hai key `Integer` là 5 và 21 trong map 16 ngăn. Cả hai đang ở ngăn 5, vì `21 & 15 = 5`. Khi nới lên 32 ngăn:
+
+- Key 5: `5 & 16 = 0`, nên ở lại ngăn 5.
+- Key 21: `21 & 16 = 16`, nên sang ngăn `5 + 16 = 21`. Kiểm tra lại bằng công thức đầy đủ: `21 & 31 = 21`, khớp.
+
+Mỗi danh sách "lo" và "hi" giữ nguyên thứ tự tương đối của các node như trong danh sách cũ. Chi tiết này nghe nhỏ nhưng chính là thứ giúp Java 8 tránh lỗi vòng lặp vô hạn của Java 7 (xem mục 1.3).
+
+**Nếu muốn nhìn bước chia này trong mã nguồn:** đây là phần chia lại một ngăn dạng danh sách (nguyên văn, đã bỏ phần khởi tạo), để đối chiếu, không cần nhớ:
 
 ```java
 // java.util.HashMap.resize (rút gọn: chỉ phần chia lại một bucket dạng list)
@@ -191,21 +210,10 @@ do {
     else                         { /* nối e vào list "hi" */ }
 } while ((e = next) != null);
 if (loTail != null) { loTail.next = null; newTab[j] = loHead; }
-if (hiTail != null) { hiTail.next = null; newTab[j + oldCap] = hiHead; }
+if (hiTail != null) { hiTail.next = null; newTab[j + oldCap] = hiHead; }   // "hi" sang ngăn j + capacity cũ
 ```
 
-Đoạn mã chia các node của ngăn cũ `j` thành hai danh sách: "lo" (ở lại ngăn `j`) và "hi" (chuyển sang ngăn `j + oldCap`). Nó quyết định chỉ bằng một phép kiểm tra `e.hash & oldCap`, không tính lại index từ đầu.
-
-Vì sao chỉ cần một bit? Khi capacity tăng từ 16 lên 32, công thức chọn ngăn đổi từ "giữ 4 bit thấp" thành "giữ 5 bit thấp". Bốn bit cũ không đổi, nên index mới chỉ khác index cũ ở **bit thứ năm** (bit có giá trị 16, chính là `oldCap`). Bit đó bằng 0 thì node ở lại ngăn cũ, bằng 1 thì node sang ngăn cũ cộng 16.
-
-Ví dụ với hai key `Integer` là 5 và 21 trong map 16 ngăn. Cả hai đang ở ngăn 5, vì `21 & 15 = 5`. Khi nới lên 32 ngăn:
-
-- Key 5: `5 & 16 = 0`, nên ở lại ngăn 5.
-- Key 21: `21 & 16 = 16`, nên sang ngăn `5 + 16 = 21`. Kiểm tra lại bằng công thức đầy đủ: `21 & 31 = 21`, khớp.
-
-Mỗi danh sách "lo" và "hi" giữ nguyên thứ tự tương đối của các node như trong danh sách cũ. Chi tiết này nghe nhỏ nhưng chính là thứ giúp Java 8 tránh lỗi vòng lặp vô hạn của Java 7 (xem mục 1.3).
-
-**Bước 5: đổi ngăn thành cây (treeify).** Bạn có thể nghĩ cứ danh sách dài hơn 8 là thành cây. Thực tế method `treeifyBin` có một nhánh kiểm tra trước, rất dễ bị bỏ qua:
+**Bước 5: đổi ngăn thành cây (treeify).** Bạn có thể nghĩ cứ danh sách dài hơn 8 là thành cây. Thực tế method đổi ngăn thành cây có một nhánh kiểm tra trước, rất dễ bị bỏ qua:
 
 ```java
 // java.util.HashMap.treeifyBin (đoạn đầu, nguyên văn)
@@ -220,20 +228,30 @@ Nghĩa là khi map còn ít hơn 64 ngăn, HashMap **nới rộng mảng thay v�
 
 | Số key va chạm | `new HashMap<>()` | `new HashMap<>(64)` |
 |---|---|---|
-| 1–8 | cap 16, bucket là `Node` (list) | cap 64, `Node` |
-| 9 | cap **32** (treeifyBin gọi resize), vẫn `Node` | cap 64, **`TreeNode`** |
-| 10 | cap **64** (resize lần nữa), vẫn `Node` | `TreeNode` |
-| 11 | cap 64, **`TreeNode`** | `TreeNode` |
+| 1–8 | cap 16, bucket là danh sách | cap 64, danh sách |
+| 9 | cap **32** (nới mảng thay vì dựng cây), vẫn danh sách | cap 64, **cây** |
+| 10 | cap **64** (nới lần nữa), vẫn danh sách | cây |
+| 11 | cap 64, **cây** | cây |
 
-Đọc bảng theo cột trái: với map mặc định, key thứ 9 đáng lẽ gây treeify, nhưng map mới có 16 ngăn nên `treeifyBin` chỉ nới lên 32. Key thứ 10 lại nới lên 64. Đến key thứ 11, map đã đủ 64 ngăn, lúc này ngăn mới thật sự thành cây. Cột phải cho thấy nếu map đã 64 ngăn ngay từ đầu thì key thứ 9 đã đổi ngăn thành cây.
+Đọc bảng theo cột trái: với map mặc định, key thứ 9 đáng lẽ gây treeify, nhưng map mới có 16 ngăn nên HashMap chỉ nới lên 32. Key thứ 10 lại nới lên 64. Đến key thứ 11, map đã đủ 64 ngăn, lúc này ngăn mới thật sự thành cây. Cột phải cho thấy nếu map đã 64 ngăn ngay từ đầu thì key thứ 9 đã đổi ngăn thành cây.
 
-Còn "ngưỡng 8" chính xác là gì? Trong `putVal`, điều kiện `binCount >= TREEIFY_THRESHOLD - 1` (tức `binCount >= 7`) đúng khi danh sách đã có 8 node và đang nối node thứ 9. Vậy "ngưỡng 8" nghĩa là *danh sách dài hơn 8 node*. Chiều ngược lại, khi resize tách cây ra và một nửa còn từ 6 node trở xuống thì nó quay về danh sách. Khoảng cách giữa 6 và 8 là vùng đệm, để một ngăn dao động quanh ngưỡng không bị đổi qua đổi lại liên tục.
+Còn "ngưỡng 8" chính xác là gì? Điều kiện ở nhánh (f) của bước 3 đúng khi danh sách đã có 8 node và đang nối node thứ 9. Vậy "ngưỡng 8" nghĩa là *danh sách dài hơn 8 node*. Chiều ngược lại, khi resize tách cây ra và một nửa còn từ 6 node trở xuống thì nó quay về danh sách. Khoảng cách giữa 6 và 8 là vùng đệm, để một ngăn dao động quanh ngưỡng không bị đổi qua đổi lại liên tục.
 
 **Cây sắp xếp node theo gì?** Cây đỏ đen cần biết node nào "nhỏ hơn" để rẽ trái hay phải. Nó so hash trước. Khi hash bằng nhau (đúng là trường hợp đang va chạm), nó dùng `compareTo` nếu key implement `Comparable` với cùng kiểu. Nếu key không `Comparable`, cây vẫn dựng được nhờ dùng `System.identityHashCode` làm trọng tài khi chèn. Nhưng **lúc tìm** thì trọng tài đó vô dụng, vì key bạn đưa vào để tìm là một object khác, có identity hash khác. Cây không biết nên rẽ bên nào, nên phải tìm cả hai nhánh. Demo trong repo đo được: với 5.000 key cùng hashCode, tra hết 5.000 key mất khoảng 40 ms khi key không `Comparable`, so với 2 ms khi key `Comparable`.
 
+> 📎 **Để tra mã nguồn (không cần thuộc):** chia lại khi nới mảng nằm trong `resize` (biến `loHead`/`hiHead`, phép `e.hash & oldCap`); đổi ngăn thành cây là `treeifyBin`, kiểm tra `MIN_TREEIFY_CAPACITY`; điều kiện ngưỡng 8 là `binCount >= TREEIFY_THRESHOLD - 1` trong `putVal`; cây quay về danh sách ở `untreeify` khi còn ≤ `UNTREEIFY_THRESHOLD`; trọng tài khi key không `Comparable` là `tieBreakOrder`.
+
 > 💡 Hình dung đời thường: HashMap như dãy tủ gửi đồ ở siêu thị. `hashCode` là số tủ, `equals` là mở tủ ra xem có đúng túi của mình không. Quên `hashCode` là nhớ nhầm số tủ: bạn mở tủ khác, thấy không có túi, kết luận "mất đồ" dù túi vẫn nằm ở tủ đúng.
 
-**So sánh ngắn với ConcurrentHashMap (Java 8+).** Interviewer gần như chắc chắn hỏi tiếp "thế còn đa luồng?". ConcurrentHashMap dùng cùng cấu trúc mảng ngăn như HashMap, cái khác là cách nó khóa khi ghi. Đoạn `putVal` rút gọn dưới đây cho thấy nó xử lý từng tình huống thế nào:
+**So sánh ngắn với ConcurrentHashMap (Java 8+).** Interviewer gần như chắc chắn hỏi tiếp "thế còn đa luồng?". ConcurrentHashMap dùng cùng cấu trúc mảng ngăn như HashMap, cái khác là cách nó khóa khi ghi. Khi `put`, nó chạy một vòng lặp và xử lý theo từng tình huống của ngăn được chọn:
+
+- **Ngăn đang trống**: chèn bằng **CAS** (compare-and-swap). Đây là một lệnh CPU nguyên tử với ý nghĩa "nếu ô này vẫn là null thì đặt node mới vào, nếu không thì báo thất bại". Không cần khóa. Nếu thread khác vừa chen vào trước, CAS thất bại và vòng lặp chạy lại.
+- **Ngăn đang được chuyển do resize** (node đầu mang một dấu đặc biệt nghĩa là "ngăn này đã chuyển đi"): thread này không đứng chờ mà **phụ** chuyển dữ liệu sang mảng mới, xong rồi mới thử lại.
+- **Ngăn đã có node**: khóa bằng `synchronized` trên **node đầu của chính ngăn đó**. Vì mỗi ngăn có khóa riêng, hai thread ghi vào hai ngăn khác nhau không chặn nhau.
+
+Ngoài `put`, có thêm vài điểm đáng nhớ. `get` hoàn toàn không khóa, vì các field cần đọc được khai báo `volatile` nên thread đọc luôn thấy giá trị mới nhất. Bộ đếm `size` không phải một biến duy nhất mà là nhiều ô đếm phân tán (cùng ý tưởng với `LongAdder`), để các thread không tranh nhau tăng một biến. Java 7 làm khác hẳn: chia map thành 16 **segment**, mỗi segment có một lock riêng, nên tối đa chỉ 16 thread ghi song song.
+
+**Nếu muốn nhìn ba tình huống này trong mã nguồn:** đoạn rút gọn dưới đây để đối chiếu, không cần nhớ tên method:
 
 ```java
 // java.util.concurrent.ConcurrentHashMap.putVal (rút gọn)
@@ -249,18 +267,12 @@ for (Node<K,V>[] tab = table;;) {
     else if ((fh = f.hash) == MOVED)
         tab = helpTransfer(tab, f);  // đang resize: thread này phụ chuyển dữ liệu
     else {
-        synchronized (f) { /* duyệt list/cây của bucket i như HashMap */ }
+        synchronized (f) { /* duyệt list/cây của bucket i như HashMap */ }   // ngăn có node: khóa node đầu
     }
 }
 ```
 
-Đọc vòng lặp theo từng tình huống:
-
-- **Ngăn đang trống**: chèn bằng **CAS** (compare-and-swap). Đây là một lệnh CPU nguyên tử với ý nghĩa "nếu ô này vẫn là null thì đặt node mới vào, nếu không thì báo thất bại". Không cần khóa. Nếu thread khác vừa chen vào trước, CAS thất bại và vòng lặp chạy lại.
-- **Ngăn đang được chuyển do resize** (node đầu mang dấu `MOVED`): thread này không đứng chờ mà **phụ** chuyển dữ liệu sang mảng mới, xong rồi mới thử lại.
-- **Ngăn đã có node**: khóa bằng `synchronized` trên **node đầu của chính ngăn đó**. Vì mỗi ngăn có khóa riêng, hai thread ghi vào hai ngăn khác nhau không chặn nhau.
-
-Ngoài `put`, có thêm vài điểm đáng nhớ. `get` hoàn toàn không khóa, vì các field cần đọc được khai báo `volatile` nên thread đọc luôn thấy giá trị mới nhất. Bộ đếm `size` không phải một biến duy nhất mà là nhiều ô đếm phân tán (cùng ý tưởng với `LongAdder`), để các thread không tranh nhau tăng một biến. Java 7 làm khác hẳn: chia map thành 16 **segment**, mỗi segment có một lock riêng, nên tối đa chỉ 16 thread ghi song song.
+> 📎 **Để tra mã nguồn (không cần thuộc):** trộn hash là `spread`; cấp mảng lần đầu là `initTable`; đọc/CAS một ô là `tabAt`/`casTabAt`; dấu "đã chuyển" là hằng `MOVED` (node `ForwardingNode`); phụ resize là `helpTransfer` → `transfer`; các ô đếm phân tán là `CounterCell` (cộng dồn trong `addCount`).
 
 ### 1.3. Vì sao thiết kế như vậy — trade-off
 
@@ -270,7 +282,7 @@ Phần trên mô tả HashMap làm gì. Phần này trả lời câu interviewer
 
 **Vì sao load factor là 0.75?** Đây là điểm cân bằng giữa bộ nhớ và độ dài danh sách trong mỗi ngăn. Load factor cao (1.0) tiết kiệm mảng nhưng danh sách dài hơn, tra cứu chậm hơn. Load factor thấp (0.5) cho danh sách ngắn nhưng phí một nửa mảng và resize sớm. Javadoc của HashMap còn đưa ra một phép tính: với hash phân bố ngẫu nhiên và load factor 0.75, xác suất một ngăn có tới 8 node chỉ khoảng 0,00000006 (sáu phần trăm triệu). Nói cách khác, với hash bình thường thì cây đỏ đen gần như không bao giờ xuất hiện.
 
-**Vậy cần cây đỏ đen để làm gì?** Để chống **hash flooding**, một kiểu tấn công từ chối dịch vụ. Kẻ tấn công gửi một request có hàng nghìn tham số HTTP với tên được chọn sao cho trùng hash. Các tổ hợp của "Aa" và "BB" là ví dụ: "AaAa", "AaBB", "BBAa", "BBBB" đều có hashCode 2031744. Server parse tham số vào một HashMap, mọi tham số dồn vào một ngăn, mỗi lần `put` phải đi hết danh sách (O(n)), và xử lý cả request mất O(n²). Vài request như vậy là đủ treo CPU. Năm 2011 lỗi này ảnh hưởng thật tới nhiều web framework. Cây đỏ đen đưa trường hợp xấu nhất về O(log n). Cái giá là một `TreeNode` to khoảng gấp đôi `Node`, nên JDK chỉ dùng cây khi thật sự cần.
+**Vậy cần cây đỏ đen để làm gì?** Để chống **hash flooding**, một kiểu tấn công từ chối dịch vụ. Kẻ tấn công gửi một request có hàng nghìn tham số HTTP với tên được chọn sao cho trùng hash. Các tổ hợp của "Aa" và "BB" là ví dụ: "AaAa", "AaBB", "BBAa", "BBBB" đều có hashCode 2031744. Server parse tham số vào một HashMap, mọi tham số dồn vào một ngăn, mỗi lần `put` phải đi hết danh sách (O(n)), và xử lý cả request mất O(n²). Vài request như vậy là đủ treo CPU. Năm 2011 lỗi này ảnh hưởng thật tới nhiều web framework. Cây đỏ đen đưa trường hợp xấu nhất về O(log n). Cái giá là một node dạng cây to khoảng gấp đôi node thường, nên JDK chỉ dùng cây khi thật sự cần.
 
 **Vì sao Java 8 nối node vào cuối danh sách, trong khi Java 7 chèn vào đầu?** Java 7 chèn vào đầu, và khi resize thì thứ tự trong danh sách bị đảo ngược. Nếu hai thread cùng resize một lúc, sự đảo ngược đó có thể tạo ra **vòng tròn**: node A trỏ tới B, B lại trỏ ngược về A. Sau đó bất kỳ lời gọi `get` nào rơi vào ngăn đó sẽ đi vòng mãi, CPU 100%. Java 8 nối vào cuối và giữ nguyên thứ tự khi chia lại, nên không còn tạo vòng tròn. Nhưng đừng hiểu nhầm là HashMap Java 8 đã an toàn đa luồng. Nó **vẫn không thread-safe**: hai thread cùng ghi vào một ô có thể làm mất dữ liệu, `size` có thể sai, và thread này có thể không thấy thay đổi của thread kia vì không có gì đảm bảo visibility (khả năng nhìn thấy ghi của thread khác).
 
@@ -292,13 +304,13 @@ m.containsKey(List.of("x"));          // false: đúng bucket cũ nhưng equals 
 m.size();                             // 1: entry vẫn nằm đó, "mồ côi"
 ```
 
-Nhớ lại cấu trúc `Node`: field `hash` là `final`, được tính một lần lúc `put` và không bao giờ cập nhật. Sau khi key bị sửa, entry vẫn nằm ở ngăn cũ với hash cũ. Tìm bằng key đã sửa thì đi nhầm ngăn mới. Tìm bằng một key có nội dung cũ thì đúng ngăn, nhưng `equals` so với key đã bị sửa nên sai. Không còn cách nào chạm tới entry đó, nó thành "mồ côi" và không bao giờ được dọn.
+Nhớ lại cấu trúc node: hash lưu trong node là `final`, được tính một lần lúc `put` và không bao giờ cập nhật. Sau khi key bị sửa, entry vẫn nằm ở ngăn cũ với hash cũ. Tìm bằng key đã sửa thì đi nhầm ngăn mới. Tìm bằng một key có nội dung cũ thì đúng ngăn, nhưng `equals` so với key đã bị sửa nên sai. Không còn cách nào chạm tới entry đó, nó thành "mồ côi" và không bao giờ được dọn.
 
 Để chẩn đoán, bạn lấy heap dump bằng `jcmd <pid> GC.heap_dump file.hprof`, mở bằng Eclipse MAT, rồi tìm map có số entry lớn bất thường với nhiều key trùng nội dung. Cách sửa gốc là chỉ dùng key bất biến: `String`, `Integer`, enum, hoặc `record` có các thành phần bất biến. Nếu bắt buộc phải dùng object có thể sửa, hãy `remove` nó khỏi map trước khi sửa và `put` lại sau khi sửa.
 
 **Sự cố 2: một HashMap dùng chung cho nhiều thread.** Tình huống điển hình: một `@Service` của Spring (mặc định là singleton, mọi request dùng chung một instance) giữ field `private final Map<String, Rate> cache = new HashMap<>()`, và nhiều request cùng ghi vào. Triệu chứng tùy phiên bản Java:
 
-- Java 8 trở lên: thỉnh thoảng mất entry, `size()` sai, hiếm hơn là `ClassCastException` liên quan tới `TreeNode` khi hai thread cùng đổi một ngăn thành cây.
+- Java 8 trở lên: thỉnh thoảng mất entry, `size()` sai, hiếm hơn là `ClassCastException` (node thường không ép được sang node dạng cây) khi hai thread cùng đổi một ngăn thành cây.
 - Java 7: một thread xử lý request bị treo vĩnh viễn với CPU 100% (vòng tròn trong danh sách, đã nói ở mục 1.3).
 
 Để chẩn đoán trường hợp treo, lấy thread dump (danh sách mọi thread và stack của chúng) bằng `jcmd <pid> Thread.print` hoặc `jstack`, vài lần cách nhau vài giây. Nếu một thread lần nào cũng ở trạng thái `RUNNABLE` trong `HashMap.get` hoặc `HashMap.put`, đó là dấu hiệu rõ ràng. Cách sửa là đổi sang `ConcurrentHashMap`. Nhưng chỉ đổi class thì chưa đủ: đoạn `if (!map.containsKey(k)) map.put(k, v)` vẫn sai, vì giữa lúc kiểm tra và lúc ghi, thread khác có thể chen vào (lỗi kiểu **check-then-act**). Hãy dùng các thao tác nguyên tử có sẵn như `computeIfAbsent` hoặc `merge`.
@@ -324,7 +336,7 @@ Cách an toàn là so sánh theo một business key bất biến (ví dụ `orde
 
 **Hỏi: Viết `public boolean equals(OrderKey o)` có vấn đề gì?** Đáp: Method đó nhận `OrderKey`, trong khi `Object.equals` nhận `Object`. Hai chữ ký khác nhau nên đây là **overload** (thêm một method mới cùng tên), không phải override. HashMap gọi `key.equals(Object)`, nên luôn rơi vào bản của `Object`, vốn chỉ so reference. Method của bạn không bao giờ chạy. Cách phòng là luôn gắn `@Override`: compiler sẽ báo lỗi ngay vì không có method nào để override.
 
-**Hỏi: Vì sao hàm `hash()` phải XOR với `h >>> 16`?** Đáp: Vì việc chọn ngăn chỉ dùng vài bit thấp của hash, với map 16 ngăn là 4 bit. Nếu không trộn, những key chỉ khác nhau ở bit cao, như 65536 và 131072, sẽ dồn vào cùng một ngăn. Một phép dịch và một phép XOR là cách rẻ nhất để bit cao cũng góp phần vào việc chọn ngăn. JDK không trộn kỹ hơn vì đã có cây đỏ đen làm lưới an toàn khi va chạm nhiều.
+**Hỏi: Vì sao HashMap phải XOR hashCode với `h >>> 16`?** Đáp: Vì việc chọn ngăn chỉ dùng vài bit thấp của hash, với map 16 ngăn là 4 bit. Nếu không trộn, những key chỉ khác nhau ở bit cao, như 65536 và 131072, sẽ dồn vào cùng một ngăn. Một phép dịch và một phép XOR là cách rẻ nhất để bit cao cũng góp phần vào việc chọn ngăn. JDK không trộn kỹ hơn vì đã có cây đỏ đen làm lưới an toàn khi va chạm nhiều.
 
 **Hỏi: `new HashMap<>(1000)` rồi bỏ vào 1000 phần tử thì có resize không?** Đáp: Có. Số 1000 là capacity ban đầu, được làm tròn lên lũy thừa của 2 gần nhất là 1024. Ngưỡng resize là 1024 × 0,75 = 768, nên phần tử thứ 769 sẽ làm map nới lên 2048. Muốn chứa N phần tử mà không resize, capacity phải ít nhất là N / 0,75. Từ Java 19, `HashMap.newHashMap(1000)` tính sẵn việc này cho bạn.
 
@@ -385,23 +397,31 @@ Cả hai lỗi đều xuất phát từ hai đặc điểm của String trong Ja
 
 Ta sẽ xem ba thứ theo thứ tự: một object String chứa gì, String pool là gì và compiler dùng nó ra sao, và cuối cùng là chuyện gì thật sự xảy ra khi bạn nối chuỗi.
 
-**Một String bên trong chứa gì?** Từ Java 9, `java.lang.String` có bốn field đáng chú ý:
+**Cần nhớ:** immutable, String pool, `intern()`, compile-time constant, compact strings, `StringBuilder`.
 
-- `private final byte[] value`: nội dung chuỗi, lưu dạng mảng byte.
-- `private final byte coder`: cho biết cách mã hóa mảng trên. Nếu mọi ký tự đều thuộc bảng Latin-1 (chữ Latin cơ bản, số, dấu câu) thì mỗi ký tự chiếm 1 byte; nếu có ký tự khác (như tiếng Việt có dấu) thì mỗi ký tự chiếm 2 byte theo UTF-16.
-- `private int hash` và `private boolean hashIsZero`: nơi cất hashCode đã tính, để không phải tính lại.
+**Một String bên trong chứa gì?** Từ Java 9, một object String giữ bốn thứ đáng chú ý:
+
+- **Nội dung chuỗi**, lưu dạng một mảng `byte[]` private, khai báo `final`.
+- **Một cờ cho biết cách mã hóa** mảng trên. Nếu mọi ký tự đều thuộc bảng Latin-1 (chữ Latin cơ bản, số, dấu câu) thì mỗi ký tự chiếm 1 byte; nếu có ký tự khác (như tiếng Việt có dấu) thì mỗi ký tự chiếm 2 byte theo UTF-16.
+- **Một ô cache hashCode**, cùng một cờ phụ ghi nhớ "đã tính rồi và kết quả là 0", để không phải tính lại.
 
 Việc dùng 1 byte cho mỗi ký tự khi có thể gọi là **compact strings** (JEP 254, Java 9). Vì phần lớn chuỗi trong ứng dụng là ASCII (id, mã, JSON key), thay đổi này giảm gần một nửa bộ nhớ dành cho chuỗi so với Java 8, vốn luôn dùng `char[]` 2 byte mỗi ký tự.
 
-Điều làm String bất biến không phải từ khóa `final` trên field (nó chỉ cấm gán lại mảng khác, không cấm sửa phần tử trong mảng). Điều thật sự quan trọng là mảng `value` không bao giờ lộ ra ngoài và không có method nào ghi vào nó. Class `String` cũng là `final`, nên không ai viết được class con để phá vỡ cam kết đó.
+Điều làm String bất biến không phải từ khóa `final` trên field (nó chỉ cấm gán lại mảng khác, không cấm sửa phần tử trong mảng). Điều thật sự quan trọng là mảng nội dung không bao giờ lộ ra ngoài và không có method nào ghi vào nó. Class `String` cũng là `final`, nên không ai viết được class con để phá vỡ cam kết đó.
 
-**Nội dung không đổi thì hashCode cũng không đổi**, nên String chỉ tính hashCode một lần rồi giữ lại. Đây là mã thật:
+**Nội dung không đổi thì hashCode cũng không đổi**, nên String chỉ tính hashCode một lần rồi giữ lại. Luồng chạy rất đơn giản. Lần gọi đầu, ô cache đang là 0, nên String tính hash từ mảng byte rồi cất vào ô cache. Những lần sau, ô cache đã khác 0, String trả luôn mà không tính gì. Công thức tính là `s[0]*31^(n-1) + s[1]*31^(n-2) + ... + s[n-1]`, ví dụ `"Aa"` cho `65*31 + 97 = 2112`.
+
+Vậy cờ phụ "kết quả là 0" để làm gì? Có những chuỗi mà hash tính ra đúng bằng 0. Trước Java 13, với những chuỗi này, ô cache bằng 0 mãi mãi và mỗi lần gọi lại phải tính lại từ đầu. Cờ phụ ghi nhớ "đã tính rồi, kết quả là 0" để tránh việc đó.
+
+Bạn có thể thắc mắc: hai thread cùng gọi `hashCode()` lần đầu thì sao, không có khóa nào cả? Comment trong mã nguồn gọi đây là một **data race lành tính**. Hai thread có thể cùng tính và cùng ghi, nhưng vì dữ liệu đầu vào bất biến nên kết quả luôn giống nhau. Ghi đè một giá trị bằng chính giá trị đó thì không hại gì, nên không cần khóa.
+
+**Nếu muốn nhìn luồng này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // java.lang.String.hashCode (nguyên văn, bỏ comment)
 public int hashCode() {
-    int h = hash;
-    if (h == 0 && !hashIsZero) {
+    int h = hash;                          // ô cache
+    if (h == 0 && !hashIsZero) {           // chưa tính lần nào
         h = isLatin1() ? StringLatin1.hashCode(value)
                        : StringUTF16.hashCode(value);
         if (h == 0) {
@@ -414,13 +434,9 @@ public int hashCode() {
 }
 ```
 
-Đọc đoạn mã theo luồng chạy. Lần gọi đầu, `hash` đang là 0, nên method tính hash từ mảng byte rồi cất vào field `hash`. Những lần sau, `hash` đã khác 0, method trả luôn mà không tính gì. Công thức tính là `s[0]*31^(n-1) + s[1]*31^(n-2) + ... + s[n-1]`, ví dụ `"Aa"` cho `65*31 + 97 = 2112`.
+> 📎 **Để tra mã nguồn (không cần thuộc):** bốn field của `java.lang.String` là `value` (mảng byte), `coder` (LATIN1 = 0 / UTF16 = 1), `hash`, `hashIsZero`; hàm băm thật nằm ở `StringLatin1.hashCode` / `StringUTF16.hashCode`.
 
-Vậy `hashIsZero` để làm gì? Có những chuỗi mà hash tính ra đúng bằng 0. Trước Java 13, với những chuỗi này, `hash == 0` mãi mãi và mỗi lần gọi lại phải tính lại từ đầu. Field `hashIsZero` ghi nhớ "đã tính rồi, kết quả là 0" để tránh việc đó.
-
-Bạn có thể thắc mắc: hai thread cùng gọi `hashCode()` lần đầu thì sao, không có khóa nào cả? Comment trong mã nguồn gọi đây là một **data race lành tính**. Hai thread có thể cùng tính và cùng ghi, nhưng vì dữ liệu đầu vào bất biến nên kết quả luôn giống nhau. Ghi đè một giá trị bằng chính giá trị đó thì không hại gì, nên không cần khóa.
-
-**String pool là gì, và compiler dùng nó thế nào?** **String pool** (trong JVM gọi là StringTable) là một bảng băm giữ *mỗi nội dung chuỗi đúng một object dùng chung*. Mọi literal `"hello"` trong chương trình đều trỏ tới cùng một object trong pool. Từ Java 7, các object này nằm trên heap thường; trước đó chúng nằm trong vùng PermGen có kích thước cố định, nên intern nhiều chuỗi dễ gây `OutOfMemoryError: PermGen space`.
+**String pool là gì, và compiler dùng nó thế nào?** **String pool** là một bảng băm giữ *mỗi nội dung chuỗi đúng một object dùng chung*. Mọi literal `"hello"` trong chương trình đều trỏ tới cùng một object trong pool. Từ Java 7, các object này nằm trên heap thường; trước đó chúng nằm trong vùng PermGen có kích thước cố định, nên intern nhiều chuỗi dễ gây `OutOfMemoryError: PermGen space`.
 
 Để biết dòng code nào lấy chuỗi từ pool và dòng nào tạo object mới, cách chắc chắn nhất là xem bytecode mà compiler sinh ra. Đoạn dưới đã chạy `javap -c` thật, comment ở cuối mỗi dòng là bytecode tương ứng:
 
@@ -447,7 +463,7 @@ Có ba lệnh bytecode cần biết để đọc đoạn trên. `ldc` ("load con
 
 Dòng đáng chú ý nhất là `fp + "lo"`. Chỉ một chữ `final` quyết định kết quả: thử bỏ `final` ở `fp`, dòng `d` sẽ chuyển từ `ldc` sang `invokedynamic`, và `a == d` đổi từ true thành false. Đây chính là thí nghiệm trong `StringPoolDemo`. Bài học rút ra là `==` trên String phụ thuộc vào những chi tiết biên dịch rất mong manh, nên đừng bao giờ dựa vào nó.
 
-**Chuyện gì xảy ra khi bạn nối chuỗi?** Từ Java 9 (JEP 280), một biểu thức như `a + b + c` được biên dịch thành **một** lệnh `invokedynamic` gọi tới `StringConcatFactory.makeConcatWithConstants`. Lần đầu chạy, JVM sinh ra một đoạn mã nối tối ưu cho đúng kiểu biểu thức này: tính trước tổng độ dài, cấp mảng kết quả một lần, rồi chép các phần vào. Vì vậy nối chuỗi bằng `+` trên **một dòng** là hoàn toàn ổn, không cần đổi sang StringBuilder.
+**Chuyện gì xảy ra khi bạn nối chuỗi?** Từ Java 9 (JEP 280), một biểu thức như `a + b + c` được biên dịch thành **một** lệnh `invokedynamic` gọi tới một "nhà máy nối chuỗi" trong JDK. Lần đầu chạy, JVM sinh ra một đoạn mã nối tối ưu cho đúng kiểu biểu thức này: tính trước tổng độ dài, cấp mảng kết quả một lần, rồi chép các phần vào. Vì vậy nối chuỗi bằng `+` trên **một dòng** là hoàn toàn ổn, không cần đổi sang StringBuilder.
 
 Vấn đề chỉ xuất hiện trong vòng lặp. Mỗi vòng `csv += line` là một phép nối độc lập: nó tạo một String mới, chép toàn bộ nội dung `csv` cũ sang, rồi thêm dòng mới. `csv` càng dài thì mỗi vòng càng phải chép nhiều. Với mỗi dòng dài L ký tự:
 
@@ -470,6 +486,8 @@ Số liệu đo trên máy này (JDK 26, không dùng JMH nên chỉ để thấ
 Để ý cột `+=`: n tăng 5 lần mà thời gian tăng khoảng 19 lần, đúng dáng của một thuật toán bậc hai.
 
 Còn `StringBuffer`? Đó là phiên bản có từ Java 1.0 của StringBuilder, với mọi method đều `synchronized`. Gần như không có lý do dùng nó. Một chuỗi đang được xây dựng hiếm khi có nhiều thread cùng ghi vào, và nếu có thì thứ tự các đoạn append từ các thread khác nhau cũng chẳng có nghĩa gì.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** bảng pool trong HotSpot tên là `StringTable` (cũng là tên trong `-XX:StringTableSize`, `jcmd <pid> VM.stringtable`); "nhà máy nối chuỗi" là `java.lang.invoke.StringConcatFactory.makeConcatWithConstants`; mảng đệm của StringBuilder nằm ở lớp cha `AbstractStringBuilder` (field `value`, cấp lại trong `newCapacity`).
 
 ### 2.3. Vì sao thiết kế như vậy — trade-off
 
@@ -504,7 +522,7 @@ Một biến thể hay gặp nằm trong câu log: `log.debug("Order: " + order)
 
 **Hỏi: `String s = "a" + "b" + "c";` tạo mấy object lúc runtime?** Đáp: Phép nối không tạo object nào cả. Cả biểu thức chỉ gồm hằng số, nên nó là compile-time constant: compiler tự gộp thành literal `"abc"` và sinh đúng một lệnh `ldc`. Chỉ khi trong biểu thức có một biến không phải hằng thì mới có lệnh `invokedynamic` nối chuỗi lúc runtime.
 
-**Hỏi: String pool nằm ở đâu? Có bị GC dọn không?** Đáp: Từ Java 7, các object chuỗi trong pool nằm trên heap thường, còn bảng tra cứu (StringTable) là một cấu trúc native bên trong JVM. Chuỗi đã intern mà không còn ai tham chiếu tới thì vẫn được GC dọn như object bình thường. Bạn có thể chỉnh số ô của bảng bằng `-XX:StringTableSize`, và xem thống kê bằng `jcmd <pid> VM.stringtable`.
+**Hỏi: String pool nằm ở đâu? Có bị GC dọn không?** Đáp: Từ Java 7, các object chuỗi trong pool nằm trên heap thường, còn bảng tra cứu là một cấu trúc native bên trong JVM. Chuỗi đã intern mà không còn ai tham chiếu tới thì vẫn được GC dọn như object bình thường. Bạn có thể chỉnh số ô của bảng bằng `-XX:StringTableSize`, và xem thống kê bằng `jcmd <pid> VM.stringtable`.
 
 **Hỏi: Vì sao `switch` trên String hoạt động được, có nhanh không?** Đáp: Compiler biến nó thành hai bước. Bước một là `switch` trên `hashCode()` của chuỗi, để nhảy nhanh tới nhánh có khả năng đúng. Bước hai là gọi `equals` trong nhánh đó, để loại trường hợp hai chuỗi khác nhau nhưng trùng hash, như "Aa" và "BB". Vì hashCode của String đã được cache, cách này khá nhanh.
 
@@ -520,9 +538,9 @@ Một biến thể hay gặp nằm trong câu log: `log.debug("Order: " + order)
 
 *Tính bất biến mang lại bốn lợi ích. Pool chia sẻ được an toàn. Bảo mật tốt hơn, vì đường dẫn file hay tên class không thể bị đổi sau khi đã kiểm tra. Thread-safe mà không cần khóa. Và hashCode được cache, điều rất quan trọng vì String là loại key phổ biến nhất của HashMap.*
 
-*Ở mức bytecode, mỗi literal là một lệnh `ldc` lấy object chuẩn từ pool. `new String("hello")` vẫn chạy `ldc` rồi tạo thêm một object nữa, nên tối đa là hai object. Nếu nối với một biến `final` khởi tạo bằng hằng, compiler gộp luôn lúc biên dịch; còn nối với biến thường thì là `invokedynamic`, tạo chuỗi mới lúc chạy. Vì vậy `==` chỉ tình cờ đúng với literal. Tôi luôn so sánh bằng equals, hoặc tốt hơn là đổi các giá trị trạng thái thành enum.*
+*Ở mức bytecode, mỗi literal được nạp bằng một lệnh lấy object chuẩn từ pool (lệnh `ldc`, nói thêm được thì là điểm cộng). `new String("hello")` vẫn nạp literal đó rồi tạo thêm một object nữa, nên tối đa là hai object. Nếu nối với một biến `final` khởi tạo bằng hằng, compiler gộp luôn lúc biên dịch; còn nối với biến thường thì là `invokedynamic`, tạo chuỗi mới lúc chạy. Vì vậy `==` chỉ tình cờ đúng với literal. Tôi luôn so sánh bằng equals, hoặc tốt hơn là đổi các giá trị trạng thái thành enum.*
 
-*Về nối chuỗi, từ Java 9 dấu cộng trên một dòng đã được tối ưu qua StringConcatFactory nên cứ dùng thoải mái. Nhưng trong vòng lặp thì mỗi vòng chép lại toàn bộ chuỗi cũ; tôi từng đo 50 nghìn lần nối mất khoảng 300 ms, so với dưới 1 ms khi dùng StringBuilder. Cái giá của bất biến là sinh nhiều rác, nên với dữ liệu lớn tôi để ý chuỗi trùng lặp trên heap, và xử lý bằng enum hoặc bật string deduplication."*
+*Về nối chuỗi, từ Java 9 dấu cộng trên một dòng đã được tối ưu qua `invokedynamic` nên cứ dùng thoải mái. Nhưng trong vòng lặp thì mỗi vòng chép lại toàn bộ chuỗi cũ; tôi từng đo 50 nghìn lần nối mất khoảng 300 ms, so với dưới 1 ms khi dùng StringBuilder. Cái giá của bất biến là sinh nhiều rác, nên với dữ liệu lớn tôi để ý chuỗi trùng lặp trên heap, và xử lý bằng enum hoặc bật string deduplication."*
 
 ▶ Chạy thử: [`oop/StringPoolDemo.java`](../01-java-core/examples/src/main/java/com/tutorial/javacore/oop/StringPoolDemo.java) — bỏ `final` ở biến `prefix` để thấy `a == d` từ true thành false.
 📖 Bản full: [Phần 4 bản full](../01-java-core/01-oop-va-ngon-ngu-co-ban.md#phần-4-string-string-pool-immutability-stringbuilder)
@@ -552,37 +570,41 @@ Kết quả là màn hình chậm hơn so với dùng ArrayList tới hàng ch�
 
 Để so sánh hai cấu trúc này một cách có cơ sở, trước hết cần biết mỗi cái cất dữ liệu ra sao trong bộ nhớ. Mọi khác biệt về tốc độ đều bắt nguồn từ đó.
 
-**ArrayList bên trong là một mảng bình thường.** Nó chỉ giữ hai thứ: một mảng `Object[]` để chứa phần tử (trong mã nguồn tên là `elementData`), và một biến `size` cho biết đang có bao nhiêu phần tử thật. Hai con số này thường khác nhau. Mảng luôn được cấp **dư** một ít ô trống để lần `add` sau có chỗ đặt vào ngay. Số ô của mảng gọi là **capacity** (sức chứa), còn `size` là số ô đã dùng. Ví dụ một ArrayList có `size = 7` có thể đang nằm trên một mảng 10 ô, trong đó 3 ô cuối còn trống.
+**Cần nhớ:** capacity, amortized O(1), hệ số tăng 1,5 lần, `System.arraycopy`, cache line, `ArrayDeque`.
+
+**ArrayList bên trong là một mảng bình thường.** Nó chỉ giữ hai thứ: một mảng `Object[]` để chứa phần tử, và một biến `size` cho biết đang có bao nhiêu phần tử thật. Hai con số này thường khác nhau. Mảng luôn được cấp **dư** một ít ô trống để lần `add` sau có chỗ đặt vào ngay. Số ô của mảng gọi là **capacity** (sức chứa), còn `size` là số ô đã dùng. Ví dụ một ArrayList có `size = 7` có thể đang nằm trên một mảng 10 ô, trong đó 3 ô cuối còn trống.
 
 Vì là mảng, việc lấy phần tử thứ `i` rất đơn giản: máy tính lấy địa chỉ đầu mảng cộng với `i` nhân kích thước một ô là ra ngay vị trí cần đọc, không phải duyệt gì cả. Đó là lý do `get(i)` của ArrayList là O(1).
 
-**Chuyện gì xảy ra khi mảng đầy?** Mảng trong Java có kích thước cố định, không kéo dài ra được. Nên khi bạn `add` mà mọi ô đã dùng hết, ArrayList phải làm ba việc: cấp một mảng **mới to hơn**, chép toàn bộ phần tử từ mảng cũ sang, rồi bỏ mảng cũ cho GC dọn. Việc này nằm trong method `grow` của JDK:
+**Chuyện gì xảy ra khi mảng đầy?** Mảng trong Java có kích thước cố định, không kéo dài ra được. Nên khi bạn `add` mà mọi ô đã dùng hết, ArrayList phải làm ba việc: cấp một mảng **mới to hơn**, chép toàn bộ phần tử từ mảng cũ sang, rồi bỏ mảng cũ cho GC dọn. Việc "nới mảng" này có hai trường hợp:
+
+- **Lần `add` đầu tiên.** Khi bạn viết `new ArrayList<>()`, JDK chưa cấp mảng nào cả. Nó trỏ tới một mảng rỗng có sẵn, và mọi ArrayList mới tạo đều dùng chung mảng rỗng này. Mục đích là tiết kiệm: trong thực tế có rất nhiều list được tạo ra rồi không bao giờ được thêm gì vào, cấp sẵn 10 ô cho chúng là lãng phí. Chỉ đến lần `add` đầu tiên, JDK mới thấy mảng hiện tại chính là mảng rỗng dùng chung đó và cấp một mảng thật **10 ô**.
+- **Những lần đầy sau đó.** Capacity mới được tính bằng `cũ + (cũ >> 1)`. Phép `>> 1` là dịch phải một bit, tức chia đôi. Vậy mảng mới bằng **1,5 lần** mảng cũ. Rồi `Arrays.copyOf` cấp mảng mới và chép dữ liệu sang.
+
+Nếu bạn `add` liên tục từ một list rỗng, capacity sẽ tăng như sau: 10 → 15 → 22 → 33 → 49 → 73 → 109 → 163 → 244. Mỗi lần nhảy là một lần chép cả mảng.
+
+**Nếu muốn nhìn hai trường hợp này trong mã nguồn** (để đối chiếu, không cần nhớ tên biến):
 
 ```java
 // java.util.ArrayList.grow (mã nguồn JDK, nguyên văn)
 private Object[] grow(int minCapacity) {
     int oldCapacity = elementData.length;
-    if (oldCapacity > 0 || elementData != DEFAULTCAPACITY_EMPTY_ELEMENTDATA) {
+    if (oldCapacity > 0 || elementData != DEFAULTCAPACITY_EMPTY_ELEMENTDATA) {   // những lần đầy sau
         int newCapacity = ArraysSupport.newLength(oldCapacity,
                 minCapacity - oldCapacity, /* minimum growth */
                 oldCapacity >> 1           /* preferred growth */);
         return elementData = Arrays.copyOf(elementData, newCapacity);
-    } else {
+    } else {                                                                      // lần add đầu tiên
         return elementData = new Object[Math.max(DEFAULT_CAPACITY, minCapacity)];
     }
 }
 ```
 
-Đọc đoạn này theo hai nhánh:
-
-- **Nhánh `else` là lần `add` đầu tiên.** Khi bạn viết `new ArrayList<>()`, JDK chưa cấp mảng nào cả. Nó trỏ `elementData` tới một mảng rỗng có sẵn tên là `DEFAULTCAPACITY_EMPTY_ELEMENTDATA`, và mọi ArrayList mới tạo đều dùng chung mảng rỗng này. Mục đích là tiết kiệm: trong thực tế có rất nhiều list được tạo ra rồi không bao giờ được thêm gì vào, cấp sẵn 10 ô cho chúng là lãng phí. Chỉ đến lần `add` đầu tiên, `grow` mới thấy mảng hiện tại chính là mảng rỗng dùng chung đó và cấp một mảng thật 10 ô (`DEFAULT_CAPACITY = 10`).
-- **Nhánh `if` là những lần đầy sau đó.** Capacity mới được tính bằng `oldCapacity + (oldCapacity >> 1)`. Phép `>> 1` là dịch phải một bit, tức chia đôi. Vậy mảng mới bằng **1,5 lần** mảng cũ. Rồi `Arrays.copyOf` cấp mảng mới và chép dữ liệu sang.
-
-Nếu bạn `add` liên tục từ một list rỗng, capacity sẽ tăng như sau: 10 → 15 → 22 → 33 → 49 → 73 → 109 → 163 → 244. Mỗi lần nhảy là một lần chép cả mảng.
+> 📎 **Để tra mã nguồn (không cần thuộc):** mảng chứa phần tử là field `elementData`; mảng rỗng dùng chung là `DEFAULTCAPACITY_EMPTY_ELEMENTDATA`; số 10 là `DEFAULT_CAPACITY`; method nới mảng là `grow` (tính độ dài mới qua `ArraysSupport.newLength`).
 
 **Chép cả mảng nghe đắt, sao vẫn nói `add` là O(1)?** Vì những lần chép đó ngày càng thưa. Mảng 10 ô đầy thì chép 10 phần tử, nhưng sau đó có 5 lần `add` "miễn phí". Mảng 1.000 ô đầy thì chép 1.000 phần tử, nhưng sau đó có 500 lần `add` miễn phí. Cộng hết lại, thêm n phần tử thì tổng số lần chép chỉ cỡ 2n đến 3n. Chia đều cho n lần `add`, mỗi lần tốn trung bình một hằng số. Cách tính "chia đều chi phí cho nhiều lần" này gọi là **amortized O(1)** (O(1) khấu hao). Có những lần `add` riêng lẻ chậm hẳn (lần phải chép), nhưng tính trung bình thì nhanh.
 
-**Xóa ở giữa thì sao?** Mảng không được có "lỗ" ở giữa, nên xóa phần tử ở vị trí `i` thì mọi phần tử phía sau phải dịch sang trái một ô để lấp chỗ trống:
+**Xóa ở giữa thì sao?** Mảng không được có "lỗ" ở giữa, nên xóa phần tử ở vị trí `i` thì mọi phần tử phía sau phải dịch sang trái một ô để lấp chỗ trống, rồi ô cuối được gán `null`. Đoạn mã nguồn dưới chỉ có ba ý đó, comment tiếng Việt đánh dấu từng ý:
 
 ```java
 // java.util.ArrayList.fastRemove (mã nguồn JDK, nguyên văn)
@@ -599,7 +621,7 @@ Về lý thuyết đây là O(n), vì càng nhiều phần tử phía sau thì c
 
 Dòng cuối gán `null` vào ô vừa bỏ trống cũng có lý do. Nếu không xóa, mảng vẫn giữ tham chiếu tới object cũ, và GC sẽ không bao giờ dọn được object đó dù list không còn dùng nó nữa. Đây là một dạng rò bộ nhớ.
 
-**LinkedList thì hoàn toàn khác: không có mảng nào cả.** Mỗi phần tử được bọc trong một object riêng gọi là `Node`. Node chứa ba thứ: giá trị (`item`), tham chiếu tới node phía sau (`next`), và tham chiếu tới node phía trước (`prev`). Bản thân LinkedList chỉ nhớ node đầu (`first`), node cuối (`last`) và số phần tử (`size`). Các node này được tạo ra mỗi lần bạn `add`, nên chúng nằm rải rác ở các chỗ khác nhau trên heap và nối với nhau bằng tham chiếu.
+**LinkedList thì hoàn toàn khác: không có mảng nào cả.** Mỗi phần tử được bọc trong một object riêng gọi là **node**. Node chứa ba thứ: giá trị, tham chiếu tới node phía sau (next), và tham chiếu tới node phía trước (prev). Bản thân LinkedList chỉ nhớ node đầu, node cuối và số phần tử. Các node này được tạo ra mỗi lần bạn `add`, nên chúng nằm rải rác ở các chỗ khác nhau trên heap và nối với nhau bằng tham chiếu.
 
 ```
 first                                                    last
@@ -612,18 +634,20 @@ first                                                    last
   0x1000)          0x8F20)           0x3A40)          0xC110)
 ```
 
-Hệ quả là LinkedList **không có cách nào nhảy thẳng tới phần tử thứ `i`**. Muốn lấy phần tử thứ 3, nó phải bắt đầu từ `first`, đi theo `next` ba lần. JDK có tối ưu một chút: nếu `i` nằm ở nửa sau thì đi lùi từ `last`, nên tối đa chỉ phải đi n/2 bước. Nhưng n/2 vẫn là O(n). Đây chính là lý do vòng lặp `for (i...) list.get(i)` ở mục 3.1 biến thành O(n²): mỗi lần `get` lại đi bộ từ đầu.
+Hệ quả là LinkedList **không có cách nào nhảy thẳng tới phần tử thứ `i`**. Muốn lấy phần tử thứ 3, nó phải bắt đầu từ node đầu, đi theo next ba lần. JDK có tối ưu một chút: nếu `i` nằm ở nửa sau thì đi lùi từ node cuối, nên tối đa chỉ phải đi n/2 bước. Nhưng n/2 vẫn là O(n). Đây chính là lý do vòng lặp `for (i...) list.get(i)` ở mục 3.1 biến thành O(n²): mỗi lần `get` lại đi bộ từ đầu.
 
-Ngược lại, khi bạn **đã đứng sẵn** ở một node (ví dụ đang duyệt bằng iterator), chèn hay xóa ở đó chỉ cần sửa vài tham chiếu `next`/`prev` của hai node bên cạnh. Đây là chỗ duy nhất LinkedList thật sự nhanh. Phần lớn người ta nhớ nhầm "LinkedList chèn O(1)" mà quên mất điều kiện "đã đứng sẵn ở đó".
+Ngược lại, khi bạn **đã đứng sẵn** ở một node (ví dụ đang duyệt bằng iterator), chèn hay xóa ở đó chỉ cần sửa vài tham chiếu next/prev của hai node bên cạnh. Đây là chỗ duy nhất LinkedList thật sự nhanh. Phần lớn người ta nhớ nhầm "LinkedList chèn O(1)" mà quên mất điều kiện "đã đứng sẵn ở đó".
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** xóa ở giữa của ArrayList là `fastRemove`; node của LinkedList là class `LinkedList.Node` (field `item`, `next`, `prev`), list giữ `first`, `last`, `size`; method "đi bộ" tới node thứ i (chọn đi từ đầu hay từ cuối) là `LinkedList.node(int)`.
 
 **Hai cách cất dữ liệu này tốn bộ nhớ khác nhau bao nhiêu?** Hãy tính cho một phần tử, chưa kể bản thân object `Order` (phần đó hai bên như nhau).
 
 - Với ArrayList, mỗi phần tử chỉ chiếm **một ô trong mảng**, tức một tham chiếu. Trên JVM 64-bit với heap dưới 32 GB (trường hợp phổ biến), JVM nén tham chiếu xuống còn 4 byte. Kỹ thuật này gọi là **compressed oops**. Cộng thêm phần ô trống dự phòng (tối đa khoảng một phần ba), trung bình mỗi phần tử tốn khoảng 4 đến 6 byte.
-- Với LinkedList, mỗi phần tử cần **một object `Node` riêng**. Mỗi object trong Java có một phần đầu (**object header**) 12 byte để JVM ghi thông tin quản lý như kiểu của object, trạng thái khóa, tuổi cho GC. Cộng thêm ba tham chiếu `item`, `next`, `prev`, mỗi cái 4 byte, ra 24 byte. Con số này đã là bội số của 8, nên không phải đệm thêm (JVM luôn làm tròn kích thước object lên bội số của 8 byte). Vậy mỗi phần tử tốn **24 byte**.
+- Với LinkedList, mỗi phần tử cần **một object node riêng**. Mỗi object trong Java có một phần đầu (**object header**) 12 byte để JVM ghi thông tin quản lý như kiểu của object, trạng thái khóa, tuổi cho GC. Cộng thêm ba tham chiếu (giá trị, next, prev), mỗi cái 4 byte, ra 24 byte. Con số này đã là bội số của 8, nên không phải đệm thêm (JVM luôn làm tròn kích thước object lên bội số của 8 byte). Vậy mỗi phần tử tốn **24 byte**.
 
 | | ArrayList | LinkedList |
 |---|---|---|
-| Tốn thêm cho mỗi phần tử | Một ô mảng 4 byte, cộng phần ô trống dự phòng | Một object `Node` 24 byte |
+| Tốn thêm cho mỗi phần tử | Một ô mảng 4 byte, cộng phần ô trống dự phòng | Một object node 24 byte |
 | Dữ liệu nằm ở đâu | Một khối liền nhau | Mỗi node một chỗ, rải rác trên heap |
 | Với 1 triệu phần tử | Khoảng 4–6 MB | Khoảng 24 MB, và thêm 1 triệu object mà GC phải duyệt |
 
@@ -634,7 +658,7 @@ Ngược lại, khi bạn **đã đứng sẵn** ở một node (ví dụ đang 
 
 Duyệt ArrayList tận dụng được cả hai mẹo. Các tham chiếu nằm liền nhau trong mảng, nên một cache line 64 byte chứa sẵn 16 tham chiếu, và prefetcher kéo trước những đoạn tiếp theo. CPU gần như không phải chờ RAM.
 
-Duyệt LinkedList thì làm hỏng cả hai. Node tiếp theo nằm ở một địa chỉ bất kỳ, nên cache line vừa kéo lên chỉ dùng được cho đúng một node. Tệ hơn, CPU phải đọc xong node hiện tại thì mới biết địa chỉ của node sau (nằm trong `next`), nên prefetcher không có gì để đoán trước. Kiểu "đọc một con trỏ mới biết phải đi đâu tiếp" này gọi là **pointer chasing**. Gần như mỗi bước đi đều phải chờ RAM 100 nano giây.
+Duyệt LinkedList thì làm hỏng cả hai. Node tiếp theo nằm ở một địa chỉ bất kỳ, nên cache line vừa kéo lên chỉ dùng được cho đúng một node. Tệ hơn, CPU phải đọc xong node hiện tại thì mới biết địa chỉ của node sau (nằm trong tham chiếu next), nên prefetcher không có gì để đoán trước. Kiểu "đọc một con trỏ mới biết phải đi đâu tiếp" này gọi là **pointer chasing**. Gần như mỗi bước đi đều phải chờ RAM 100 nano giây.
 
 > 💡 **Hình dung đời thường**: ArrayList giống một cuốn sổ, các trang đóng liền nhau, lật trang nào cũng thấy trang kế tiếp ngay bên cạnh. LinkedList giống một trò truy tìm kho báu: mỗi mảnh giấy chỉ ghi "mảnh tiếp theo nằm ở chỗ X", bạn phải chạy tới X mới đọc được mảnh sau. Dù số mảnh giấy như nhau, đọc sổ vẫn nhanh hơn nhiều.
 
@@ -664,7 +688,7 @@ Duyệt LinkedList thì làm hỏng cả hai. Node tiếp theo nằm ở một �
 
 ### 3.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
-**Sự cố 1: duyệt bằng `get(i)` trên một List mà bạn không biết là loại gì.** Bạn viết một method nhận tham số `List<T>` và duyệt bằng index `for (i...) list.get(i)`. Với ArrayList thì ổn, nhưng một ngày người gọi truyền vào LinkedList. Triệu chứng là API chậm dần theo bậc hai khi dữ liệu lớn lên. Profiler sẽ cho thấy method nội bộ `LinkedList.node` (method đi bộ tới node thứ i) chiếm phần lớn CPU. Có hai cách sửa. Cách đơn giản là duyệt bằng for-each, vì for-each dùng iterator đi tuần tự từng node, tổng chỉ O(n). Cách thứ hai là kiểm tra `list instanceof RandomAccess`. `RandomAccess` là một interface đánh dấu, không có method nào, chỉ để báo "list này truy cập theo index nhanh". ArrayList implement nó, LinkedList thì không. Các thuật toán trong class `Collections` của JDK cũng dựa vào interface này để chọn cách duyệt.
+**Sự cố 1: duyệt bằng `get(i)` trên một List mà bạn không biết là loại gì.** Bạn viết một method nhận tham số `List<T>` và duyệt bằng index `for (i...) list.get(i)`. Với ArrayList thì ổn, nhưng một ngày người gọi truyền vào LinkedList. Triệu chứng là API chậm dần theo bậc hai khi dữ liệu lớn lên. Profiler sẽ cho thấy method nội bộ "đi bộ tới node thứ i" của LinkedList chiếm phần lớn CPU (tên method ở dòng 📎 trong 3.2). Có hai cách sửa. Cách đơn giản là duyệt bằng for-each, vì for-each dùng iterator đi tuần tự từng node, tổng chỉ O(n). Cách thứ hai là kiểm tra `list instanceof RandomAccess`. `RandomAccess` là một interface đánh dấu, không có method nào, chỉ để báo "list này truy cập theo index nhanh". ArrayList implement nó, LinkedList thì không. Các thuật toán trong class `Collections` của JDK cũng dựa vào interface này để chọn cách duyệt.
 
 **Sự cố 2: bộ nhớ tăng vọt khi xây một list rất lớn.** Giả sử bạn đổ 10 triệu bản ghi vào một `new ArrayList<>()`. Mỗi lần mảng đầy và phải mở rộng, mảng cũ và mảng mới (to gấp 1,5) cùng tồn tại trong lúc chép, tức tạm thời cần khoảng 2,5 lần kích thước mảng. Cộng với việc chép đi chép lại nhiều lần, bạn có thể gặp `OutOfMemoryError` với stack trace nằm ở `Arrays.copyOf`, dù tính ra dữ liệu "vừa đủ" heap. Cách sửa là cấp trước dung lượng bằng `new ArrayList<>(expected)`. Tốt hơn nữa là xử lý theo lô hoặc theo stream thay vì gom hết vào bộ nhớ.
 
@@ -676,11 +700,13 @@ Duyệt LinkedList thì làm hỏng cả hai. Node tiếp theo nằm ở một �
 
 **Hỏi: ArrayList có tự co lại khi xóa phần tử không?** Đáp: Không. `remove` chỉ giảm `size` và gán null vào ô cuối, còn mảng bên trong giữ nguyên dung lượng. Một list từng chứa 1 triệu phần tử rồi bị xóa còn 10 vẫn giữ một mảng 1 triệu ô. Nếu muốn trả lại bộ nhớ, bạn gọi `trimToSize()`.
 
-**Hỏi: Vì sao `fastRemove` phải gán null vào ô cuối?** Đáp: Để tránh **tham chiếu lảng vảng** (obsolete reference). Sau khi dịch, ô cuối nằm ngoài `size` nên logic của list không bao giờ đọc tới nó nữa. Nhưng nếu không xóa, mảng vẫn trỏ tới object cũ, GC thấy object đó còn được tham chiếu và không dọn. Đó là một dạng rò bộ nhớ, được nêu trong Effective Java, Item 7.
+**Hỏi: Vì sao khi xóa phần tử, ArrayList phải gán null vào ô cuối?** Đáp: Để tránh **tham chiếu lảng vảng** (obsolete reference). Sau khi dịch, ô cuối nằm ngoài `size` nên logic của list không bao giờ đọc tới nó nữa. Nhưng nếu không xóa, mảng vẫn trỏ tới object cũ, GC thấy object đó còn được tham chiếu và không dọn. Đó là một dạng rò bộ nhớ, được nêu trong Effective Java, Item 7.
 
 **Hỏi: `subList` có gì nguy hiểm?** Đáp: `subList` trả về một **view** (cửa sổ nhìn vào list gốc), không phải bản copy. Từ đó sinh ra hai rủi ro. Thứ nhất, giữ một `subList` nhỏ của một list khổng lồ nghĩa là giữ cả list gốc sống trong bộ nhớ. Thứ hai, nếu bạn thêm hoặc xóa phần tử trên list gốc sau khi tạo subList, mọi thao tác tiếp theo trên subList sẽ ném `ConcurrentModificationException`. Khi cần một list độc lập, hãy copy ra: `new ArrayList<>(list.subList(a, b))`.
 
-**Hỏi: `Arrays.asList` trả về gì?** Đáp: Nó trả về một list có kích thước cố định, bọc trực tiếp lên mảng bạn truyền vào. Class thật là `Arrays$ArrayList`, một class nội bộ, không phải `java.util.ArrayList` dù trùng tên. Bạn gọi `set` được, và thay đổi ghi thẳng xuống mảng gốc. Nhưng `add` và `remove` ném `UnsupportedOperationException`, vì mảng không đổi kích thước được. Một bẫy nữa: với mảng kiểu primitive, `Arrays.asList(new int[]{1,2})` cho ra `List<int[]>` chứa đúng một phần tử là cả mảng, chứ không phải list hai số.
+**Hỏi: `Arrays.asList` trả về gì?** Đáp: Nó trả về một list có kích thước cố định, bọc trực tiếp lên mảng bạn truyền vào. Class thật là một class nội bộ của `Arrays` (cũng tên là ArrayList), không phải `java.util.ArrayList` dù trùng tên. Bạn gọi `set` được, và thay đổi ghi thẳng xuống mảng gốc. Nhưng `add` và `remove` ném `UnsupportedOperationException`, vì mảng không đổi kích thước được. Một bẫy nữa: với mảng kiểu primitive, `Arrays.asList(new int[]{1,2})` cho ra `List<int[]>` chứa đúng một phần tử là cả mảng, chứ không phải list hai số.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** class nội bộ đó là `java.util.Arrays$ArrayList` (tên này hiện ra khi bạn in `getClass()` hoặc đọc stack trace).
 
 **Hỏi: Vậy queue và stack nên dùng gì? Sao không dùng class `Stack`?** Đáp: Nên dùng `ArrayDeque`. Nó là một mảng vòng, thêm và bớt ở cả hai đầu đều amortized O(1), và không tạo node nào. Class `Stack` thì có hai vấn đề. Nó kế thừa `Vector`, nên mọi method đều `synchronized`, tốn chi phí khóa vô ích. Và nó để lộ cả các method của List như `add(index, e)`, cho phép chèn vào giữa, phá vỡ ý nghĩa của một ngăn xếp. Lưu ý nhỏ: `ArrayDeque` không chấp nhận phần tử null.
 
@@ -690,7 +716,7 @@ Duyệt LinkedList thì làm hỏng cả hai. Node tiếp theo nằm ở một �
 
 **Bản 2 phút.** *"Bên trong ArrayList chỉ là một mảng Object cộng một biến size. Lần add đầu tiên nó mới cấp mảng 10 ô; mỗi khi đầy thì tạo mảng mới lớn gấp 1,5 rồi chép sang, nên capacity đi theo dãy 10, 15, 22, 33, và add là amortized O(1). Xóa ở giữa dùng System.arraycopy, mà JVM thay bằng mã máy chép nguyên khối bộ nhớ, nên dù về lý thuyết là O(n) thì thực tế rất nhanh.*
 
-*LinkedList thì mỗi phần tử là một object Node 24 byte, chứa giá trị và hai con trỏ next, prev, nằm rải rác trên heap. Sách nói LinkedList chèn O(1), nhưng điều đó chỉ đúng khi bạn đã có sẵn node. Thực tế bạn phải tìm tới vị trí trước, đi qua tới n/2 node, và mỗi bước có thể là một lần CPU phải chờ RAM cả trăm nano giây.*
+*LinkedList thì mỗi phần tử là một object node 24 byte, chứa giá trị và hai con trỏ next, prev, nằm rải rác trên heap. Sách nói LinkedList chèn O(1), nhưng điều đó chỉ đúng khi bạn đã có sẵn node. Thực tế bạn phải tìm tới vị trí trước, đi qua tới n/2 node, và mỗi bước có thể là một lần CPU phải chờ RAM cả trăm nano giây.*
 
 *Tôi đã đo với 50 nghìn phần tử: chèn vào giữa thì ArrayList nhanh hơn khoảng 17 lần, get ngẫu nhiên thì nhanh hơn trên trăm lần. LinkedList chỉ thắng khi đã đứng sẵn ở vị trí cần sửa qua ListIterator, hoặc khi chèn vào đầu, mà chèn vào đầu thì ArrayDeque làm tốt hơn. Ngoài ra, tôi cấp trước capacity khi biết kích thước, nhớ rằng ArrayList không tự co lại, và cẩn thận với bẫy `remove(int)` trên `List<Integer>`."*
 
@@ -725,6 +751,8 @@ Chỉ có một thread chạy đoạn này, vậy mà nó vẫn ném CME. Tệ h
 
 ### 4.2. Bên trong hoạt động thế nào — đi từng bước
 
+**Cần nhớ:** `modCount`, fail-fast (best effort), `Iterator.remove`, `removeIf`, `CopyOnWriteArrayList`, weakly consistent.
+
 **For-each thực chất là một iterator ẩn.** Khi bạn viết for-each trên một collection, compiler dịch nó thành vòng lặp dùng `Iterator` như dưới đây. Để ý dòng xóa: nó gọi `remove` của list, không phải của iterator, nên iterator không hề biết list vừa bị sửa.
 
 ```java
@@ -734,14 +762,22 @@ for (Iterator<Order> it = pending.iterator(); it.hasNext(); ) {
 }
 ```
 
-**Iterator làm sao phát hiện list bị sửa sau lưng nó?** Mỗi ArrayList có một bộ đếm `modCount` (đếm số lần sửa đổi), được tăng mỗi khi list có **thay đổi cấu trúc**, tức là thêm, xóa hay `clear`. Riêng `set` thay giá trị một ô thì không tính, vì số phần tử không đổi. Khi tạo iterator, nó chụp lại giá trị `modCount` lúc đó vào biến `expectedModCount`. Về sau, nếu hai số này khác nhau, iterator biết list đã bị sửa từ bên ngoài. Đây là mã thật (rút gọn) của iterator trong ArrayList:
+**Iterator làm sao phát hiện list bị sửa sau lưng nó?** Mỗi ArrayList có một bộ đếm `modCount` (đếm số lần sửa đổi), được tăng mỗi khi list có **thay đổi cấu trúc**, tức là thêm, xóa hay `clear`. Riêng `set` thay giá trị một ô thì không tính, vì số phần tử không đổi. Khi tạo iterator, nó chụp lại giá trị `modCount` lúc đó thành một **bản chụp** của riêng nó. Về sau, nếu hai số này khác nhau, iterator biết list đã bị sửa từ bên ngoài.
+
+Iterator của ArrayList giữ một **vị trí kế tiếp** (index của phần tử sẽ trả về ở lần `next()` sau) cùng bản chụp đó. Có ba điểm cần để ý về cách nó dùng hai thứ này:
+
+- **Chỉ `next()` kiểm tra `modCount`** (so với bản chụp, lệch thì ném CME). Còn `hasNext()` chỉ so vị trí kế tiếp với `size`, không kiểm tra gì thêm. Chi tiết này chính là nguồn gốc của lỗi "không ném exception mà vẫn sai".
+- `remove()` của iterator xóa phần tử rồi tự **cập nhật bản chụp** bằng `modCount` mới. Vì vậy xóa qua iterator thì không bị CME.
+- Phép kiểm tra chỉ là so hai số `int`, nên gần như không tốn gì.
+
+**Nếu muốn nhìn ba điểm này trong mã nguồn** (rút gọn, để đối chiếu, không cần nhớ tên biến):
 
 ```java
 // java.util.ArrayList.Itr (rút gọn)
 private class Itr implements Iterator<E> {
-    int cursor;       // index of next element to return
+    int cursor;       // index of next element to return   ← vị trí kế tiếp
     int lastRet = -1; // index of last element returned; -1 if no such
-    int expectedModCount = modCount;
+    int expectedModCount = modCount;                    // ← bản chụp modCount
 
     public boolean hasNext() {
         return cursor != size;        // chỉ so cursor với size, KHÔNG kiểm tra modCount
@@ -767,39 +803,42 @@ private class Itr implements Iterator<E> {
 }
 ```
 
-Có ba điểm cần để ý trong đoạn mã này:
-
-- `cursor` là index của phần tử sẽ trả về ở lần `next()` tiếp theo.
-- **Chỉ `next()` kiểm tra `modCount`**, qua `checkForComodification`. Còn `hasNext()` chỉ so `cursor` với `size`, không kiểm tra gì thêm. Chi tiết này chính là nguồn gốc của lỗi "không ném exception mà vẫn sai".
-- `remove()` của iterator xóa phần tử rồi tự cập nhật `expectedModCount = modCount`. Vì vậy xóa qua iterator thì không bị CME.
+> 📎 **Để tra mã nguồn (không cần thuộc):** iterator của ArrayList là inner class `ArrayList.Itr`; vị trí kế tiếp là `cursor`, bản chụp là `expectedModCount`, phép kiểm tra là `checkForComodification`. (Nói được tên `expectedModCount` khi phỏng vấn là điểm cộng.)
 
 Giờ hãy chạy thử hai tình huống trên list `[a, b, c, d]`, mỗi lần xóa một phần tử khác nhau bằng `pending.remove(o)`.
 
 **Trường hợp A: xóa "a" (phần tử đầu).**
 
-| Bước | cursor | size | modCount / expected | Diễn biến |
+| Bước | vị trí kế tiếp | size | modCount / bản chụp | Diễn biến |
 |---|---|---|---|---|
 | Tạo iterator | 0 | 4 | 0 / 0 | |
 | `next()` | 1 | 4 | 0 / 0 | Trả "a". |
 | `remove("a")` | 1 | 3 | **1** / 0 | List thành `[b, c, d]`. |
 | `hasNext()` | 1 | 3 | | `1 != 3` → true. |
-| `next()` | | | 1 ≠ 0 | `checkForComodification` ném **CME**. |
+| `next()` | | | 1 ≠ 0 | Phép kiểm tra trong `next()` ném **CME**. |
 
 Sau khi xóa, `modCount` đã thành 1 trong khi iterator vẫn nhớ 0. `hasNext()` không kiểm tra nên vẫn cho đi tiếp, và lần `next()` sau phát hiện hai số lệch nhau, ném CME. Đây là trường hợp "may mắn": lỗi lộ ra ngay.
 
 **Trường hợp B: xóa "c" (phần tử kế cuối).** Đã chạy thật: không có exception nào, và kết quả là `[a, b, d]`.
 
-| Bước | cursor | size | modCount / expected | Diễn biến |
+| Bước | vị trí kế tiếp | size | modCount / bản chụp | Diễn biến |
 |---|---|---|---|---|
 | 3 lần `next()` | 3 | 4 | 0 / 0 | Trả lần lượt a, b, c. |
 | `remove("c")` | 3 | 3 | 1 / 0 | List thành `[a, b, d]`. |
 | `hasNext()` | 3 | 3 | | `3 != 3` → **false**, vòng lặp kết thúc. |
 
-Chuyện gì đã xảy ra? Sau khi xóa "c", list còn 3 phần tử, và `cursor` cũng đúng bằng 3. Do đó `hasNext()` thấy `cursor == size` và kết luận đã duyệt hết. `next()` không bao giờ được gọi lại, nên không có chỗ nào kiểm tra `modCount`. Phần tử "d" (vừa bị dịch từ index 3 lên index 2) bị **bỏ qua âm thầm**. Nếu "d" cũng hết hạn, nó sẽ sót lại trong danh sách, và không ai biết.
+Chuyện gì đã xảy ra? Sau khi xóa "c", list còn 3 phần tử, và vị trí kế tiếp cũng đúng bằng 3. Do đó `hasNext()` thấy vị trí kế tiếp bằng `size` và kết luận đã duyệt hết. `next()` không bao giờ được gọi lại, nên không có chỗ nào kiểm tra `modCount`. Phần tử "d" (vừa bị dịch từ index 3 lên index 2) bị **bỏ qua âm thầm**. Nếu "d" cũng hết hạn, nó sẽ sót lại trong danh sách, và không ai biết.
 
 Đó là lý do Javadoc nói cơ chế **fail-fast** (hỏng ngay khi phát hiện bất thường) chỉ là **best effort**: cố gắng hết mức, nhưng không đảm bảo. Bạn không bao giờ được viết logic dựa vào việc CME có ném hay không.
 
-**Cách xóa đúng, và vì sao `removeIf` nhanh hơn.** Cách xóa hợp lệ đầu tiên là gọi `it.remove()` của iterator, vì nó tự cập nhật `expectedModCount`. Nhưng với ArrayList, mỗi lần xóa vẫn phải dịch toàn bộ phần đuôi sang trái một ô (như `fastRemove` ở mục 3.2). Xóa k phần tử trên list n phần tử nghĩa là dịch k lần, tổng O(n·k). Cách tốt hơn là `removeIf`, vì nó làm việc trong hai lượt, mỗi lượt chỉ đi qua mảng một lần:
+**Cách xóa đúng, và vì sao `removeIf` nhanh hơn.** Cách xóa hợp lệ đầu tiên là gọi `it.remove()` của iterator, vì nó tự cập nhật bản chụp. Nhưng với ArrayList, mỗi lần xóa vẫn phải dịch toàn bộ phần đuôi sang trái một ô (như phần "xóa ở giữa" ở mục 3.2). Xóa k phần tử trên list n phần tử nghĩa là dịch k lần, tổng O(n·k). Cách tốt hơn là `removeIf`, vì nó làm việc trong hai lượt, mỗi lượt chỉ đi qua mảng một lần:
+
+- **Lượt 1 chỉ đánh dấu, chưa xóa gì.** Nó duyệt từng phần tử, gọi điều kiện lọc của bạn, và phần tử nào cần xóa thì bật một bit tương ứng trong một **bitmap**: mảng `long` dùng mỗi bit để ghi "có/không" cho một phần tử, nên rất nhỏ. Cuối lượt này còn kiểm tra `modCount` một lần, phòng trường hợp chính điều kiện lọc lại sửa list.
+- **Lượt 2 dồn các phần tử còn sống lên đầu mảng.** Nó giữ một vị trí ghi. Mỗi phần tử không bị đánh dấu được chép về vị trí ghi rồi vị trí ghi tăng lên. Cuối cùng phần đuôi thừa được gán null.
+
+Mỗi phần tử chỉ được chép tối đa một lần, nên tổng chi phí là O(n). Đo thật trên list 200.000 phần tử, xóa một nửa: `Iterator.remove` mất khoảng 650 ms, còn `removeIf` chỉ khoảng 6 ms. Với map, bạn dùng `map.entrySet().removeIf(e -> ...)` hoặc `map.values().removeIf(...)`.
+
+**Nếu muốn nhìn hai lượt này trong mã nguồn** (rút gọn, để đối chiếu, không cần nhớ):
 
 ```java
 // java.util.ArrayList.removeIf(Predicate, int, int) (rút gọn)
@@ -817,15 +856,10 @@ int w = beg;
 for (i = beg; i < end; i++)
     if (isClear(deathRow, i - beg))
         es[w++] = es[i];
-shiftTailOverGap(es, w, end);
+shiftTailOverGap(es, w, end);                     // dọn phần đuôi thừa
 ```
 
-Đọc đoạn mã theo hai lượt:
-
-- **Lượt 1 chỉ đánh dấu, chưa xóa gì.** Nó duyệt từng phần tử, gọi điều kiện lọc của bạn, và phần tử nào cần xóa thì bật một bit tương ứng trong `deathRow`. `deathRow` là một **bitmap**: mảng `long` dùng mỗi bit để ghi "có/không" cho một phần tử, nên rất nhỏ. Cuối lượt này còn kiểm tra `modCount` một lần, phòng trường hợp chính điều kiện lọc lại sửa list.
-- **Lượt 2 dồn các phần tử còn sống lên đầu mảng.** Biến `w` là vị trí ghi tiếp theo. Mỗi phần tử không bị đánh dấu được chép về ô `w` rồi `w` tăng lên. Cuối cùng `shiftTailOverGap` dọn phần đuôi thừa.
-
-Mỗi phần tử chỉ được chép tối đa một lần, nên tổng chi phí là O(n). Đo thật trên list 200.000 phần tử, xóa một nửa: `Iterator.remove` mất khoảng 650 ms, còn `removeIf` chỉ khoảng 6 ms. Với map, bạn dùng `map.entrySet().removeIf(e -> ...)` hoặc `map.values().removeIf(...)`.
+> 📎 **Để tra mã nguồn (không cần thuộc):** bitmap là biến `deathRow` (tạo bằng `nBits`, bật bit bằng `setBit`); vị trí ghi là `w`; dọn đuôi là `shiftTailOverGap`.
 
 **Collection dành cho đa luồng không ném CME.** Có hai đại diện tiêu biểu, mỗi cái tránh CME theo cách riêng:
 
@@ -846,13 +880,13 @@ Trong phỏng vấn, nhóm này hay được gọi là "fail-safe", dù Javadoc 
 
 **Sự cố 1: CME do đa luồng thật.** Tình huống điển hình: một list hoặc HashMap được dùng chung, ví dụ là field trong một singleton bean. Thread A đang duyệt nó (để serialize ra JSON, hoặc ghi log), cùng lúc thread B thêm phần tử. Triệu chứng là CME xuất hiện ngẫu nhiên, với stack trace nằm trong Jackson, trong `toString()` hay `forEach`, và không tái hiện được trên máy dev. Stack trace chỉ cho bạn biết thread nào **đang duyệt**; việc của bạn là tìm chỗ khác **đang ghi** vào cùng collection đó. Cách sửa gốc là không chia sẻ collection có thể sửa. Hãy trả cho bên đọc một bản copy bất biến (`List.copyOf`), hoặc dùng `ConcurrentHashMap` hay `CopyOnWriteArrayList` tùy tỷ lệ đọc/ghi. Lưu ý quan trọng: không thấy CME **không** có nghĩa là an toàn. Đa luồng không đồng bộ có thể chỉ cho ra dữ liệu sai mà không ném gì cả.
 
-**Sự cố 2: sửa collection bên trong `forEach`.** `list.forEach(x -> list.add(...))` hay `map.forEach((k,v) -> map.remove(k))` cũng ném CME, vì `ArrayList.forEach` và `HashMap.forEach` kiểm tra `modCount` sau khi duyệt xong. Với JPA, lỗi này hay gặp khi duyệt `order.getLines()` rồi xóa dòng ngay trong vòng lặp; collection đó thực chất là một collection của Hibernate (như `PersistentBag`) nhưng cũng fail-fast như thường. Cách sửa: dùng `removeIf`, hoặc gom những phần tử cần xóa vào một list riêng rồi xóa sau khi vòng lặp kết thúc.
+**Sự cố 2: sửa collection bên trong `forEach`.** `list.forEach(x -> list.add(...))` hay `map.forEach((k,v) -> map.remove(k))` cũng ném CME, vì `ArrayList.forEach` và `HashMap.forEach` kiểm tra `modCount` sau khi duyệt xong. Với JPA, lỗi này hay gặp khi duyệt `order.getLines()` rồi xóa dòng ngay trong vòng lặp; collection đó thực chất là một collection bọc của Hibernate (stack trace sẽ hiện tên `PersistentBag` hoặc `PersistentSet`) nhưng cũng fail-fast như thường. Cách sửa: dùng `removeIf`, hoặc gom những phần tử cần xóa vào một list riêng rồi xóa sau khi vòng lặp kết thúc.
 
 **Sự cố 3: lỗi "âm thầm" như trường hợp B.** Đây là loại nguy hiểm nhất vì không có exception, chỉ có dữ liệu bị sót. Bạn không thể dựa vào lúc chạy để bắt nó, nên phải chặn từ lúc viết code: đặt quy ước code review cấm gọi `list.remove` bên trong for-each, và bật các inspection tương ứng của IntelliJ hoặc SonarQube.
 
 ### 4.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
-**Hỏi: Gọi `set(i, x)` trong for-each có ném CME không?** Đáp: Không. `set` chỉ thay giá trị một ô, không đổi số phần tử, nên không tính là thay đổi cấu trúc và không tăng `modCount`. Tương tự, `map.put(k, v)` với key **đã có** chỉ ghi đè value và cũng không tăng `modCount`. Bạn thấy điều này ngay trong `putVal` ở mục 1.2: nhánh ghi đè `return oldValue` trước khi tới dòng `++modCount`.
+**Hỏi: Gọi `set(i, x)` trong for-each có ném CME không?** Đáp: Không. `set` chỉ thay giá trị một ô, không đổi số phần tử, nên không tính là thay đổi cấu trúc và không tăng `modCount`. Tương tự, `map.put(k, v)` với key **đã có** chỉ ghi đè value và cũng không tăng `modCount`. Bạn thấy điều này ngay ở bước 3 mục 1.2: nhánh ghi đè (h) `return` trước khi tới dòng tăng `modCount`.
 
 **Hỏi: Duyệt theo index từ cuối về đầu để xóa có ổn không?** Đáp: Về đúng đắn thì ổn. Với `for (int i = list.size() - 1; i >= 0; i--) if (...) list.remove(i);`, mỗi lần xóa chỉ làm dịch các phần tử nằm **sau** `i`, mà những phần tử đó đã được duyệt rồi, nên không sót cái nào. Nhưng về hiệu năng thì vẫn O(n·k) như `Iterator.remove`. `removeIf` vẫn là lựa chọn tốt nhất.
 
@@ -860,7 +894,7 @@ Trong phỏng vấn, nhóm này hay được gọi là "fail-safe", dù Javadoc 
 
 **Hỏi: Có phải chỉ ArrayList mới fail-fast?** Đáp: Không. Hầu hết collection không đồng bộ trong `java.util`, như ArrayList, LinkedList, HashMap, HashSet, TreeMap, đều fail-fast qua `modCount`. Kể cả `Collections.synchronizedList` cũng vậy: từng method có khóa, nhưng khi duyệt bạn phải tự bọc cả vòng lặp trong `synchronized (list) { ... }`, nếu không vẫn có thể gặp CME.
 
-**Hỏi: Stream có kiểm tra việc sửa nguồn không?** Đáp: Có. Stream trên ArrayList duyệt bằng một **spliterator** (iterator có thể chia nhỏ để chạy song song). Spliterator cũng lưu `expectedModCount` và kiểm tra sau khi duyệt xong, nên sửa list nguồn trong lúc stream đang chạy có thể ném CME ở cuối. Stream yêu cầu nguồn phải **non-interfering**: không được sửa nguồn trong lúc pipeline chạy.
+**Hỏi: Stream có kiểm tra việc sửa nguồn không?** Đáp: Có. Stream trên ArrayList duyệt bằng một **spliterator** (iterator có thể chia nhỏ để chạy song song). Spliterator cũng giữ một bản chụp `modCount` và kiểm tra sau khi duyệt xong, nên sửa list nguồn trong lúc stream đang chạy có thể ném CME ở cuối. Stream yêu cầu nguồn phải **non-interfering**: không được sửa nguồn trong lúc pipeline chạy.
 
 ### 4.6. Trả lời mẫu
 
@@ -907,6 +941,8 @@ Hiểu type erasure là hiểu chính xác vì sao lỗi nổ ở chỗ đó, v�
 
 Ta sẽ đi theo những gì compiler làm với code generic: kiểm tra, xóa kiểu, sinh bridge method. Sau đó xem cái gì còn sót lại lúc runtime, và cuối cùng là chuyện quan hệ cha con giữa các kiểu generic.
 
+**Cần nhớ:** type erasure, heap pollution, bridge method, super type token (`TypeReference`), invariance, PECS.
+
 **Bước 1: compiler kiểm tra kiểu.** Mọi thao tác trên một `List<OrderDto>` đều được kiểm tra lúc compile. Ví dụ `orders.add("abc")` là lỗi compile ngay. Đây chính là toàn bộ giá trị của generics: đưa lỗi sai kiểu từ lúc chạy về lúc biên dịch.
 
 **Bước 2: xóa kiểu (erasure).** Kiểm tra xong, compiler xóa thông tin kiểu đi trước khi sinh bytecode. Nó làm hai việc. Thứ nhất, thay mỗi tham số kiểu (như `T`) bằng **giới hạn đầu tiên** của nó: với `<T extends Number>` thì thay bằng `Number`, không có giới hạn thì thay bằng `Object`. Thứ hai, ở mỗi chỗ giá trị generic **đi ra** và được gán vào một kiểu cụ thể, nó chèn lệnh ép kiểu `checkcast`. Bảng dưới cho thấy từng trường hợp:
@@ -937,7 +973,7 @@ public int PriceComparator.compare(java.lang.Object,java.lang.Object)  bridge=tr
 
 Thân của bridge method chỉ làm một việc: ép kiểu rồi gọi method thật, tương đương `return compare((String) a, (String) b);`. Từ đó suy ra một hiện tượng bạn có thể gặp khi debug. Nếu ai đó gọi `((Comparator) cmp).compare(1, 2)` qua raw type (kiểu generic dùng không kèm tham số), `ClassCastException` sẽ nổ **bên trong bridge method**, và stack trace có thêm một dòng lạ trùng tên method. Thấy dòng đó là biết có bridge method. Ngoài generics, compiler cũng sinh bridge method cho **covariant return type**, tức khi class con override một method và trả về kiểu hẹp hơn kiểu của class cha.
 
-**Bước 4: cái gì còn lại lúc runtime?** Erasure xóa tham số kiểu khỏi **object**. Một object `ArrayList` lúc runtime không biết nó là `ArrayList<String>` hay `ArrayList<Integer>`; bằng chứng là `new ArrayList<String>().getClass() == new ArrayList<Integer>().getClass()` cho `true`. Nhưng thông tin generic viết trong **khai báo** thì vẫn còn. Đó là kiểu generic của superclass, interface, field, tham số và kiểu trả về của method. Compiler ghi chúng vào một phần siêu dữ liệu tên là `Signature` trong file `.class`, và bạn đọc được bằng reflection:
+**Bước 4: cái gì còn lại lúc runtime?** Erasure xóa tham số kiểu khỏi **object**. Một object `ArrayList` lúc runtime không biết nó là `ArrayList<String>` hay `ArrayList<Integer>`; bằng chứng là `new ArrayList<String>().getClass() == new ArrayList<Integer>().getClass()` cho `true`. Nhưng thông tin generic viết trong **khai báo** thì vẫn còn. Đó là kiểu generic của superclass, interface, field, tham số và kiểu trả về của method. Compiler ghi chúng vào một phần siêu dữ liệu riêng trong file `.class`, và bạn đọc được bằng reflection:
 
 ```java
 class OrderRepository implements JpaRepository<Order, Long> { ... }
@@ -946,7 +982,9 @@ OrderRepository.class.getGenericInterfaces()[0]  // ParameterizedType: JpaReposi
 
 Đây là cách Spring Data biết một repository làm việc với entity `Order` và khóa kiểu `Long`.
 
-Đây cũng là bí mật của `TypeReference`. Để ý cặp ngoặc `{}` ở cuối `new TypeReference<List<OrderDto>>() {}`: nó không tạo một object `TypeReference` bình thường, mà tạo một **lớp con ẩn danh** (anonymous subclass) của `TypeReference`. Lớp con đó được khai báo là "kế thừa `TypeReference<List<OrderDto>>`", nên kiểu `List<OrderDto>` được ghi vào khai báo superclass của nó, thứ không bị erasure xóa. Jackson chỉ việc gọi `getGenericSuperclass()` để đọc ra. Kỹ thuật này có tên là **super type token**. Spring có các bản tương tự: `ParameterizedTypeReference` dùng với `RestTemplate`/`WebClient`, và `ResolvableType` dùng nội bộ.
+Đây cũng là bí mật của `TypeReference`. Để ý cặp ngoặc `{}` ở cuối `new TypeReference<List<OrderDto>>() {}`: nó không tạo một object `TypeReference` bình thường, mà tạo một **lớp con ẩn danh** (anonymous subclass) của `TypeReference`. Lớp con đó được khai báo là "kế thừa `TypeReference<List<OrderDto>>`", nên kiểu `List<OrderDto>` được ghi vào khai báo superclass của nó, thứ không bị erasure xóa. Jackson chỉ việc gọi `getGenericSuperclass()` để đọc ra. Kỹ thuật này có tên là **super type token**. Spring có bản tương tự là `ParameterizedTypeReference`, dùng với `RestTemplate`/`WebClient`.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** phần siêu dữ liệu giữ kiểu generic của khai báo là attribute `Signature` trong file `.class` (xem bằng `javap -v`); API reflection đọc nó: `getGenericSuperclass`, `getGenericInterfaces`, `Field.getGenericType`, trả về `ParameterizedType`; lớp tiện ích Spring dùng nội bộ để đọc kiểu generic là `ResolvableType`.
 
 **Vì sao `List<Integer>` không phải là `List<Number>`?** `Integer` là con của `Number`, nhưng `List<Integer>` **không** phải con của `List<Number>`. Generics trong Java là **invariant** (bất biến): quan hệ cha con của kiểu phần tử không truyền sang kiểu list. Để thấy vì sao bắt buộc phải vậy, giả sử Java cho phép, đoạn sau sẽ compile được:
 
@@ -1018,7 +1056,7 @@ Cái giá Java phải trả là mất thông tin kiểu lúc runtime, kéo theo 
 
 **Hỏi: Vì sao không tạo được `new List<String>[10]`?** Đáp: Mảng tự bảo vệ bằng cách kiểm tra kiểu phần tử mỗi lần ghi, và ném `ArrayStoreException` nếu sai. Nhưng lúc runtime nó chỉ biết phần tử là `List`, không biết là `List<String>`. Nếu được phép tạo, bạn có thể gán mảng đó cho một biến `Object[]`, nhét vào một `List<Integer>`, và mảng không phát hiện được gì. Lỗi sẽ nổ ở một nơi khác, rất khó lần. Java cấm ngay từ đầu để giữ lời hứa: code không có cảnh báo thì không có `ClassCastException` ngầm.
 
-**Hỏi: Erasure xóa hết kiểu thì sao Spring inject được `List<PaymentGateway>` hay biết `Repository<Order, Long>`?** Đáp: Vì Spring không đọc kiểu từ object, mà đọc từ **khai báo**: kiểu của field, tham số constructor, interface mà class implement. Những thông tin đó vẫn được giữ trong phần `Signature` của file `.class`, và Spring bọc chúng lại bằng `ResolvableType`. Cũng nhờ vậy mà Spring phân biệt được hai bean `Converter<String, Order>` và `Converter<String, Account>`.
+**Hỏi: Erasure xóa hết kiểu thì sao Spring inject được `List<PaymentGateway>` hay biết `Repository<Order, Long>`?** Đáp: Vì Spring không đọc kiểu từ object, mà đọc từ **khai báo**: kiểu của field, tham số constructor, interface mà class implement. Những thông tin đó vẫn được giữ trong siêu dữ liệu của file `.class`, và Spring có một lớp tiện ích chuyên đọc chúng (nói thêm được tên `ResolvableType` thì là điểm cộng). Cũng nhờ vậy mà Spring phân biệt được hai bean `Converter<String, Order>` và `Converter<String, Account>`.
 
 **Hỏi: Wildcard capture là gì?** Đáp: Với một biến `List<?> list`, bạn không gọi được `list.set(0, list.get(0))`, dù về logic là hoàn toàn an toàn. Lý do là compiler coi mỗi `?` là một kiểu chưa biết riêng, và không chứng minh được hai kiểu đó trùng nhau. Cách xử lý là viết một method generic phụ, ví dụ `private static <T> void swapHelper(List<T> l, int i, int j)`, rồi gọi nó với `list`. Khi đó compiler "bắt" (capture) kiểu chưa biết và đặt tên cho nó là `T`, nên trong method phụ mọi thứ đều hợp lệ. `Collections.swap` dùng đúng kỹ thuật này.
 
@@ -1063,6 +1101,8 @@ Bạn mong exception ở (2) sẽ làm rollback bước (1). Thực tế transac
 
 ### 6.2. Bên trong hoạt động thế nào — đi từng bước
 
+**Cần nhớ:** checked / unchecked (`RuntimeException`, `Error`), `finally` cất giá trị return vào biến tạm, try-with-resources, suppressed exception, `rollbackFor`.
+
 **Exception được phân loại thế nào?** Mọi thứ có thể `throw` đều kế thừa `Throwable`, và cây này chia làm hai nhánh:
 
 - **`Error`**: lỗi của JVM hoặc môi trường, như `OutOfMemoryError` hay `StackOverflowError`. Ứng dụng không nên bắt chúng.
@@ -1094,12 +1134,17 @@ Bẫy thứ hai nguy hiểm nhất: exception biến mất hoàn toàn, không l
 
 **Vậy finally có luôn chạy không?** Gần như luôn, trừ vài trường hợp: gọi `System.exit()` hoặc `Runtime.halt()`, JVM crash hoặc bị `kill -9`, thread daemon (thread chạy nền, không giữ JVM sống) bị bỏ ngang khi JVM thoát, hoặc khối try chạy vô hạn không bao giờ kết thúc.
 
-**try-with-resources (Java 7) thực chất là gì?** Đặc tả ngôn ngữ Java (JLS §14.20.3.1) định nghĩa nó bằng cách cho một đoạn code tương đương. Với một resource, `try (R r = expr) { body }` được dịch thành:
+**try-with-resources (Java 7) thực chất là gì?** Đặc tả ngôn ngữ Java (JLS §14.20.3.1) định nghĩa nó bằng cách cho một đoạn code tương đương. Với một resource, `try (R r = expr) { body }` được dịch thành một khối try có ghi nhớ "exception gốc" (nếu thân try ném), và một khối `finally` đóng resource theo hai nhánh:
+
+- **Thân try chạy bình thường** (chưa có exception gốc): chỉ đơn giản gọi `r.close()`. Nếu `close()` ném, exception đó bay ra ngoài như thường.
+- **Thân try đã ném exception**: vẫn gọi `close()`, nhưng bọc trong try/catch. Nếu `close()` cũng ném, exception mới **không** thay thế exception gốc, mà được gắn vào exception gốc qua `addSuppressed`. Exception gốc vẫn là thứ bay ra ngoài.
+
+**Nếu muốn nhìn đoạn code tương đương trong đặc tả** (để đối chiếu, không cần nhớ):
 
 ```java
 // try (R r = expr) { body }   được dịch thành:
 final R r = expr;
-Throwable primary = null;
+Throwable primary = null;                 // exception gốc
 try {
     body
 } catch (Throwable t) {
@@ -1116,11 +1161,6 @@ try {
     }
 }
 ```
-
-Đọc đoạn này theo hai nhánh trong `finally`:
-
-- **Thân try chạy bình thường** (`primary == null`): chỉ đơn giản gọi `r.close()`. Nếu `close()` ném, exception đó bay ra ngoài như thường.
-- **Thân try đã ném exception** (`primary != null`): vẫn gọi `close()`, nhưng bọc trong try/catch. Nếu `close()` cũng ném, exception mới **không** thay thế exception gốc, mà được gắn vào exception gốc qua `addSuppressed`. Exception gốc vẫn là thứ bay ra ngoài.
 
 Khi có nhiều resource, chúng được lồng vào nhau theo đúng khuôn trên, nên được **đóng theo thứ tự ngược** với thứ tự khai báo. Các khối `catch` và `finally` do bạn tự viết sẽ chạy **sau** khi mọi resource đã đóng xong. Dưới đây là kết quả chạy thật với hai resource A và B, trong đó cả hai `close()` đều ném exception, còn thân try ném `RuntimeException("body")`:
 
@@ -1240,16 +1280,35 @@ Cả ba đều có vấn đề, mỗi cái một kiểu:
 
 Một stream chạy qua ba pha: dựng pipeline, nối các bộ xử lý lại với nhau, rồi đẩy dữ liệu qua. Sau đó ta xem hai trường hợp đặc biệt (thao tác cần thấy hết dữ liệu như `sorted`, và collector), và cuối cùng là parallel stream.
 
-**Pha 1: dựng pipeline, chưa chạy gì cả.** Mỗi lời gọi intermediate như `filter`, `map` chỉ tạo ra một object gọi là **stage** (giai đoạn), trỏ ngược về stage trước nó. Các stage nối với nhau giống một danh sách liên kết: `Head(nguồn) ← filter ← map`. Đây là mã thật của `filter`:
+**Cần nhớ:** intermediate (lazy) và terminal, xử lý theo chiều dọc, short-circuit, stateful operation (`sorted`), `Collector`, `ForkJoinPool.commonPool()`.
+
+**Pha 1: dựng pipeline, chưa chạy gì cả.** Mỗi lời gọi intermediate như `filter`, `map` chỉ tạo ra một object gọi là **stage** (giai đoạn), trỏ ngược về stage trước nó. Các stage nối với nhau giống một danh sách liên kết: `nguồn ← filter ← map`. `filter` không duyệt phần tử nào cả. Stage nó tạo ra chỉ ghi nhớ một "công thức": *khi được yêu cầu, hãy dựng một **bộ nhận phần tử** (sink) chạy predicate cho mỗi phần tử, đúng thì chuyển phần tử cho bộ nhận kế tiếp, sai thì bỏ qua.*
+
+Mỗi bộ nhận có bốn việc: chuẩn bị nhận, nhận một phần tử, báo đã hết phần tử, và trả lời câu hỏi "có muốn dừng sớm không?". Mỗi bộ nhận giữ một tham chiếu tới bộ nhận đứng sau nó. Stage của `filter` còn đánh dấu "qua filter rồi thì không còn biết trước số phần tử", vì không biết bao nhiêu phần tử sẽ bị loại.
+
+Chính vì vậy intermediate operation được gọi là **lazy**: nếu không có terminal operation, không bộ nhận nào được tạo và không phần tử nào được đọc.
+
+**Pha 2: terminal operation nối các bộ nhận, đi từ cuối lên đầu.** Khi bạn gọi một terminal operation như `findFirst`, nó tạo bộ nhận của riêng nó, rồi đi ngược từ stage cuối về stage đầu, nhờ mỗi stage bọc bộ nhận hiện tại vào trong bộ nhận của stage đó. Với pipeline `filter → map → findFirst`, các bước diễn ra như sau: bắt đầu với bộ nhận của `findFirst`; stage `map` bọc nó thành `map → findFirst`; stage `filter` bọc tiếp thành `filter → map → findFirst`.
+
+Kết quả là một chuỗi bộ nhận lồng nhau. Một phần tử được đẩy vào bộ nhận của filter sẽ chạy predicate; nếu qua, nó được chuyển ngay sang bộ nhận của map, rồi của findFirst. Đây là lý do stream xử lý **theo chiều dọc**: từng phần tử đi hết cả chuỗi rồi mới tới phần tử sau. Không có list trung gian nào được tạo ra giữa các bước.
+
+**Pha 3: đẩy dữ liệu vào chuỗi bộ nhận.** Bước cuối là lấy phần tử từ nguồn và đẩy vào bộ nhận đầu tiên. Cách đẩy phụ thuộc vào việc pipeline có thao tác **short-circuit** (có thể dừng sớm khi đã có đáp án) hay không:
+
+- **Không có short-circuit** (pipeline kết thúc bằng `collect`, `count`...): báo "chuẩn bị", đẩy toàn bộ phần tử một lèo, rồi báo "hết". Không hỏi han gì giữa chừng.
+- **Có short-circuit** (`findFirst`, `anyMatch`, `limit`...): trước **mỗi** phần tử, hỏi chuỗi bộ nhận "có muốn dừng không?"; nếu chưa muốn dừng thì đẩy đúng một phần tử vào; lặp lại cho tới khi bộ nhận muốn dừng hoặc hết phần tử.
+
+Bộ nhận của `findFirst` trả lời câu hỏi "có muốn dừng không" rất đơn giản: đã có giá trị thì dừng.
+
+**Nếu muốn nhìn ba pha này trong mã nguồn:** bốn đoạn dưới là nguyên văn hoặc rút gọn từ JDK, theo đúng thứ tự pha 1 → pha 2 → pha 3 → bộ nhận của `findFirst`. Đây là phần để đối chiếu, không cần nhớ tên class hay method:
 
 ```java
-// java.util.stream.ReferencePipeline.filter (nguyên văn)
+// Pha 1 — java.util.stream.ReferencePipeline.filter (nguyên văn)
 public final Stream<P_OUT> filter(Predicate<? super P_OUT> predicate) {
     Objects.requireNonNull(predicate);
     return new StatelessOp<>(this, StreamShape.REFERENCE,
-            StreamOpFlag.NOT_SIZED) {
+            StreamOpFlag.NOT_SIZED) {                       // "không còn biết trước số phần tử"
         @Override
-        Sink<P_OUT> opWrapSink(int flags, Sink<P_OUT> sink) {
+        Sink<P_OUT> opWrapSink(int flags, Sink<P_OUT> sink) { // công thức dựng bộ nhận
             return new Sink.ChainedReference<>(sink) {
                 @Override
                 public void begin(long size) {
@@ -1259,7 +1318,7 @@ public final Stream<P_OUT> filter(Predicate<? super P_OUT> predicate) {
                 @Override
                 public void accept(P_OUT u) {
                     if (predicate.test(u))
-                        downstream.accept(u);
+                        downstream.accept(u);               // qua predicate thì chuyển cho bộ nhận kế tiếp
                 }
             };
         }
@@ -1267,38 +1326,24 @@ public final Stream<P_OUT> filter(Predicate<? super P_OUT> predicate) {
 }
 ```
 
-Để đọc đoạn này, bạn cần biết khái niệm **Sink**. Sink là một "bộ nhận phần tử" với bốn method: `begin` (chuẩn bị nhận), `accept` (nhận một phần tử), `end` (đã hết phần tử), và `cancellationRequested` (hỏi "có muốn dừng sớm không?"). Mỗi sink giữ một tham chiếu tới sink kế tiếp, tên là `downstream`.
-
-Giờ đọc lại mã: `filter` không duyệt phần tử nào. Nó chỉ trả về một stage mới, và stage này biết cách **bọc** một sink: tạo ra một sink mới mà `accept` sẽ chạy predicate, đúng thì chuyển phần tử cho `downstream`, sai thì bỏ qua. Cờ `NOT_SIZED` báo cho các bước sau rằng qua filter rồi thì không còn biết trước số phần tử. Method `begin` cũng phản ánh điều đó khi truyền `-1` (không biết kích thước) xuống dưới.
-
-Chính vì vậy intermediate operation được gọi là **lazy**: nếu không có terminal operation, không sink nào được tạo và không phần tử nào được đọc.
-
-**Pha 2: terminal operation nối các sink, đi từ cuối lên đầu.** Khi bạn gọi một terminal operation như `findFirst`, nó tạo sink của riêng nó, rồi nhờ method `wrapSink` dưới đây bọc dần các sink của những stage phía trước:
-
 ```java
-// java.util.stream.AbstractPipeline.wrapSink (nguyên văn)
+// Pha 2 — java.util.stream.AbstractPipeline.wrapSink (nguyên văn)
 final <P_IN> Sink<P_IN> wrapSink(Sink<E_OUT> sink) {
     Objects.requireNonNull(sink);
     for ( @SuppressWarnings("rawtypes") AbstractPipeline p=AbstractPipeline.this; p.depth > 0; p=p.previousStage) {
-        sink = p.opWrapSink(p.previousStage.combinedFlags, sink);
+        sink = p.opWrapSink(p.previousStage.combinedFlags, sink);   // đi ngược, bọc dần
     }
     return (Sink<P_IN>) sink;
 }
 ```
 
-Vòng `for` bắt đầu từ stage cuối cùng và đi ngược về trước (`p = p.previousStage`). Ở mỗi stage, nó gọi `opWrapSink` để bọc sink hiện tại vào trong sink của stage đó. Với pipeline `filter → map → findFirst`, các bước diễn ra như sau: bắt đầu với `findSink`; stage `map` bọc nó thành `mapSink → findSink`; stage `filter` bọc tiếp thành `filterSink → mapSink → findSink`.
-
-Kết quả là một chuỗi sink lồng nhau. Một phần tử được đẩy vào `filterSink.accept` sẽ chạy predicate; nếu qua, nó được chuyển ngay sang `mapSink.accept`, rồi `findSink.accept`. Đây là lý do stream xử lý **theo chiều dọc**: từng phần tử đi hết cả chuỗi rồi mới tới phần tử sau. Không có list trung gian nào được tạo ra giữa các bước.
-
-**Pha 3: đẩy dữ liệu vào chuỗi sink.** Bước cuối là lấy phần tử từ nguồn và đẩy vào sink đầu tiên. Cách đẩy phụ thuộc vào việc pipeline có thao tác **short-circuit** (có thể dừng sớm khi đã có đáp án) hay không:
-
 ```java
-// java.util.stream.AbstractPipeline.copyInto (nguyên văn)
+// Pha 3 — java.util.stream.AbstractPipeline.copyInto (nguyên văn)
 final <P_IN> void copyInto(Sink<P_IN> wrappedSink, Spliterator<P_IN> spliterator) {
     Objects.requireNonNull(wrappedSink);
 
     if (!StreamOpFlag.SHORT_CIRCUIT.isKnown(getStreamAndOpFlags())) {
-        wrappedSink.begin(spliterator.getExactSizeIfKnown());
+        wrappedSink.begin(spliterator.getExactSizeIfKnown());   // không short-circuit: đẩy một lèo
         spliterator.forEachRemaining(wrappedSink);
         wrappedSink.end();
     }
@@ -1310,48 +1355,45 @@ final <P_IN> void copyInto(Sink<P_IN> wrappedSink, Spliterator<P_IN> spliterator
 // java.util.stream.ReferencePipeline.forEachWithCancel (nguyên văn)
 final boolean forEachWithCancel(Spliterator<P_OUT> spliterator, Sink<P_OUT> sink) {
     boolean cancelled;
-    do { } while (!(cancelled = sink.cancellationRequested()) && spliterator.tryAdvance(sink));
+    do { } while (!(cancelled = sink.cancellationRequested()) && spliterator.tryAdvance(sink)); // hỏi rồi mới đẩy 1 phần tử
     return cancelled;
 }
 ```
-
-Đọc `copyInto` theo hai nhánh:
-
-- **Không có short-circuit** (pipeline kết thúc bằng `collect`, `count`...): gọi `begin`, đẩy toàn bộ phần tử bằng `forEachRemaining`, rồi gọi `end`. Không hỏi han gì giữa chừng.
-- **Có short-circuit** (`findFirst`, `anyMatch`, `limit`...): chuyển sang `forEachWithCancel`. Vòng `do-while` rỗng trong đó trông lạ nhưng đọc được như sau: trước **mỗi** phần tử, hỏi sink `cancellationRequested()`; nếu sink chưa muốn dừng thì `tryAdvance` đẩy đúng một phần tử vào; lặp lại cho tới khi sink muốn dừng hoặc hết phần tử.
-
-Sink của `findFirst` trả lời câu hỏi "có muốn dừng không" rất đơn giản: đã có giá trị thì dừng.
 
 ```java
 // java.util.stream.FindOps.FindSink (rút gọn)
 boolean hasValue;
 public void accept(T value) { if (!hasValue) { hasValue = true; this.value = value; } }
-public boolean cancellationRequested() { return hasValue; }
+public boolean cancellationRequested() { return hasValue; }   // đã có giá trị thì dừng
 ```
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** stage là `AbstractPipeline` (lớp con `ReferencePipeline`, `StatelessOp`, `StatefulOp`); bộ nhận là interface nội bộ `Sink` với `begin` / `accept` / `end` / `cancellationRequested`, bộ nhận kế tiếp là field `downstream`; cờ "không biết số phần tử" là `StreamOpFlag.NOT_SIZED`; pha 2 là `wrapSink` → `opWrapSink`; pha 3 là `copyInto`, nhánh short-circuit là `copyIntoWithCancel` → `forEachWithCancel` (dùng `Spliterator.tryAdvance`); bộ nhận của `findFirst` là `FindOps.FindSink`.
 
 **Theo dõi một lần chạy thật.** Ta chạy `Stream.of("a","bb","ccc","dddd").filter(len > 1).map(toUpperCase).findFirst()`, trong đó filter và map có in ra mỗi khi được gọi:
 
-| Vòng | `cancellationRequested()` | Phần tử | Diễn biến | In ra |
+| Vòng | "Có muốn dừng không?" | Phần tử | Diễn biến | In ra |
 |---|---|---|---|---|
-| 1 | false | "a" | filter: độ dài 1, bị loại, dừng ở filterSink | `filter a` |
-| 2 | false | "bb" | filter qua → map thành "BB" → findSink lưu, `hasValue = true` | `filter bb`, `map bb` |
-| 3 | **true** | | vòng lặp dừng, "ccc" và "dddd" không bao giờ được đọc | |
+| 1 | không | "a" | filter: độ dài 1, bị loại, dừng ở bộ nhận của filter | `filter a` |
+| 2 | không | "bb" | filter qua → map thành "BB" → bộ nhận của findFirst lưu lại, giờ đã "có giá trị" | `filter bb`, `map bb` |
+| 3 | **có** | | vòng lặp dừng, "ccc" và "dddd" không bao giờ được đọc | |
 
 Kết quả là `Optional[BB]`. Để ý cột "In ra": "a" chỉ đi tới filter rồi dừng; "bb" đi hết cả chuỗi; còn "ccc" và "dddd" không bao giờ được đọc. Đó là **short-circuit**: dừng ngay khi đã có đáp án. Nhờ vậy stream làm việc được cả với nguồn vô hạn, ví dụ `Stream.iterate(1, i -> i + 1).filter(...).findFirst()` vẫn kết thúc.
 
-**Thao tác stateful phá vỡ cách xử lý theo chiều dọc.** Một số thao tác cần nhớ trạng thái qua nhiều phần tử, gọi là **stateful**. `sorted` là ví dụ rõ nhất: nó phải thấy **mọi** phần tử mới biết cái nào nhỏ nhất. Vì vậy sink của nó không chuyển phần tử xuống ngay trong `accept`, mà chỉ gom vào một mảng. Đến khi `end()` được gọi (hết dữ liệu) nó mới sort rồi đẩy xuống:
+**Thao tác stateful phá vỡ cách xử lý theo chiều dọc.** Một số thao tác cần nhớ trạng thái qua nhiều phần tử, gọi là **stateful**. `sorted` là ví dụ rõ nhất: nó phải thấy **mọi** phần tử mới biết cái nào nhỏ nhất. Vì vậy bộ nhận của nó không chuyển phần tử xuống ngay khi nhận, mà chỉ gom vào một mảng. Đến khi được báo "hết dữ liệu", nó mới sort rồi đẩy xuống. Việc đẩy xuống có hai cách: nếu phía sau không có thao tác short-circuit thì đẩy hết không hỏi gì; nếu có, nó hỏi bộ nhận phía sau "có muốn dừng không?" trước mỗi phần tử.
+
+**Nếu muốn nhìn đoạn này trong mã nguồn** (để đối chiếu, không cần nhớ):
 
 ```java
 // java.util.stream.SortedOps.SizedRefSortingSink.end (nguyên văn)
 public void end() {
-    Arrays.sort(array, 0, offset, comparator);
+    Arrays.sort(array, 0, offset, comparator);              // đã thấy hết: sort
     downstream.begin(offset);
     if (!cancellationRequestedCalled) {
-        for (int i = 0; i < offset; i++)
+        for (int i = 0; i < offset; i++)                    // phía sau không short-circuit: đẩy hết
             downstream.accept(array[i]);
     }
     else {
-        for (int i = 0; i < offset && !downstream.cancellationRequested(); i++)
+        for (int i = 0; i < offset && !downstream.cancellationRequested(); i++)   // có: hỏi trước mỗi phần tử
             downstream.accept(array[i]);
     }
     downstream.end();
@@ -1359,9 +1401,9 @@ public void end() {
 }
 ```
 
-Đoạn mã có hai vòng `for` đẩy phần tử xuống. Vòng thứ nhất đẩy hết không hỏi gì. Vòng thứ hai, dùng khi phía sau có thao tác short-circuit, kiểm tra `downstream.cancellationRequested()` trước mỗi phần tử.
+> 📎 **Để tra mã nguồn (không cần thuộc):** bộ nhận của `sorted` là `SortedOps.SizedRefSortingSink` (biến thể không biết kích thước: `RefSortingSink`), stage là `SortedOps.OfRef` (một `StatefulOp`).
 
-Thử chạy thật `filter → sorted → map → findFirst` trên `"dddd","a","bb","ccc"`: dòng in của filter xuất hiện cho **cả 4** phần tử, nhưng dòng in của map chỉ xuất hiện **1** lần. Từ đó rút ra quy tắc: mọi thứ **trước** `sorted` mất khả năng dừng sớm, phải xử lý hết toàn bộ đầu vào (và `sorted` trên một stream vô hạn sẽ treo mãi). Còn phần **sau** `sorted` vẫn dừng sớm được, nhờ vòng `for` thứ hai có kiểm tra `cancellationRequested`.
+Thử chạy thật `filter → sorted → map → findFirst` trên `"dddd","a","bb","ccc"`: dòng in của filter xuất hiện cho **cả 4** phần tử, nhưng dòng in của map chỉ xuất hiện **1** lần. Từ đó rút ra quy tắc: mọi thứ **trước** `sorted` mất khả năng dừng sớm, phải xử lý hết toàn bộ đầu vào (và `sorted` trên một stream vô hạn sẽ treo mãi). Còn phần **sau** `sorted` vẫn dừng sớm được, nhờ cách đẩy thứ hai có hỏi "có muốn dừng không?" trước mỗi phần tử.
 
 **Collector là gì?** `collect` là terminal operation phổ biến nhất, và nó nhận vào một `Collector`. Một Collector được tạo từ bốn hàm:
 
@@ -1397,7 +1439,7 @@ Map<String, Trade> latestById = trades.stream()
 
 ### 7.3. Vì sao thiết kế như vậy — trade-off
 
-**Vì sao stream lazy và xử lý theo chiều dọc?** Để **gộp vòng lặp** (loop fusion). Nhờ cách nối sink ở trên, cả pipeline `filter → map → findFirst` chỉ là một vòng lặp duy nhất: không tạo list trung gian sau mỗi bước, và dừng được ngay khi có đáp án. Cái giá phải trả có hai phần. Thứ nhất, một stream chỉ dùng được **một lần**: sau terminal operation, chuỗi sink đã được nối và nguồn đã bị đọc hết, nên gọi terminal lần hai sẽ ném `IllegalStateException: stream has already been operated upon or closed`. Thứ hai, debug khó hơn vòng `for`: stack trace dài với nhiều lớp nội bộ, và phải đặt breakpoint bên trong lambda.
+**Vì sao stream lazy và xử lý theo chiều dọc?** Để **gộp vòng lặp** (loop fusion). Nhờ cách nối các bộ nhận ở trên, cả pipeline `filter → map → findFirst` chỉ là một vòng lặp duy nhất: không tạo list trung gian sau mỗi bước, và dừng được ngay khi có đáp án. Cái giá phải trả có hai phần. Thứ nhất, một stream chỉ dùng được **một lần**: sau terminal operation, chuỗi bộ nhận đã được nối và nguồn đã bị đọc hết, nên gọi terminal lần hai sẽ ném `IllegalStateException: stream has already been operated upon or closed`. Thứ hai, debug khó hơn vòng `for`: stack trace dài với nhiều lớp nội bộ, và phải đặt breakpoint bên trong lambda.
 
 **Vì sao Java không có thứ tương đương `IQueryable`?** Vì Stream là một thư viện thuần runtime, chạy trên `Iterator`/`Spliterator`. Lambda trong Java được biên dịch thành bytecode bình thường. Trong C#, lambda truyền cho `IQueryable` được biên dịch thành **cây biểu thức** (expression tree), một cấu trúc dữ liệu mô tả biểu thức, và EF đọc cấu trúc đó để sinh SQL. Java không có cơ chế này, nên không có cách nào dịch `filter(o -> ...)` sang SQL. Muốn lọc ở DB, bạn dùng query method của Spring Data, JPQL, Criteria/Specification hoặc QueryDSL.
 
@@ -1441,11 +1483,11 @@ Một bẫy liên quan là logic đặt trong `peek` có thể **không chạy**
 
 ### 7.6. Trả lời mẫu
 
-**Bản 30 giây.** *"Stream là một pipeline gồm nguồn dữ liệu, các intermediate operation lazy, và một terminal operation để kích hoạt. Intermediate chỉ dựng các stage; đến terminal mới nối chúng thành chuỗi Sink và đẩy dữ liệu qua. Mỗi phần tử đi hết chuỗi rồi mới tới phần tử sau, nên findFirst dừng sớm được, còn sorted thì phải đọc hết đầu vào. Stream chỉ dùng được một lần và chạy trong bộ nhớ, không dịch sang SQL như IQueryable. toMap gặp key trùng thì ném exception, nên tôi luôn truyền merge function. Parallel stream chạy trên commonPool dùng chung cho cả JVM, nên tôi không bao giờ làm I/O chặn trong đó."*
+**Bản 30 giây.** *"Stream là một pipeline gồm nguồn dữ liệu, các intermediate operation lazy, và một terminal operation để kích hoạt. Intermediate chỉ dựng các stage; đến terminal mới nối chúng thành một chuỗi bộ nhận (sink) và đẩy dữ liệu qua. Mỗi phần tử đi hết chuỗi rồi mới tới phần tử sau, nên findFirst dừng sớm được, còn sorted thì phải đọc hết đầu vào. Stream chỉ dùng được một lần và chạy trong bộ nhớ, không dịch sang SQL như IQueryable. toMap gặp key trùng thì ném exception, nên tôi luôn truyền merge function. Parallel stream chạy trên commonPool dùng chung cho cả JVM, nên tôi không bao giờ làm I/O chặn trong đó."*
 
-**Bản 2 phút.** *"Bên trong, mỗi intermediate operation như filter chỉ tạo một stage trỏ về stage trước, biết cách bọc một Sink, chứ không duyệt gì. Khi gọi terminal, stream đi từ stage cuối ngược lên đầu để nối thành chuỗi filterSink, mapSink, findSink, rồi đẩy từng phần tử từ nguồn vào sink đầu tiên.*
+**Bản 2 phút.** *"Bên trong, mỗi intermediate operation như filter chỉ tạo một stage trỏ về stage trước, biết cách dựng một bộ nhận phần tử (sink), chứ không duyệt gì. Khi gọi terminal, stream đi từ stage cuối ngược lên đầu để nối thành chuỗi bộ nhận của filter, map, findFirst, rồi đẩy từng phần tử từ nguồn vào bộ nhận đầu tiên.*
 
-*Nếu pipeline có thao tác short-circuit, trước mỗi phần tử nó hỏi sink có muốn dừng chưa. Sink của findFirst trả lời có ngay khi đã có giá trị. Vì vậy với a, bb, ccc, dddd, chỉ có filter a, filter bb, map bb được in ra rồi dừng. Thao tác stateful như sorted thì gom hết phần tử vào mảng, đến khi hết dữ liệu mới sort và đẩy xuống; mọi thứ trước sorted phải xử lý hết, phần sau vẫn dừng sớm được. Thiết kế này gộp tất cả thành một vòng lặp và không tạo collection trung gian; cái giá là stream chỉ dùng một lần.*
+*Nếu pipeline có thao tác short-circuit, trước mỗi phần tử nó hỏi chuỗi bộ nhận có muốn dừng chưa. Bộ nhận của findFirst trả lời có ngay khi đã có giá trị. Vì vậy với a, bb, ccc, dddd, chỉ có filter a, filter bb, map bb được in ra rồi dừng. Thao tác stateful như sorted thì gom hết phần tử vào mảng, đến khi hết dữ liệu mới sort và đẩy xuống; mọi thứ trước sorted phải xử lý hết, phần sau vẫn dừng sớm được. Thiết kế này gộp tất cả thành một vòng lặp và không tạo collection trung gian; cái giá là stream chỉ dùng một lần.*
 
 *Với Collectors, tôi dùng groupingBy kèm các collector con như counting hay mapping. Với toMap tôi luôn truyền merge function, vì key trùng sẽ ném IllegalStateException, và value null thì NPE.*
 
@@ -1475,6 +1517,8 @@ Nhưng mỗi lần gọi, kể cả khi user đã tồn tại, hệ thống vẫ
 
 ### 8.2. Bên trong hoạt động thế nào — đi từng bước
 
+**Cần nhớ:** eager evaluation (đối số được tính trước khi gọi method), `orElse` / `orElseGet` / `orElseThrow`, `map` / `flatMap`, Optional chỉ dùng làm kiểu trả về.
+
 **`orElse` có gì sai?** Hãy nhìn mã thật của hai method. Chúng gần như giống hệt nhau:
 
 ```java
@@ -1488,17 +1532,17 @@ public T orElseGet(Supplier<? extends T> supplier) {
 }
 ```
 
-Bản thân `orElse` không gọi hàm nào cả: nó chỉ chọn giữa `value` và `other`. Vấn đề không nằm trong `orElse`, mà nằm ở **thứ tự tính toán của Java**: mọi đối số được tính xong **trước** khi method được gọi (gọi là eager evaluation). Để có giá trị `other` truyền vào `orElse`, Java phải chạy `createGuestUser(email)` trước đã. Theo dõi từng bước của `findByEmail(email).orElse(createGuestUser(email))` khi user đã tồn tại:
+Bản thân `orElse` không gọi hàm nào cả: nó chỉ chọn giữa giá trị Optional đang chứa và đối số bạn truyền vào. Vấn đề không nằm trong `orElse`, mà nằm ở **thứ tự tính toán của Java**: mọi đối số được tính xong **trước** khi method được gọi (gọi là eager evaluation). Để có giá trị `other` truyền vào `orElse`, Java phải chạy `createGuestUser(email)` trước đã. Theo dõi từng bước của `findByEmail(email).orElse(createGuestUser(email))` khi user đã tồn tại:
 
 | Bước | Việc xảy ra | Ghi chú |
 |---|---|---|
 | 1 | `findByEmail(email)` chạy query, trả `Optional[User#42]` | |
 | 2 | Tính đối số: gọi `createGuestUser(email)` → **INSERT** user khách | Xảy ra trước khi `orElse` được gọi |
-| 3 | Gọi `orElse(guest)`: `value != null` nên trả `User#42` | `guest` bị bỏ đi, nhưng đã ghi vào DB |
+| 3 | Gọi `orElse(guest)`: Optional có giá trị nên trả `User#42` | `guest` bị bỏ đi, nhưng đã ghi vào DB |
 
 Với `orElseGet(() -> createGuestUser(email))`, đối số vẫn được tính trước, nhưng đối số giờ là một **lambda**: một object đóng gói đoạn code cần chạy, chứ không phải kết quả của đoạn code đó. Tạo lambda thì không chạy thân của nó. Thân lambda chỉ chạy khi ai đó gọi `supplier.get()`, và `orElseGet` chỉ gọi nó trong nhánh Optional rỗng.
 
-**Optional bên trong là gì?** Rất đơn giản: một class `final` chỉ có một field `private final T value`. `Optional.empty()` trả về một object rỗng duy nhất dùng chung (singleton). Optional thuộc loại **value-based class**, nghĩa là bạn chỉ nên quan tâm tới giá trị nó chứa, không nên dựa vào danh tính object: đừng so sánh bằng `==`, đừng `synchronized` trên nó, đừng dùng identity hash của nó.
+**Optional bên trong là gì?** Rất đơn giản: một class `final` chỉ có một field `private final` giữ giá trị (hoặc `null` nếu rỗng). `Optional.empty()` trả về một object rỗng duy nhất dùng chung (singleton). Optional thuộc loại **value-based class**, nghĩa là bạn chỉ nên quan tâm tới giá trị nó chứa, không nên dựa vào danh tính object: đừng so sánh bằng `==`, đừng `synchronized` trên nó, đừng dùng identity hash của nó.
 
 Các thao tác chính được dùng như sau:
 
@@ -1593,6 +1637,8 @@ Thiết kế này có hai điểm yếu. Thứ nhất, field nào có nghĩa l�
 ### 9.2. Bên trong hoạt động thế nào — đi từng bước
 
 Có ba mảnh ghép, mỗi mảnh giải quyết một phần: record để mỗi trạng thái chỉ chứa đúng dữ liệu của nó, sealed để liệt kê đóng các trạng thái có thể có, và switch pattern matching để xử lý từng trạng thái với sự kiểm tra của compiler.
+
+**Cần nhớ:** record (canonical / compact constructor, bất biến nông), `sealed` + `permits`, record pattern, guard `when`, exhaustiveness.
 
 **Record (Java 16): class chở dữ liệu mà compiler viết hộ.** Khi bạn khai báo `record Success(String txId, long amount) {}`, compiler sinh ra:
 
@@ -1729,6 +1775,8 @@ Bạn chọn interface, abstract class, hay cả hai? Và chọn thế nào đ�
 
 ### 10.2. Bên trong hoạt động thế nào — đi từng bước
 
+**Cần nhớ:** default method, Template Method, overloading chọn lúc compile / overriding chọn lúc runtime, static method chỉ bị che (hiding), composition hơn inheritance (fragile base class).
+
 **Interface đã thay đổi thế nào qua các phiên bản?** Trước Java 8, interface chỉ có method abstract và hằng số. Java 8 thêm **default method** (method có thân sẵn, class implement không cần viết lại) và **static method**. Java 9 thêm **private method**, để các default method dùng chung code mà không lộ ra ngoài.
 
 Default method ra đời vì một lý do rất cụ thể. Đội JDK muốn thêm `stream()`, `forEach`, `removeIf` vào `Collection` và `Iterable`. Nhưng nếu thêm dưới dạng method abstract, mọi class trên thế giới đang implement các interface đó sẽ lỗi compile ngay. Default method cho phép **tiến hóa interface** mà không phá code cũ. Đó cũng đúng là thứ yêu cầu (c) cần.
@@ -1775,10 +1823,12 @@ print(o);          // in "Object": overload chọn LÚC COMPILE theo kiểu KHAI
 
 Dù object thật là một `String`, kết quả vẫn in "Object". Lý do:
 
-- **Overloading** (nhiều method cùng tên, khác tham số) được **compiler** chọn lúc biên dịch, dựa trên kiểu **khai báo** của đối số. Biến `o` khai báo là `Object`, nên compiler chọn `print(Object)` và ghi cứng lựa chọn đó vào bytecode (`invokevirtual print:(Ljava/lang/Object;)V`). Lúc chạy, JVM không xét lại.
-- **Overriding** (class con định nghĩa lại method của class cha) được chọn **lúc runtime**, dựa trên kiểu **thật** của object. Lệnh `invokevirtual` hay `invokeinterface` tra trong **vtable/itable** (bảng method mà mỗi class có, cho biết method nào thật sự được gọi) của object thật.
+- **Overloading** (nhiều method cùng tên, khác tham số) được **compiler** chọn lúc biên dịch, dựa trên kiểu **khai báo** của đối số. Biến `o` khai báo là `Object`, nên compiler chọn `print(Object)` và ghi cứng lựa chọn đó vào bytecode. Lúc chạy, JVM không xét lại.
+- **Overriding** (class con định nghĩa lại method của class cha) được chọn **lúc runtime**, dựa trên kiểu **thật** của object. Lúc gọi, JVM tra trong **bảng method ảo** (vtable: bảng mà mỗi class có, cho biết method nào thật sự được gọi) của class thật của object.
 
-Trong Java, mọi instance method không phải `private`, `static` hay `final` đều mặc định là virtual (có thể override). C# thì ngược lại, phải ghi rõ `virtual`. Còn method `static` thì không override được, chỉ bị **che** (hiding): với `Parent p = new Child(); p.who()`, nếu `who` là static thì bản của `Parent` được gọi, vì static method được chọn theo kiểu khai báo (lệnh `invokestatic`).
+Trong Java, mọi instance method không phải `private`, `static` hay `final` đều mặc định là virtual (có thể override). C# thì ngược lại, phải ghi rõ `virtual`. Còn method `static` thì không override được, chỉ bị **che** (hiding): với `Parent p = new Child(); p.who()`, nếu `who` là static thì bản của `Parent` được gọi, vì static method được chọn theo kiểu khai báo, ngay lúc compile.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** trong bytecode (xem bằng `javap -c`), lời gọi overload được ghi cứng kèm descriptor, ví dụ `invokevirtual print:(Ljava/lang/Object;)V`; instance method gọi qua `invokevirtual` (qua class) hoặc `invokeinterface` (qua interface, tra bảng itable); static method gọi qua `invokestatic`, không tra bảng nào.
 
 **Khi hai interface cùng có một default method thì sao?** Đây là bài toán "kim cương" (diamond): một class implement hai interface, và cả hai đều có default method `hello()`. Java giải quyết theo ba quy tắc, áp dụng theo thứ tự:
 
@@ -1864,6 +1914,8 @@ Dev nghĩ "object được truyền theo tham chiếu, nên trong method sửa �
 
 ### 11.2. Bên trong hoạt động thế nào — đi từng bước
 
+**Cần nhớ:** pass-by-value, reference (biến object chỉ chứa reference), sửa nội dung object khác gán lại tham số, effectively final.
+
 **Hai cách truyền tham số khác nhau thế nào?** Có hai mô hình:
 
 - **Pass-by-value**: khi gọi method, giá trị của đối số được **copy** vào tham số. Tham số là một biến local hoàn toàn mới, nằm trong stack frame của method.
@@ -1942,7 +1994,9 @@ Ngoài chuyện NPE, boxing còn tốn hiệu năng: một biến cộng dồn k
 
 Về `this`: trong lambda, `this` là object bao bên ngoài. Trong anonymous class thì khác, `this` là chính object anonymous đó.
 
-Về class: javac không sinh file `.class` riêng cho lambda. Thân lambda trở thành một method private trong class chứa nó, và chỗ tạo lambda là một lệnh `invokedynamic`. Lần đầu lệnh đó chạy, `LambdaMetafactory` sinh ra một class ẩn trong bộ nhớ. Lambda nào không capture gì thì chỉ có một instance duy nhất, được dùng lại mãi.
+Về class: javac không sinh file `.class` riêng cho lambda. Thân lambda trở thành một method private trong class chứa nó, và chỗ tạo lambda là một lệnh `invokedynamic`. Lần đầu lệnh đó chạy, JDK sinh ra một class ẩn trong bộ nhớ. Lambda nào không capture gì thì chỉ có một instance duy nhất, được dùng lại mãi.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** "nhà máy" sinh class ẩn cho lambda là `java.lang.invoke.LambdaMetafactory.metafactory`; method private chứa thân lambda có tên dạng `lambda$main$0` (thấy được trong stack trace).
 
 **Q5. Bốn loại method reference là gì, và bound reference có bẫy gì?** Bốn loại gồm:
 
@@ -1955,11 +2009,13 @@ Bẫy nằm ở loại bound: object được **tính ngay lúc tạo** method r
 
 **Q6. Viết Comparator bằng phép trừ thì sai ở đâu?** `(a, b) -> a.getPrice() - b.getPrice()` với giá kiểu `int` có thể bị **tràn số**. Ví dụ `Integer.MIN_VALUE - 1` tràn thành một số dương rất lớn, nên thứ tự bị đảo. Hậu quả là kết quả sort sai, và thuật toán sort của Java (TimSort) có thể ném `IllegalArgumentException: Comparison method violates its general contract!` khi phát hiện các phép so sánh mâu thuẫn nhau. Hãy dùng `Integer.compare(a, b)` hoặc `Comparator.comparingInt(Order::getPrice).thenComparing(Order::getId)`. Một bẫy đi kèm: `comparing(o -> o.getPrice()).reversed()` báo lỗi compile, vì khi có `.reversed()` phía sau, compiler không suy ra được kiểu của `o` và coi nó là `Object`. Cách sửa là ghi rõ kiểu tham số của lambda, hoặc dùng method reference.
 
-**Q7. Làm một LRU cache trong vài dòng thế nào?** LRU (least recently used) là cache bỏ đi phần tử lâu nhất chưa được dùng. `LinkedHashMap` làm được việc này gần như sẵn: nó là một HashMap có thêm danh sách liên kết đôi nối qua mọi entry. Khi tạo với `accessOrder = true`, mỗi lần `get` hay `put` sẽ chuyển entry đó về cuối danh sách. (Đây chính là việc của các hook `afterNodeAccess`/`afterNodeInsertion` mà bạn thấy trong `putVal` ở mục 1.2.) Phần còn lại là override `removeEldestEntry` để xóa phần tử đầu danh sách khi vượt giới hạn: `new LinkedHashMap<>(16, 0.75f, true) { protected boolean removeEldestEntry(Map.Entry<K,V> e) { return size() > max; } }`. Lưu ý nó không thread-safe; với `accessOrder = true`, kể cả `get` cũng sửa cấu trúc danh sách. Trên production nên dùng thư viện Caffeine.
+**Q7. Làm một LRU cache trong vài dòng thế nào?** LRU (least recently used) là cache bỏ đi phần tử lâu nhất chưa được dùng. `LinkedHashMap` làm được việc này gần như sẵn: nó là một HashMap có thêm danh sách liên kết đôi nối qua mọi entry. Khi tạo với `accessOrder = true`, mỗi lần `get` hay `put` sẽ chuyển entry đó về cuối danh sách. (HashMap chừa sẵn hai "móc" sau khi truy cập và sau khi chèn, gọi ở cuối method thêm phần tử ở mục 1.2; LinkedHashMap dùng chính hai móc đó.) Phần còn lại là override `removeEldestEntry` để xóa phần tử đầu danh sách khi vượt giới hạn: `new LinkedHashMap<>(16, 0.75f, true) { protected boolean removeEldestEntry(Map.Entry<K,V> e) { return size() > max; } }`. Lưu ý nó không thread-safe; với `accessOrder = true`, kể cả `get` cũng sửa cấu trúc danh sách. Trên production nên dùng thư viện Caffeine.
 
 **Q8. Khi nào dùng TreeMap?** Khi bạn cần tra cứu theo **khoảng**, hoặc tìm giá trị lân cận. TreeMap là một cây đỏ đen sắp xếp theo key, mọi thao tác đều O(log n). Nó implement `NavigableMap` với các method như `floorKey` (key lớn nhất không vượt quá x), `ceilingEntry`, `headMap`, `subMap`. Ví dụ biểu phí theo bậc giá trị giao dịch: `fees.floorEntry(amount)` trả ngay bậc phí áp dụng cho số tiền đó. Một lưu ý quan trọng: TreeMap dùng `compareTo` hoặc Comparator để xác định hai key có trùng không, chứ không dùng `equals`. Vì vậy một comparator "không nhất quán với equals", ví dụ chỉ so `price`, sẽ khiến hai lệnh khác nhau nhưng cùng giá bị coi là trùng, và một lệnh bị mất.
 
-**Q9. Static nested class và inner class khác gì, vì sao inner class gây rò bộ nhớ?** Inner class (class lồng không có `static`) giữ một tham chiếu ẩn tới object bao ngoài, trong bytecode tên là `this$0`. Static nested class thì không. Nếu object của inner class sống lâu, ví dụ được đưa vào cache, đăng ký làm listener, hay gửi vào thread pool, nó giữ luôn cả object bao ngoài sống theo, kể cả khi bạn tưởng đã bỏ object đó. Anonymous class cũng giữ `this` bao ngoài như vậy; lambda thì chỉ giữ khi thật sự dùng tới `this` hoặc field của object bao ngoài. Quy tắc: class lồng nào không cần truy cập object bao ngoài thì khai báo `static`.
+**Q9. Static nested class và inner class khác gì, vì sao inner class gây rò bộ nhớ?** Inner class (class lồng không có `static`) giữ một tham chiếu ẩn tới object bao ngoài. Static nested class thì không. Nếu object của inner class sống lâu, ví dụ được đưa vào cache, đăng ký làm listener, hay gửi vào thread pool, nó giữ luôn cả object bao ngoài sống theo, kể cả khi bạn tưởng đã bỏ object đó. Anonymous class cũng giữ `this` bao ngoài như vậy; lambda thì chỉ giữ khi thật sự dùng tới `this` hoặc field của object bao ngoài. Quy tắc: class lồng nào không cần truy cập object bao ngoài thì khai báo `static`.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** trong bytecode và trong heap dump, tham chiếu ẩn tới object bao ngoài là field `this$0`; hai móc của LinkedHashMap ở Q7 là `afterNodeAccess` / `afterNodeInsertion`.
 
 **Q10. Thiết kế một class bất biến cần những gì?** Effective Java (Item 17) đưa ra năm quy tắc:
 
@@ -1993,7 +2049,7 @@ Spring Boot 3.2 trở lên bật virtual thread bằng `spring.threads.virtual.e
 
 Đọc từng câu, tự trả lời thành tiếng trong 1–2 phút, rồi mở link để đối chiếu.
 
-1. Đi qua `putVal` khi `put("Aa", 1)` rồi `put("BB", 2)` vào HashMap mới: hash, index, so sánh, kết quả. → [1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+1. Đi qua từng bước khi `put("Aa", 1)` rồi `put("BB", 2)` vào HashMap mới: hash, index, so sánh, kết quả. → [1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 2. Vì sao capacity của HashMap là lũy thừa 2, và resize chia lại node thế nào? → [1.3](#13-vì-sao-thiết-kế-như-vậy--trade-off)
 3. Treeify xảy ra chính xác khi nào, và vì sao key nên Comparable? → [1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 4. Key mutable làm entry "biến mất" ra sao, và cách phát hiện trên production? → [1.4](#14-khi-chạy-thật-production-lỗi-hay-gặp-triệu-chứng-cách-phát-hiện-cách-sửa)
@@ -2009,7 +2065,7 @@ Spring Boot 3.2 trở lên bật virtual thread bằng `spring.threads.virtual.e
 14. Vì sao `@Transactional` không rollback với checked exception, và cách sửa? → [6.3](#63-vì-sao-thiết-kế-như-vậy--trade-off)
 15. Ba bẫy của `finally`, giải thích bằng cách compiler dịch finally. → [6.2](#62-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 16. try-with-resources được dịch thành gì, suppressed exception ở đâu ra? → [6.2](#62-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
-17. Stream chạy bên trong thế nào: stage, Sink, short-circuit; `sorted` ảnh hưởng gì? → [7.2](#72-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+17. Stream chạy bên trong thế nào: stage, chuỗi bộ nhận nối từ cuối lên đầu, short-circuit; `sorted` ảnh hưởng gì? → [7.2](#72-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 18. Vì sao không làm blocking I/O trong parallel stream? → [7.4](#74-khi-chạy-thật-production-lỗi-hay-gặp-triệu-chứng-cách-phát-hiện-cách-sửa)
 19. `orElse` và `orElseGet` khác nhau ở đâu, giải thích bằng quy tắc tính đối số. → [8.2](#82-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 20. Thiết kế `PaymentResult` bằng sealed + record + switch; vì sao không viết `default`? Vì sao record không làm entity? → [9](#9-record-sealed-và-pattern-matching)

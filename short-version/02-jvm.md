@@ -49,6 +49,8 @@ Trên máy tác giả, đoạn code này (lấy từ `GcLogDemo`) xử lý **54 
 
 Phần này đi theo đúng hành trình của một object: nó được đặt vào vùng nhớ nào, chiếm bao nhiêu byte, được cấp chỗ ra sao, và di chuyển qua các vùng thế nào cho tới khi bị thu hồi.
 
+**Cần nhớ:** Heap, Metaspace, stack của thread; Eden → Survivor → Old; TLAB; tenuring threshold (tuổi tối đa 15); `-Xmx`.
+
 **Bước 1: JVM chia bộ nhớ thành những vùng nào?** Điều quan trọng nhất cần nhớ là **có vùng dùng chung cho mọi thread, và có vùng riêng của từng thread**. Vùng dùng chung thì cần GC dọn và cần đồng bộ khi nhiều thread cùng ghi. Vùng riêng thì tự dọn khi method kết thúc.
 
 ```
@@ -95,9 +97,11 @@ void placeOrder(long price) {
 **Bước 2: một object thực sự chiếm bao nhiêu byte?** Câu này hay bị hỏi vì nó giải thích vì sao `List<Integer>` tốn bộ nhớ hơn `int[]` rất nhiều. Trên HotSpot 64-bit, mỗi object bắt đầu bằng một phần đầu gọi là **object header**, dài 12 byte, gồm hai phần:
 
 - **Mark word** (8 byte) là chỗ JVM ghi thông tin quản lý object: hash code, **tuổi GC** (4 bit, sẽ quay lại ở bước 5) và trạng thái khóa khi object được dùng trong `synchronized`.
-- **Klass pointer** (4 byte) trỏ tới bản mô tả class trong Metaspace, để JVM biết object này thuộc kiểu gì. Con trỏ này vốn dài 8 byte nhưng được nén xuống 4 byte (kỹ thuật **compressed class pointers**, bật mặc định).
+- **Con trỏ class** (4 byte) trỏ tới bản mô tả class trong Metaspace, để JVM biết object này thuộc kiểu gì. Con trỏ này vốn dài 8 byte nhưng được nén xuống 4 byte (kỹ thuật **compressed class pointers**, bật mặc định).
 
 Sau header là các field của object. Cuối cùng JVM thêm **padding** (byte đệm) để tổng kích thước tròn lên bội số của 8, vì HotSpot luôn đặt object ở địa chỉ chia hết cho 8. Riêng mảng có thêm 4 byte lưu độ dài.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** trong mã HotSpot và trong nhiều bài viết, con trỏ class được gọi là *klass pointer* (viết bằng chữ "k" để phân biệt cấu trúc C++ `Klass` với `java.lang.Class`).
 
 Ta tính tay vài object, rồi đối chiếu với số liệu thật. Số liệu thật lấy từ lệnh `jcmd <pid> GC.class_histogram`, lệnh này đếm số instance và tổng byte của từng class đang sống trong heap. Chương trình đo giữ 200.000 record `OrderSnapshot(long orderId, String symbol, byte[] raw)` trong một `HashMap<Long, ...>`. Mỗi reference tốn 4 byte vì JVM nén reference (giải thích ở câu hỏi nhanh Q4).
 
@@ -113,7 +117,7 @@ Hệ quả thực tế: mỗi entry của `Map<Long, OrderSnapshot>` tốn 32 by
 
 **Bước 3: `new` được cấp chỗ thế nào mà nhanh vậy?** Heap là vùng dùng chung. Nếu 200 thread cùng gọi `new` và mỗi lần phải khóa heap để giành chỗ, cấp phát sẽ thành nút cổ chai. HotSpot tránh chuyện này bằng hai kỹ thuật đi cùng nhau:
 
-- **Bump-the-pointer** ("đẩy con trỏ"). Vùng trống được giữ thành một khối liền, có một con trỏ `top` đánh dấu chỗ trống bắt đầu từ đâu. Cấp phát một object chỉ là lấy giá trị `top` hiện tại làm địa chỉ object, rồi cộng `top` thêm kích thước object. Toàn bộ chỉ tốn vài lệnh máy.
+- **Bump-the-pointer** ("đẩy con trỏ"). Vùng trống được giữ thành một khối liền, có một con trỏ đánh dấu chỗ trống bắt đầu từ đâu. Cấp phát một object chỉ là lấy vị trí con trỏ hiện tại làm địa chỉ object, rồi đẩy con trỏ lên thêm đúng kích thước object. Toàn bộ chỉ tốn vài lệnh máy.
 - **TLAB (Thread-Local Allocation Buffer)**. Mỗi thread được chia riêng một mẩu Eden gọi là TLAB, và chỉ thread đó cấp phát trong mẩu ấy. Vì không ai khác đụng vào, thread cấp phát bằng bump-the-pointer mà **không cần khóa**. Chỉ khi TLAB đầy, thread mới phải xin một mẩu mới từ Eden chung, và việc xin này dùng một lệnh atomic (CAS, so sánh rồi hoán đổi) thay vì khóa.
 
 Bạn có thể quan sát TLAB bằng cờ `-Xlog:gc+tlab=trace`. Chạy `GcLogDemo` với cờ này, thread main được cấp TLAB khoảng **60–80KB**, và kích thước này tự điều chỉnh theo tốc độ cấp phát của thread. Một dòng log như sau:
@@ -149,7 +153,9 @@ Dòng đầu chạy với cấu hình mặc định: 10 triệu lần gọi mà 
 1. Object mới sinh ra trong Eden, cụ thể là trong TLAB của thread tạo ra nó.
 2. Khi Eden đầy, JVM chạy **minor GC** (còn gọi là young GC). Object còn sống trong Eden và trong Survivor đang dùng (gọi là "from") được **copy** sang Survivor còn trống (gọi là "to"), hoặc sang Old, và tuổi của chúng tăng 1. Sau đó toàn bộ Eden coi như trống. Hai Survivor đổi vai cho nhau ở lần sau.
 3. Object có tuổi **đạt tới tenuring threshold** (ngưỡng tuổi) thì được **promote**, tức chuyển sang Old, thay vì ở lại Survivor.
-4. Tenuring threshold **không cố định ở 15**. Đầu mỗi lần young GC, JVM xem lượng object trong Survivor ở từng tuổi, rồi cộng dồn kích thước từ tuổi nhỏ đến tuổi lớn. Tuổi đầu tiên làm tổng cộng dồn vượt quá **desired survivor size** sẽ trở thành ngưỡng mới. Desired survivor size bằng dung lượng Survivor nhân với `TargetSurvivorRatio` (mặc định 50%), tức JVM muốn Survivor chỉ đầy khoảng một nửa. Mục đích của việc hạ ngưỡng là không để Survivor tràn.
+4. Tenuring threshold **không cố định ở 15**. Đầu mỗi lần young GC, JVM xem lượng object trong Survivor ở từng tuổi, rồi cộng dồn kích thước từ tuổi nhỏ đến tuổi lớn. Tuổi đầu tiên làm tổng cộng dồn vượt quá **desired survivor size** sẽ trở thành ngưỡng mới. Desired survivor size mặc định bằng **50%** dung lượng Survivor, tức JVM muốn Survivor chỉ đầy khoảng một nửa. Mục đích của việc hạ ngưỡng là không để Survivor tràn.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** tỉ lệ 50% là cờ `-XX:TargetSurvivorRatio`; tuổi tối đa là cờ `-XX:MaxTenuringThreshold`.
 
 Quy tắc thứ 4 nghe trừu tượng, nên ta xem nó diễn ra trong log thật. Đây là log của `GcLogDemo` chạy với G1, cờ `-Xmx256m -Xlog:gc*,gc+age=trace`. G1 chia heap thành các ô 1MB gọi là region (mục 3), và lúc đầu chỉ có 1 region làm Survivor:
 
@@ -222,7 +228,7 @@ GC(142) Pause Young (Normal) (G1 Evacuation Pause) 164M->17M(256M) 2.344ms
 Đáp: Cả hai đều 16 byte trên HotSpot 64-bit, với compressed oops và compressed class pointers bật (mặc định khi heap dưới khoảng 32GB). `Object` gồm 12 byte header cộng 4 byte padding cho tròn bội số 8. `Integer` gồm 12 byte header cộng 4 byte cho field `int`. Tức một `Integer` tốn gấp 4 lần một `int`, chưa kể 4 byte reference trỏ tới nó trong mảng của `ArrayList`. ⚠️ Java 24 có cờ thử nghiệm `-XX:+UseCompactObjectHeaders` (Project Lilliput) nén header còn 8 byte, nên con số này có thể thay đổi ở các bản mới.
 
 **Hỏi: Object có bao giờ được cấp phát thẳng vào Old không?**
-Đáp: Có. Với G1, object có kích thước từ **nửa region trở lên** được gọi là **humongous** và được cấp phát thẳng vào các region riêng thuộc Old (mục 3). Với Serial/Parallel, object lớn hơn `-XX:PretenureSizeThreshold` (nếu bạn đặt cờ này), hoặc không vừa young gen, cũng vào thẳng Old. Ngoài ra object còn bị đẩy sang Old khi Survivor không đủ chỗ trong lúc GC.
+Đáp: Có. Với G1, object có kích thước từ **nửa region trở lên** được gọi là **humongous** và được cấp phát thẳng vào các region riêng thuộc Old (mục 3). Với Serial/Parallel, object lớn hơn một ngưỡng kích thước do bạn tự cấu hình (mặc định không bật), hoặc không vừa young gen, cũng vào thẳng Old. Ngoài ra object còn bị đẩy sang Old khi Survivor không đủ chỗ trong lúc GC.
 
 **Hỏi: Vì sao không nên dùng object pool cho DTO để "giảm GC"?**
 Đáp: Vì object chết trẻ gần như miễn phí với copying GC: chỉ object sống mới tốn công copy, còn cấp phát trong TLAB chỉ là tăng một con trỏ. Pool làm điều ngược lại. Nó biến object chết trẻ thành object sống lâu, khiến chúng bị promote sang Old và làm chu kỳ dọn Old đắt hơn. Nó thêm chi phí đồng bộ khi mượn và trả. Và nếu quên reset trạng thái, dữ liệu của request này có thể lộ sang request khác. Pool chỉ đáng dùng cho tài nguyên thật sự đắt như connection, thread, hay buffer lớn dùng direct memory.
@@ -231,13 +237,13 @@ GC(142) Pause Young (Normal) (G1 Evacuation Pause) 164M->17M(256M) 2.344ms
 Đáp: Không, HotSpot không cấp phát object trên stack. C2 dùng **scalar replacement**: tách object thành các biến local độc lập, và object biến mất hoàn toàn. Nếu object có thoát khỏi method nhưng không thoát khỏi thread, C2 vẫn có thể bỏ lock `synchronized` trên nó, tối ưu này gọi là **lock elision**. Escape analysis chỉ áp dụng cho code đã được C2 biên dịch, nên trong lúc warm-up object vẫn được cấp phát bình thường. Và nếu object được truyền vào một method mà JIT không inline được, nó bị coi là đã thoát.
 
 **Hỏi: Tenuring threshold đọc ở đâu và khi nào nó bị hạ?**
-Đáp: Bật `-Xlog:gc+age=trace` (trên Java 8 là `-XX:+PrintTenuringDistribution`). Dòng `Desired survivor size X bytes, new threshold N` cho biết ngưỡng hiện tại, còn bảng `age 1, age 2...` cho biết có bao nhiêu byte ở mỗi tuổi. Ngưỡng bị hạ khi tổng cộng dồn theo tuổi vượt quá dung lượng Survivor nhân `TargetSurvivorRatio`. Nếu thấy ngưỡng thường xuyên chỉ là 1 hoặc 2, Survivor đang quá chật so với lượng object sống trung bình của ứng dụng.
+Đáp: Bật `-Xlog:gc+age=trace` (trên Java 8 là `-XX:+PrintTenuringDistribution`). Dòng `Desired survivor size X bytes, new threshold N` cho biết ngưỡng hiện tại, còn bảng `age 1, age 2...` cho biết có bao nhiêu byte ở mỗi tuổi. Ngưỡng bị hạ khi tổng cộng dồn theo tuổi vượt quá khoảng một nửa dung lượng Survivor (tỉ lệ mặc định 50%). Nếu thấy ngưỡng thường xuyên chỉ là 1 hoặc 2, Survivor đang quá chật so với lượng object sống trung bình của ứng dụng.
 
 ### 1.6. Trả lời mẫu
 
 **Bản 30 giây.** "Heap và Metaspace là vùng dùng chung giữa các thread. Heap chứa mọi object, còn Metaspace chứa metadata của class, nằm trong native memory từ Java 8. Mỗi thread có stack riêng, gồm các frame chứa biến local. Khi `new`, object được cấp phát trong TLAB của thread ở Eden, chỉ là tăng một con trỏ nên rất rẻ. Mỗi lần minor GC, object còn sống được copy sang Survivor và tăng một tuổi. Khi đạt tenuring threshold thì nó được promote sang Old; ngưỡng tối đa là 15 vì tuổi lưu trong 4 bit, và JVM hạ ngưỡng xuống khi Survivor chật."
 
-**Bản 2 phút.** "JVM có vùng dùng chung là heap, Metaspace, code cache, và vùng riêng của từng thread là stack và PC register. Một điểm hay bị nói sai: biến local, kể cả biến primitive hay reference, nằm trong frame; còn object và mọi field của nó, kể cả field primitive, nằm trên heap. Mỗi object trên HotSpot có header 12 byte, gồm mark word lưu hash, trạng thái lock và tuổi GC 4 bit, cộng klass pointer trỏ tới class; vì thế một `Integer` tốn 16 byte.
+**Bản 2 phút.** "JVM có vùng dùng chung là heap, Metaspace, code cache, và vùng riêng của từng thread là stack và PC register. Một điểm hay bị nói sai: biến local, kể cả biến primitive hay reference, nằm trong frame; còn object và mọi field của nó, kể cả field primitive, nằm trên heap. Mỗi object trên HotSpot có header 12 byte, gồm mark word lưu hash, trạng thái lock và tuổi GC 4 bit, cộng con trỏ tới class; vì thế một `Integer` tốn 16 byte.
 
 Khi `new`, thread cấp phát trong TLAB riêng của nó ở Eden bằng cách đẩy con trỏ, không cần lock. Với code đã qua C2, escape analysis còn có thể xóa hẳn việc cấp phát. Khi Eden đầy, minor GC copy object sống sang Survivor. Chi phí chỉ tỉ lệ với lượng object sống, nên dọn 150MB rác có thể chỉ mất 2–3ms. Mỗi lần sống sót tuổi tăng một, tới ngưỡng thì promote sang Old.
 
@@ -260,6 +266,8 @@ Service quản lý đơn hàng có quan hệ hai chiều: `Order` giữ `Custome
 ### 2.2. Bên trong hoạt động thế nào — đi từng bước
 
 Để trả lời bài toán, trước hết cần biết GC định nghĩa "rác" thế nào. Sau đó ta xem hai vấn đề khó hơn: làm sao GC đánh dấu đúng khi ứng dụng vẫn đang sửa các reference, và vì sao có những lúc GC buộc phải dừng mọi thread.
+
+**Cần nhớ:** GC roots, reachability, tri-color marking, barrier (G1 dùng SATB), stop-the-world, safepoint.
 
 **GC không đếm reference, mà đi tìm những gì còn tới được.** Cách làm này gọi là **reachability analysis** (phân tích khả năng tiếp cận). GC bắt đầu từ một tập điểm xuất phát gọi là **GC roots**, là những chỗ chắc chắn còn đang được dùng. Từ đó nó đi theo mọi reference như duyệt một đồ thị, và đánh dấu "sống" cho mọi object gặp được trên đường. Object nào không được đánh dấu là rác, **kể cả khi chúng trỏ lẫn nhau**. GC roots gồm:
 
@@ -319,7 +327,9 @@ Lời giải là **barrier**: một đoạn code nhỏ mà JIT chèn vào ngay t
 3. Chỉ khi **thread cuối cùng** đã dừng, GC mới bắt đầu làm việc.
 4. Xong việc, JVM cho tất cả chạy tiếp.
 
-Khoảng thời gian từ bước 1 tới bước 3 gọi là **time-to-safepoint (TTSP)**. Pause mà ứng dụng cảm nhận được bằng TTSP cộng thời gian GC thật sự làm việc. TTSP thường rất nhỏ, nhưng có trường hợp lớn bất thường. Ví dụ một vòng lặp đếm bằng biến `int` chạy rất lâu: JIT biết chắc vòng lặp này sẽ kết thúc nên có thể bỏ lệnh poll bên trong để chạy nhanh hơn, và cả JVM phải chờ nó chạy xong. Từ Java 10, kỹ thuật **loop strip mining** chia vòng lặp dài thành các đoạn ngắn và đặt poll giữa các đoạn, giảm được vấn đề này. Nhưng nó không loại trừ hoàn toàn, ví dụ một lệnh copy mảng khổng lồ vẫn chạy liền một mạch không có poll.
+Khoảng thời gian từ bước 1 tới bước 3 gọi là **time-to-safepoint (TTSP)**. Pause mà ứng dụng cảm nhận được bằng TTSP cộng thời gian GC thật sự làm việc. TTSP thường rất nhỏ, nhưng có trường hợp lớn bất thường. Ví dụ một vòng lặp đếm bằng biến `int` chạy rất lâu: JIT biết chắc vòng lặp này sẽ kết thúc nên có thể bỏ lệnh poll bên trong để chạy nhanh hơn, và cả JVM phải chờ nó chạy xong. Từ Java 10, JIT chia vòng lặp dài thành các đoạn ngắn và đặt poll giữa các đoạn, giảm được vấn đề này. Nhưng nó không loại trừ hoàn toàn, ví dụ một lệnh copy mảng khổng lồ vẫn chạy liền một mạch không có poll.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** kỹ thuật chia vòng lặp này tên là *loop strip mining*, điều khiển bởi cờ `-XX:+UseCountedLoopSafepoints` (bật mặc định với G1/ZGC).
 
 > 💡 **Hình dung đời thường**: safepoint giống kiểm kê kho. Quản lý hô "mọi người dừng tay", nhưng mỗi người phải đặt thùng hàng đang khiêng xuống mới dừng được. Một người khiêng liền 1.000 thùng không chịu đặt xuống thì cả kho đứng chờ, dù việc kiểm kê chỉ mất 5 phút.
 
@@ -336,7 +346,7 @@ Khoảng thời gian từ bước 1 tới bước 3 gọi là **time-to-safepoin
 
 ### 2.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
-**Sự cố 1: app đứng 800ms nhưng GC log chỉ ghi pause 20ms.** Triệu chứng là latency spike trùng thời điểm GC, nhưng con số trong dòng `Pause Young` lại nhỏ. Phần thời gian còn thiếu thường nằm ở time-to-safepoint. Để kiểm tra, bật `-Xlog:safepoint`: log này in riêng thời gian **reaching safepoint** (chờ mọi thread dừng, tức TTSP) và thời gian **at safepoint** (thời gian làm việc thật khi mọi thread đã dừng). Nếu TTSP lớn, có thread không chịu dừng: một vòng lặp đếm dài trên mảng lớn, một lệnh copy mảng khổng lồ, hoặc code native/JNI. Cách sửa: chia nhỏ vòng lặp xử lý dữ liệu lớn, và đảm bảo cờ `-XX:+UseCountedLoopSafepoints` không bị ai tắt (cờ này bật mặc định với G1/ZGC).
+**Sự cố 1: app đứng 800ms nhưng GC log chỉ ghi pause 20ms.** Triệu chứng là latency spike trùng thời điểm GC, nhưng con số trong dòng `Pause Young` lại nhỏ. Phần thời gian còn thiếu thường nằm ở time-to-safepoint. Để kiểm tra, bật `-Xlog:safepoint`: log này in riêng thời gian **reaching safepoint** (chờ mọi thread dừng, tức TTSP) và thời gian **at safepoint** (thời gian làm việc thật khi mọi thread đã dừng). Nếu TTSP lớn, có thread không chịu dừng: một vòng lặp đếm dài trên mảng lớn, một lệnh copy mảng khổng lồ, hoặc code native/JNI. Cách sửa: chia nhỏ vòng lặp xử lý dữ liệu lớn, và đảm bảo không ai tắt cơ chế đặt poll trong vòng lặp dài của JIT (cờ ở dòng 📎 mục 2.2).
 
 **Sự cố 2: `Pause Full (System.gc())` xuất hiện định kỳ.** Triệu chứng là GC log có Full GC theo chu kỳ đều đặn dù heap còn trống nhiều. Phần trong ngoặc của dòng `Pause Full` cho biết nguyên nhân, ở đây là có code hoặc thư viện gọi `System.gc()`. Cách sửa: tìm và bỏ lời gọi đó. Nếu không sửa được thư viện, với G1 hãy dùng `-XX:+ExplicitGCInvokesConcurrent` để biến lời gọi thành một chu kỳ concurrent thay vì Full GC. Cẩn thận với `-XX:+DisableExplicitGC` (bỏ qua hoàn toàn `System.gc()`): việc dọn direct buffer đôi khi dựa vào `System.gc()`, nên tắt hẳn có thể dẫn tới `OutOfMemoryError: Direct buffer memory`.
 
@@ -348,7 +358,7 @@ Khoảng thời gian từ bước 1 tới bước 3 gọi là **time-to-safepoin
 Đáp: Không, miễn là không có đường nào từ GC root tới chúng. Tracing GC chỉ quan tâm object có tới được từ root hay không, nên cả vòng bị thu hồi cùng lúc. Vòng tham chiếu chỉ là vấn đề với reference counting.
 
 **Hỏi: Một biến local vẫn còn trong scope thì object nó trỏ tới chắc chắn còn sống?**
-Đáp: Không chắc. JIT tính **liveness** của biến, tức biết biến còn được dùng tới đâu. Sau lần dùng cuối cùng, ô chứa biến đó không còn được coi là root, nên object có thể bị thu hồi trước khi method kết thúc. Điều này thường vô hại. Nhưng nó gây lỗi tinh vi khi object có cơ chế dọn dẹp gắn với GC (Cleaner, finalizer): object bị thu hồi, cơ chế dọn dẹp đóng tài nguyên native của nó, trong khi code vẫn đang dùng tài nguyên đó. Java 9 thêm `Reference.reachabilityFence(obj)` để giữ object sống tới một điểm cụ thể trong code.
+Đáp: Không chắc. JIT tính **liveness** của biến, tức biết biến còn được dùng tới đâu. Sau lần dùng cuối cùng, ô chứa biến đó không còn được coi là root, nên object có thể bị thu hồi trước khi method kết thúc. Điều này thường vô hại. Nhưng nó gây lỗi tinh vi khi object có cơ chế dọn dẹp gắn với GC (Cleaner, finalizer): object bị thu hồi, cơ chế dọn dẹp đóng tài nguyên native của nó, trong khi code vẫn đang dùng tài nguyên đó. Java 9 thêm `Reference.reachabilityFence(obj)` để giữ object sống tới một điểm cụ thể trong code (nói thêm được thì là điểm cộng).
 
 **Hỏi: Ngoài GC, còn gì cần safepoint?**
 Đáp: Deoptimization (bỏ mã JIT đã biên dịch, mục 8), lấy thread dump, định nghĩa lại class khi hot swap, và nhiều lệnh `jcmd`. Vì vậy `-Xlog:safepoint` có ích cả khi GC không phải nghi phạm.
@@ -414,6 +424,8 @@ public class G1Cycle {
 
 Ta đi qua năm bước: G1 tổ chức heap ra sao, nó làm cách nào để dọn một phần heap mà không quét toàn bộ, một chu kỳ đầy đủ trông thế nào trong log, cách đọc chi tiết một lần GC, và chuyện gì xảy ra khi G1 không theo kịp.
 
+**Cần nhớ:** region, remembered set, IHOP, mixed GC, humongous object, `MaxGCPauseMillis`.
+
 **Bước 1: heap được chia thành các region.** Thay vì hai khối Young và Old liền mạch, G1 chia heap thành khoảng 2.048 ô bằng nhau gọi là **region**. Kích thước region là một lũy thừa của 2, từ 1MB tới 32MB, và được tính tự động theo heap tối đa (có thể chỉnh bằng `-XX:G1HeapRegionSize`). Bảng dưới cũng ghi ngưỡng **humongous**: object từ nửa region trở lên được coi là "khổng lồ" và được đối xử riêng (bước 3 sẽ gặp).
 
 | Heap tối đa | Region | Ngưỡng humongous (½ region) |
@@ -439,16 +451,20 @@ if (c != null && region(&order.customer) != region(c)) {   // chỉ quan tâm re
     card = cardOf(&order.customer)                         // card chứa field vừa được gán
     if (card không phải young và chưa dirty) { đánh dấu dirty; đưa card vào hàng đợi }
 }
-// các thread "Concurrent Refinement" xử lý hàng đợi: quét card, thêm vào RSet của region đích
+// các thread nền xử lý hàng đợi: quét card, thêm vào RSet của region đích
 ```
 
 Đọc từng phần:
 
 - Dòng `if` đầu tiên lọc bỏ phần lớn trường hợp. Gán `null` thì không tạo reference nào. Gán reference tới object nằm cùng region thì không cần ghi, vì khi dọn region đó GC sẽ tự thấy. Chỉ reference **chéo region** mới đáng quan tâm.
 - Card chứa field vừa gán được đánh dấu **dirty** ("bẩn", nghĩa là có reference mới cần xử lý) rồi đưa vào hàng đợi. Card thuộc region young thì bỏ qua, vì young luôn được dọn trong mọi lần GC nên không cần ghi nhận reference xuất phát từ nó.
-- Thread ứng dụng không tự cập nhật RSet, vì việc đó tốn thời gian. Một nhóm thread nền tên là **Concurrent Refinement** lấy card từ hàng đợi, quét xem card đó trỏ tới region nào, rồi ghi vào RSet của region đích.
+- Thread ứng dụng không tự cập nhật RSet, vì việc đó tốn thời gian. Một nhóm thread nền của G1 lấy card từ hàng đợi, quét xem card đó trỏ tới region nào, rồi ghi vào RSet của region đích.
 
-Kết quả: khi young GC chạy, root của nó gồm các root thông thường (stack, static field...) **cộng thêm** các card ghi trong RSet của những region young. Đó là lý do minor GC không phải quét Old. Cái giá phải trả là bộ nhớ cho RSet (vài phần trăm heap) và vài lệnh máy ở mỗi phép gán reference. ⚠️ Chi tiết barrier đang được đơn giản hóa ở các JDK rất mới; mô tả trên đúng về ý tưởng cho Java 17/21.
+Kết quả: khi young GC chạy, root của nó gồm các root thông thường (stack, static field...) **cộng thêm** các card ghi trong RSet của những region young. Đó là lý do minor GC không phải quét Old. Cái giá phải trả là bộ nhớ cho RSet (vài phần trăm heap) và vài lệnh máy ở mỗi phép gán reference.
+
+⚠️ Chi tiết barrier đang được đơn giản hóa ở các JDK rất mới; mô tả trên đúng về ý tưởng cho Java 17/21.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** nhóm thread nền cập nhật RSet tên là *Concurrent Refinement*.
 
 **Bước 3: một chu kỳ G1 hoàn chỉnh, đọc từ log thật.** Giờ ta xem G1 xử lý bài toán "lệnh chết ở Old" thế nào. Dưới đây là một đoạn log của `G1Cycle`. Mỗi dòng có dạng `[thời điểm] GC(số thứ tự) Loại pause (nguyên nhân) heap trước->heap sau(tổng heap) thời gian dừng`:
 
@@ -479,7 +495,9 @@ Trước khi đọc bảng, cần biết hai thuật ngữ. **Evacuate** (sơ t�
 | 8 | GC(15) `(G1 Humongous Allocation)` | Đây là lời gọi `new byte[600*1024]`. 600KB lớn hơn 512KB (nửa region) nên là **humongous**, được cấp phát thẳng vào region riêng. G1 kiểm tra IHOP ngay lúc cấp phát humongous và quyết định khởi động một chu kỳ marking mới |
 | 9 | GC(16) `Pause Remark 100M->54M` | Lần này Remark trả lại 46MB: các region Old đã chết toàn bộ, kể cả region humongous của báo cáo cũ, được giải phóng ngay khi G1 biết chắc chúng chết |
 
-**G1 chọn region Old nào cho mixed GC?** Sau khi marking xong, G1 biết mỗi region còn bao nhiêu dữ liệu sống. Region có tỉ lệ sống **dưới 85%** (cờ `G1MixedGCLiveThresholdPercent`) trở thành ứng viên, và được xếp theo thứ tự **nhiều rác nhất trước**. Đây chính là nguồn gốc cái tên "Garbage-First": dọn region nhiều rác trước thì thu được nhiều chỗ trống nhất mà ít phải copy nhất. G1 không dọn hết ứng viên trong một lần, mà chia ra tối đa **8 lần mixed GC** (`G1MixedGCCountTarget`), mỗi lần lấy bao nhiêu region tùy vào ngân sách thời gian pause. Giai đoạn mixed kết thúc khi phần rác còn có thể thu hồi **dưới 5% heap** (`G1HeapWastePercent`), vì dọn tiếp lúc đó không đáng công copy.
+**G1 chọn region Old nào cho mixed GC?** Sau khi marking xong, G1 biết mỗi region còn bao nhiêu dữ liệu sống. Region có tỉ lệ sống **dưới 85%** trở thành ứng viên, và được xếp theo thứ tự **nhiều rác nhất trước**. Đây chính là nguồn gốc cái tên "Garbage-First": dọn region nhiều rác trước thì thu được nhiều chỗ trống nhất mà ít phải copy nhất. G1 không dọn hết ứng viên trong một lần, mà chia ra tối đa **8 lần mixed GC**, mỗi lần lấy bao nhiêu region tùy vào ngân sách thời gian pause. Giai đoạn mixed kết thúc khi phần rác còn có thể thu hồi **dưới 5% heap**, vì dọn tiếp lúc đó không đáng công copy.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** ba con số trên là ba cờ `G1MixedGCLiveThresholdPercent` (85%), `G1MixedGCCountTarget` (8), `G1HeapWastePercent` (5%). Hiếm khi cần chỉnh.
 
 **Bước 4: đọc trọn một bản ghi GC chi tiết.** Cờ `-Xlog:gc` chỉ in một dòng tóm tắt cho mỗi lần GC. Với `-Xlog:gc*`, mỗi lần GC in ra nhiều dòng, mỗi dòng thuộc một nhóm tag (cột thứ ba trong ngoặc vuông). Đây là lần GC(1) thật của `GcLogDemo`:
 
@@ -504,7 +522,7 @@ Trước khi đọc bảng, cần biết hai thuật ngữ. **Evacuate** (sơ t�
 
 - **`gc,start`**: lần GC thứ 1 là một young pause bình thường. Nguyên nhân `G1 Evacuation Pause` nghĩa là Eden đã đầy.
 - **`gc,task`**: G1 dùng 2 trong số 14 thread GC (worker). Heap còn nhỏ nên không cần huy động nhiều.
-- **`gc,phases`** chia thời gian pause theo từng pha:
+- **`gc,phases`** chia thời gian pause theo từng pha. Tên pha chỉ để đọc log, không cần thuộc; pha đáng để ý là pha copy object sống (`Evacuate Collection Set`):
   - `Pre Evacuate Collection Set` là chuẩn bị trước khi copy.
   - `Merge Heap Roots` là gom các card trong RSet (bước 2) vào làm root.
   - `Evacuate Collection Set` là copy object sống ra khỏi các region được dọn. Đây thường là pha tốn thời gian nhất.
@@ -543,9 +561,11 @@ Sau Full GC, heap về 34MB. Nghĩa là dữ liệu thật sự còn sống ch�
 
 ### 3.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
-**Sự cố 1: humongous allocation dày đặc.** Triệu chứng là log có nhiều dòng `(G1 Humongous Allocation)`, số `Humongous regions` trong nhóm `gc,heap` tăng vọt, đôi khi có Full GC dù heap còn trống. Nguyên nhân hay gặp: endpoint xuất báo cáo dựng nguyên file Excel/JSON vài MB trong `byte[]` hoặc `StringBuilder`; đọc cả request body lớn vào bộ nhớ; mảng nội bộ của một `ArrayList`/`HashMap` rất lớn. Để tìm chỗ cấp phát, dùng JFR event `jdk.ObjectAllocationOutsideTLAB`, event này ghi stack trace của các lần cấp phát object lớn. Cách sửa: stream thẳng ra output thay vì dựng toàn bộ trong bộ nhớ. Nếu object lớn là thật sự cần và kích thước ổn định, tăng `-XX:G1HeapRegionSize` để nó không còn bị coi là humongous.
+**Sự cố 1: humongous allocation dày đặc.** Triệu chứng là log có nhiều dòng `(G1 Humongous Allocation)`, số `Humongous regions` trong nhóm `gc,heap` tăng vọt, đôi khi có Full GC dù heap còn trống. Nguyên nhân hay gặp: endpoint xuất báo cáo dựng nguyên file Excel/JSON vài MB trong `byte[]` hoặc `StringBuilder`; đọc cả request body lớn vào bộ nhớ; mảng nội bộ của một `ArrayList`/`HashMap` rất lớn. Để tìm chỗ cấp phát, dùng JFR: nó có event ghi stack trace của các lần cấp phát nằm ngoài TLAB, tức các object lớn. Cách sửa: stream thẳng ra output thay vì dựng toàn bộ trong bộ nhớ. Nếu object lớn là thật sự cần và kích thước ổn định, tăng `-XX:G1HeapRegionSize` để nó không còn bị coi là humongous.
 
-**Sự cố 2: `Evacuation Failure` rồi `Pause Full`.** Triệu chứng giống log ở bước 5, với pause hàng giây trên heap lớn. Có ba nguyên nhân thường gặp: heap quá chật so với dữ liệu sống; marking bắt đầu quá muộn so với tốc độ promote; hoặc có leak (heap sau mỗi Full GC tăng dần, khi đó xem mục 5). Sửa theo thứ tự: trước hết xác nhận không phải leak; sau đó tăng heap; cho marking bắt đầu sớm hơn bằng cách hạ `-XX:InitiatingHeapOccupancyPercent` (có thể kèm `-XX:-G1UseAdaptiveIHOP` để cố định ngưỡng); hoặc tăng `-XX:G1ReservePercent` (mặc định 10%, là phần heap G1 để dành làm chỗ copy).
+**Sự cố 2: `Evacuation Failure` rồi `Pause Full`.** Triệu chứng giống log ở bước 5, với pause hàng giây trên heap lớn. Có ba nguyên nhân thường gặp: heap quá chật so với dữ liệu sống; marking bắt đầu quá muộn so với tốc độ promote; hoặc có leak (heap sau mỗi Full GC tăng dần, khi đó xem mục 5). Sửa theo thứ tự: trước hết xác nhận không phải leak; sau đó tăng heap; cho marking bắt đầu sớm hơn bằng cách hạ IHOP (`-XX:InitiatingHeapOccupancyPercent`), có thể kèm tắt cơ chế adaptive IHOP để cố định ngưỡng; hoặc tăng phần heap G1 để dành làm chỗ copy (mặc định 10%).
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** event JFR cấp phát ngoài TLAB là `jdk.ObjectAllocationOutsideTLAB`; tắt adaptive IHOP bằng `-XX:-G1UseAdaptiveIHOP`; phần heap để dành là `-XX:G1ReservePercent`.
 
 **Sự cố 3: ai đó đặt `-Xmn` hoặc `-XX:NewRatio` cho G1.** Triệu chứng là pause của young GC vượt xa `MaxGCPauseMillis` mà G1 không tự điều chỉnh được. Nguyên nhân: hai cờ này cố định kích thước young gen, nên G1 mất công cụ chính để đạt mục tiêu pause là co giãn số region Eden. Cách sửa: bỏ các cờ đó. Với G1, chỉ nên đặt kích thước heap và mục tiêu pause, rồi đo.
 
@@ -600,6 +620,8 @@ Bạn có hai service với hai nhu cầu trái ngược nhau. Service A là API
 
 Phần này trả lời câu hỏi cốt lõi: làm sao ZGC dời object mà không cần dừng ứng dụng. Sau đó ta xem cái giá của cách làm đó, so sánh các GC trên cùng một chương trình, và xem vì sao service C lại chạy Serial GC.
 
+**Cần nhớ:** colored pointers, load barrier, allocation stall, Generational ZGC, bộ ba throughput / latency / footprint.
+
 **Vấn đề: dời object trong lúc ứng dụng còn đang dùng nó.** Nhớ lại ở mục 3, G1 thu hồi bộ nhớ bằng cách copy object sống sang region khác, và việc copy luôn diễn ra trong pause. Lý do là sau khi dời object từ địa chỉ X sang địa chỉ Y, mọi reference đang trỏ tới X phải được sửa thành Y. Nếu ứng dụng vẫn chạy trong lúc đó, nó có thể đọc hoặc ghi vào bản cũ ở X. ZGC giải quyết chuyện này bằng hai cơ chế đi cùng nhau:
 
 1. **Colored pointers** (con trỏ có màu). Một con trỏ 64-bit có nhiều bit hơn mức cần để đánh địa chỉ. ZGC dùng một số bit đó để ghi trạng thái GC của chính reference ấy, ví dụ "đã được đánh dấu chưa", "đã trỏ tới địa chỉ mới chưa". Tập trạng thái này được gọi là "màu" của con trỏ. Chỉ cần nhìn con trỏ là biết nó "sạch" (dùng được ngay) hay "cũ" (có thể đang trỏ tới vị trí object đã bị dời đi).
@@ -618,7 +640,7 @@ dùng ref
 Đọc đoạn này theo hai nhánh:
 
 - **Nhánh nhanh (gần như mọi lần đọc)**: màu của con trỏ là "sạch", nên điều kiện `if` sai và ứng dụng dùng ngay `ref`. Chi phí chỉ là vài lệnh kiểm tra bit.
-- **Nhánh chậm (hiếm)**: màu là "cũ", nghĩa là object có thể đã bị dời. Barrier tra **bảng chuyển tiếp** (forwarding table, nơi GC ghi "object ở X đã chuyển sang Y") để lấy địa chỉ mới. Nếu GC chưa kịp dời object đó, chính thread ứng dụng tự dời nó. Sau đó barrier ghi địa chỉ mới ngược vào field. Việc tự sửa field này gọi là **self-healing**: lần sau đọc lại field đó sẽ đi nhánh nhanh, nên mỗi field chỉ phải sửa một lần trong một chu kỳ.
+- **Nhánh chậm (hiếm)**: màu là "cũ", nghĩa là object có thể đã bị dời. Barrier tra **bảng chuyển tiếp** (nơi GC ghi "object ở X đã chuyển sang Y") để lấy địa chỉ mới. Nếu GC chưa kịp dời object đó, chính thread ứng dụng tự dời nó. Sau đó barrier ghi địa chỉ mới ngược vào field. Việc tự sửa field này gọi là **self-healing**: lần sau đọc lại field đó sẽ đi nhánh nhanh, nên mỗi field chỉ phải sửa một lần trong một chu kỳ.
 
 Bảng dưới theo dõi một object `Customer` bị dời, nhìn từ cả hai phía GC và ứng dụng. **Relocation set** là tập region mà ZGC chọn để dời object ra.
 
@@ -628,7 +650,7 @@ Bảng dưới theo dõi một object `Customer` bị dời, nhìn từ cả hai
 | t2 | Copy Customer từ X sang Y, ghi X→Y vào bảng chuyển tiếp | | vẫn trỏ X |
 | t3 | | Đọc `order.customer`: barrier thấy màu cũ, tra bảng được Y, ghi Y vào field | trỏ Y, màu "sạch" |
 | t4 | | Đọc lại `order.customer`: màu sạch, đi thẳng | trỏ Y |
-| t5 | Khi mọi reference đã được sửa (pha remap, gộp vào lần marking sau), bảng chuyển tiếp của R được bỏ | | |
+| t5 | Khi mọi reference đã được sửa (việc sửa nốt được gộp vào lần marking sau), bảng chuyển tiếp của R được bỏ | | |
 
 Điểm mấu chốt nằm ở t2 và t3: GC dời object mà ứng dụng không cần dừng, vì bất kỳ thread nào đọc phải con trỏ cũ đều được barrier dẫn tới địa chỉ mới. Nhờ vậy cả việc đánh dấu, dời object và sửa reference đều chạy **concurrent**. Pause chỉ còn dành cho việc xử lý root (quét stack của các thread), nên không phụ thuộc kích thước heap hay lượng object sống.
 
@@ -659,7 +681,9 @@ Cách đọc:
 [0.700s][info][gc] Allocation Stall (main) 9.398ms
 ```
 
-Dòng đầu và dòng cuối cho biết thread `main` bị chặn lần lượt 0,7ms và 9,4ms vì không có chỗ cấp phát. Dòng giữa cho thấy GC(6) được khởi động với lý do chính là `Allocation Stall`. Đây là kiểu "pause" riêng của ZGC, và nó **không hiện** trong số liệu GC pause thông thường. Vì vậy bạn phải theo dõi riêng, bằng dòng `Allocation Stall` trong log hoặc event JFR `jdk.ZAllocationStall`. Cách chữa là cho thêm heap (headroom) hoặc giảm allocation rate.
+Dòng đầu và dòng cuối cho biết thread `main` bị chặn lần lượt 0,7ms và 9,4ms vì không có chỗ cấp phát. Dòng giữa cho thấy GC(6) được khởi động với lý do chính là `Allocation Stall`. Đây là kiểu "pause" riêng của ZGC, và nó **không hiện** trong số liệu GC pause thông thường. Vì vậy bạn phải theo dõi riêng, bằng dòng `Allocation Stall` trong log hoặc event tương ứng của JFR. Cách chữa là cho thêm heap (headroom) hoặc giảm allocation rate.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** event JFR là `jdk.ZAllocationStall`; trong mã ZGC, "bảng chuyển tiếp" là *forwarding table*, và việc sửa nốt reference cũ là pha *remap*.
 
 **So sánh thật trên cùng một chương trình.** Bảng dưới chạy `GcLogDemo` 3 giây với `-Xmx256m`, lần lượt với từng GC (số liệu trong README của examples, trên máy tác giả):
 
@@ -701,7 +725,7 @@ Mọi GC đều phải đánh đổi giữa ba mục tiêu: **throughput** (tỉ
 
 **Sự cố 2: chuyển sang ZGC rồi CPU tăng, throughput giảm.** Triệu chứng là p99 đẹp hơn hẳn nhưng cần thêm pod để chịu cùng một mức tải. Đây là cái giá đã biết trước của barrier và thread GC chạy nền. Để đo, so CPU trước và sau ở cùng mức tải. Cách xử lý: dùng Generational ZGC (Java 21+) và cho heap thêm headroom. Nếu SLA không thật sự cần pause dưới 10ms, G1 với heap phù hợp thường rẻ hơn.
 
-**Sự cố 3: dùng ZGC nhưng thỉnh thoảng request vẫn chậm 50ms.** Hãy tìm `Allocation Stall` trong GC log hoặc event JFR `jdk.ZAllocationStall`. Nguyên nhân thường là heap quá sát với nhu cầu, hoặc có đợt cấp phát đột biến, ví dụ một request load 500MB dữ liệu. Cách sửa: tăng heap, và giảm cấp phát ở đợt đột biến bằng streaming hoặc phân trang.
+**Sự cố 3: dùng ZGC nhưng thỉnh thoảng request vẫn chậm 50ms.** Hãy tìm `Allocation Stall` trong GC log hoặc event allocation stall của JFR (tên event ở dòng 📎 mục 4.2). Nguyên nhân thường là heap quá sát với nhu cầu, hoặc có đợt cấp phát đột biến, ví dụ một request load 500MB dữ liệu. Cách sửa: tăng heap, và giảm cấp phát ở đợt đột biến bằng streaming hoặc phân trang.
 
 ### 4.5. Chuỗi follow-up interviewer hay hỏi tiếp
 
@@ -712,7 +736,7 @@ Mọi GC đều phải đánh đổi giữa ba mục tiêu: **throughput** (tỉ
 Đáp: Có một chi phí nhỏ. Ở nhánh nhanh, nó chỉ là vài lệnh kiểm tra bit trên con trỏ vừa đọc. Nhánh chậm (con trỏ cũ) hiếm khi xảy ra, và nhờ self-healing, mỗi field chỉ phải sửa một lần trong mỗi chu kỳ. Barrier chỉ áp dụng khi đọc reference **từ heap**; dùng biến local hay đọc field primitive thì không có barrier. Tổng chi phí thể hiện ở chỗ throughput của ZGC thấp hơn G1 vài phần trăm.
 
 **Hỏi: Vì sao ZGC không dùng compressed oops?**
-Đáp: Compressed oops nén reference xuống còn 32 bit, trong khi ZGC cần các bit dư trong con trỏ 64-bit để lưu "màu". Hai thứ này không đi cùng nhau được. Vì vậy với cùng một lượng dữ liệu, ZGC tốn bộ nhớ hơn một chút cho các reference. (ZGC vẫn dùng compressed class pointers cho klass pointer trong header.)
+Đáp: Compressed oops nén reference xuống còn 32 bit, trong khi ZGC cần các bit dư trong con trỏ 64-bit để lưu "màu". Hai thứ này không đi cùng nhau được. Vì vậy với cùng một lượng dữ liệu, ZGC tốn bộ nhớ hơn một chút cho các reference. (ZGC vẫn dùng compressed class pointers cho con trỏ class trong header.)
 
 **Hỏi: Parallel GC còn chỗ đứng không khi đã có G1?**
 Đáp: Có, cho batch và xử lý dữ liệu, nơi tổng thời gian chạy quan trọng hơn độ dài từng pause. Parallel không có remembered set kiểu G1 và không có thread marking chạy nền, nên trên cùng phần cứng nó thường làm xong job sớm hơn. Nó cũng là GC mặc định của Java 8 trên máy server.
@@ -778,6 +802,8 @@ Mỗi đợt heap tăng đúng 10MB, bằng 100 phiên nhân 100KB. Chạy bản
 ### 5.2. Bên trong hoạt động thế nào — đi từng bước
 
 Chẩn đoán leak là một quy trình có thứ tự: đọc message để biết vùng nào cạn, xác nhận có leak thật, tìm xem cái gì đang nhiều, lấy heap dump, tìm object giữ nhiều bộ nhớ nhất, rồi tìm ai đang giữ object đó. Ta đi lần lượt từng bước.
+
+**Cần nhớ:** heap sau GC (đáy răng cưa), `jcmd <pid> GC.class_histogram`, `-XX:+HeapDumpOnOutOfMemoryError`, Eclipse MAT với Dominator Tree / retained size, Path to GC Roots.
 
 **Bước 0: đọc message để biết vùng nào cạn.** `OutOfMemoryError` không phải chỉ có một loại. Phần message phía sau cho biết vùng nhớ nào đã cạn, và mỗi loại dẫn tới một hướng điều tra khác. Các message dưới đây là output thật từ `HeapOomDemo`:
 
@@ -858,8 +884,10 @@ class MemoryLeakDemo$PriceFeed  (static field INSTANCE)           ← GC root: s
 
 Đọc hai đường này:
 
-- **Đường thứ nhất** đi từ static field `SESSION_CACHE`, qua mảng bảng băm (`table`) và một `Node` của `HashMap`, tới session. Đây là lỗi quên `remove`.
-- **Đường thứ hai** đi từ static field `INSTANCE` của `PriceFeed`, qua danh sách listener (một `ArrayList`, mà bên trong là mảng `elementData`), tới object lambda. Compiler sinh cho lambda một class ẩn, và class đó có một field giữ session mà lambda đã "bắt" được. Đây là lỗi quên `unsubscribe`.
+- **Đường thứ nhất** đi từ static field `SESSION_CACHE`, qua mảng bảng băm bên trong `HashMap` và một entry của nó, tới session. Đây là lỗi quên `remove`.
+- **Đường thứ hai** đi từ static field `INSTANCE` của `PriceFeed`, qua danh sách listener (một `ArrayList`, bên trong là một mảng thường), tới object lambda. Compiler sinh cho lambda một class ẩn, và class đó có một field giữ session mà lambda đã "bắt" được. Đây là lỗi quên `unsubscribe`.
+
+Trong MAT bạn sẽ thấy tên field nội bộ của `HashMap`, `ArrayList` trên đường đi (như trong sơ đồ). Không cần thuộc chúng; chỉ cần nhận ra đâu là **root**, đâu là **collection**, đâu là **object bị giữ**.
 
 Đây là lý do sửa một chỗ chưa đủ. Nếu chỉ `remove` khỏi cache, session vẫn bị giữ qua lambda listener. Phải gỡ **mọi** đường thì object mới thành rác.
 
@@ -874,7 +902,7 @@ class MemoryLeakDemo$PriceFeed  (static field INSTANCE)           ← GC root: s
 
 ### 5.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
-**Sự cố 1: ThreadLocal trên thread pool vừa leak vừa lộ dữ liệu.** Tình huống: một filter gọi `UserContext.set(user)` để lưu user hiện tại vào `ThreadLocal`, nhưng không xóa khi request xong. Giá trị của ThreadLocal thực ra được lưu trong `ThreadLocalMap` thuộc về **chính object `Thread`**, mà thread của Tomcat thì sống suốt đời ứng dụng. Hậu quả là kép. Thứ nhất, object không bao giờ được thu hồi. Thứ hai, request sau chạy trên cùng thread sẽ **thấy user của request trước**, tức là lỗi bảo mật. Path to GC Roots trong MAT sẽ dẫn tới chuỗi `Thread` → `threadLocals` → `ThreadLocalMap$Entry` → value. Cách sửa là luôn xóa trong `finally`:
+**Sự cố 1: ThreadLocal trên thread pool vừa leak vừa lộ dữ liệu.** Tình huống: một filter gọi `UserContext.set(user)` để lưu user hiện tại vào `ThreadLocal`, nhưng không xóa khi request xong. Giá trị của ThreadLocal thực ra được lưu trong `ThreadLocalMap` thuộc về **chính object `Thread`**, mà thread của Tomcat thì sống suốt đời ứng dụng. Hậu quả là kép. Thứ nhất, object không bao giờ được thu hồi. Thứ hai, request sau chạy trên cùng thread sẽ **thấy user của request trước**, tức là lỗi bảo mật. Path to GC Roots trong MAT sẽ dẫn tới chuỗi `Thread` → bảng ThreadLocal của thread → entry → value. Cách sửa là luôn xóa trong `finally`:
 
 ```java
 try {
@@ -885,7 +913,9 @@ try {
 }
 ```
 
-Còn một hậu quả tệ hơn khi chạy trên app server. Nếu value thuộc một class của webapp, nó giữ class đó; class giữ **classloader** đã nạp nó; và classloader giữ **mọi class** nó đã nạp. Kết quả là sau mỗi lần redeploy trên Tomcat, cả webapp cũ nằm lại trong bộ nhớ, và Metaspace tăng dần tới `OutOfMemoryError: Metaspace`. MAT sẽ cho thấy một `ParallelWebappClassLoader` (classloader của webapp trong Tomcat) giữ hàng trăm MB.
+Còn một hậu quả tệ hơn khi chạy trên app server. Nếu value thuộc một class của webapp, nó giữ class đó; class giữ **classloader** đã nạp nó; và classloader giữ **mọi class** nó đã nạp. Kết quả là sau mỗi lần redeploy trên Tomcat, cả webapp cũ nằm lại trong bộ nhớ, và Metaspace tăng dần tới `OutOfMemoryError: Metaspace`. MAT sẽ cho thấy một classloader của webapp cũ giữ hàng trăm MB.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** trong MAT, chuỗi ThreadLocal hiện là `Thread.threadLocals` → `ThreadLocalMap$Entry` → `value`; classloader của webapp trong Tomcat là `ParallelWebappClassLoader`.
 
 **Sự cố 2: metric có tag với quá nhiều giá trị khác nhau.** Tình huống: code ghi `meterRegistry.counter("order.placed", "userId", userId).increment()`. Mỗi `userId` mới tạo ra một meter mới, và registry giữ nó mãi mãi. Số giá trị khác nhau của một tag gọi là **cardinality**; tag `userId` có cardinality bằng số user, tức gần như không giới hạn. Histogram sẽ cho thấy hàng triệu object của Micrometer (`Meter.Id`, `Tags`). Cách sửa: chỉ dùng tag có tập giá trị hữu hạn (trạng thái, loại lệnh), không bao giờ dùng ID.
 
@@ -977,6 +1007,8 @@ Restart thì hết ngay, nhưng tuần sau lại bị. Nếu restart trước kh
 ### 6.2. Bên trong hoạt động thế nào — đi từng bước
 
 Công cụ chính của mục này là **thread dump**: bản chụp tại một thời điểm của mọi thread trong JVM, gồm tên, trạng thái, stack trace và các khóa đang giữ hoặc đang chờ. Ta đi qua quy trình xử lý CPU cao, cách đọc dump của thread nóng, cách đọc dump của tình huống treo, rồi ý nghĩa đúng của các trạng thái thread.
+
+**Cần nhớ:** `top -H`, `jcmd <pid> Thread.print`, trường `nid`, các trạng thái `RUNNABLE` / `BLOCKED` / `WAITING`, async-profiler (flame graph).
 
 **Quy trình CPU cao, từng lệnh.** Mục tiêu là đi từ "process này ăn CPU" xuống "thread nào, đang chạy dòng code nào":
 
@@ -1105,7 +1137,9 @@ Found one Java-level deadlock:
 
 **Sự cố 1: thread nóng lại là thread GC.** Triệu chứng là `top -H` cho thấy các thread tên `GC Thread#0..n` hoặc `G1 Conc#0` chiếm CPU. Kết luận: vấn đề nằm ở **bộ nhớ** (heap gần đầy, GC chạy liên tục, allocation rate cao), không phải ở logic code. Chuyển sang đọc GC log và theo quy trình ở mục 5. Tương tự, thread nóng là `C2 CompilerThread0` (thread của JIT) trong lúc mới khởi động là bình thường; nếu kéo dài thì nghi deoptimization liên tục hoặc code cache đầy (mục 8).
 
-**Sự cố 2: cạn connection pool.** Triệu chứng là API treo nhưng CPU thấp. Dump cho thấy hàng chục thread `http-nio-*-exec-*` ở trạng thái `TIMED_WAITING (parking)` tại `HikariPool.getConnection` / `ConcurrentBag.borrow`, tức đang chờ mượn connection từ pool của HikariCP. Log có dòng `Connection is not available, request timed out after 30000ms`. Câu hỏi tiếp theo là: **ai đang giữ connection?** Tìm các thread có `HikariProxyConnection` trong stack. Chúng thường đang `RUNNABLE` trong `socketRead` để chờ DB (query chậm, hoặc bị lock ở DB), hoặc đang gọi HTTP sang service khác **ngay bên trong `@Transactional`**, tức giữ connection DB trong lúc chờ mạng. Cách sửa: đưa lời gọi ra ngoài khỏi transaction, sửa query chậm, và cấu hình `leakDetectionThreshold` của Hikari để nó log ra chỗ nào mượn connection quá lâu.
+**Sự cố 2: cạn connection pool.** Triệu chứng là API treo nhưng CPU thấp. Dump cho thấy hàng chục thread `http-nio-*-exec-*` ở trạng thái `TIMED_WAITING (parking)` tại `HikariPool.getConnection`, tức đang chờ mượn connection từ pool của HikariCP. Log có dòng `Connection is not available, request timed out after 30000ms`. Câu hỏi tiếp theo là: **ai đang giữ connection?** Tìm các thread có lớp proxy connection của Hikari trong stack. Chúng thường đang `RUNNABLE` trong `socketRead` để chờ DB (query chậm, hoặc bị lock ở DB), hoặc đang gọi HTTP sang service khác **ngay bên trong `@Transactional`**, tức giữ connection DB trong lúc chờ mạng. Cách sửa: đưa lời gọi ra ngoài khỏi transaction, sửa query chậm, và cấu hình `leakDetectionThreshold` của Hikari để nó log ra chỗ nào mượn connection quá lâu.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** dòng ngay dưới `HikariPool.getConnection` trong stack của thread đang chờ là `ConcurrentBag.borrow`; lớp proxy connection để `grep` tìm người đang giữ là `HikariProxyConnection`.
 
 **Sự cố 3: hệ thống phía sau chậm, thiếu timeout, lỗi lan dây chuyền.** Triệu chứng là mọi request thread đều `RUNNABLE` tại `socketRead`/`SocketDispatcher.read` của HTTP client, số thread bận bằng mức tối đa, và service này chậm kéo theo các service gọi nó. Hiện tượng lan dây chuyền này gọi là **cascading failure**. Nguyên nhân: `RestTemplate`/`HttpURLConnection` mặc định không có timeout, nên một hệ thống phía sau bị treo sẽ giữ thread mãi. Cách sửa: đặt connect timeout và read timeout cho **mọi** lời gọi ra ngoài; thêm **circuit breaker** (tạm ngừng gọi khi phía sau lỗi nhiều) và **bulkhead** (giới hạn số thread dành cho từng hệ thống phía sau, để một chỗ hỏng không kéo sập tất cả).
 
@@ -1120,7 +1154,7 @@ Found one Java-level deadlock:
 Đáp: Không chắc. `RUNNABLE` bao gồm cả thread đang chờ I/O ở tầng native, như đọc socket. Muốn biết chắc, tôi đối chiếu trường `cpu=` giữa các dump (Java 11+ có in trường này), hoặc dùng `top -H`. Thread đang chờ mạng có `cpu=` gần như không tăng.
 
 **Hỏi: Thread chờ `ReentrantLock` ở trạng thái gì? Deadlock với `ReentrantLock` có được phát hiện không?**
-Đáp: Thread đó ở trạng thái `WAITING (parking)`, hoặc `TIMED_WAITING (parking)` nếu dùng `tryLock(timeout)`, kèm dòng `parking to wait for <0x...> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)`. Thông tin thread nào đang giữ khóa nằm ở phần `Locked ownable synchronizers` của thread đó, và phần này chỉ được in khi có cờ `-l`. `jcmd Thread.print` phát hiện deadlock cho cả monitor của `synchronized` lẫn các khóa kiểu `ReentrantLock`. Trong code, có thể dùng `ThreadMXBean.findDeadlockedThreads()`.
+Đáp: Thread đó ở trạng thái `WAITING (parking)`, hoặc `TIMED_WAITING (parking)` nếu dùng `tryLock(timeout)`, kèm dòng `parking to wait for <0x...>` trỏ tới object khóa của `ReentrantLock`. Thông tin thread nào đang giữ khóa nằm ở phần `Locked ownable synchronizers` của thread đó, và phần này chỉ được in khi có cờ `-l`. `jcmd Thread.print` phát hiện deadlock cho cả monitor của `synchronized` lẫn các khóa kiểu `ReentrantLock`. Trong code, có thể dùng `ThreadMXBean.findDeadlockedThreads()` (nói thêm được thì là điểm cộng).
 
 **Hỏi: Deadlock ở DB có hiện trong thread dump như vậy không?**
 Đáp: Không. Khi hai transaction khóa các row theo thứ tự ngược nhau, deadlock xảy ra ở DB. Trong JVM, hai thread chỉ đơn giản là `RUNNABLE` trong `socketRead`, chờ DB trả lời. DB tự phát hiện deadlock và rollback một bên; phía Spring nhận `DeadlockLoserDataAccessException` hoặc `CannotAcquireLockException` tùy driver. Muốn thấy deadlock này phải xem log hoặc bảng lock của DB.
@@ -1177,6 +1211,8 @@ Cùng lúc đó, một đồng nghiệp chạy local với Spring Boot DevTools 
 
 Để hiểu hai lỗi trên, ta cần biết bốn điều: một class đi qua những pha nào trước khi dùng được, JVM tìm file class theo thứ tự nào (parent delegation), JVM phân biệt hai class bằng gì, và tại sao lỗi phiên bản lại nổ muộn.
 
+**Cần nhớ:** loading → linking → initialization (`<clinit>`, static block), parent delegation, Bootstrap / Platform / Application loader, `loadClass` và `findClass`, `-Xlog:class+load`.
+
 **Bước 1: vòng đời một class.** JVM nạp class theo kiểu **lười**: chỉ nạp khi class được cần tới lần đầu, không nạp hết lúc khởi động. Mỗi class đi qua các pha sau:
 
 | Pha | Việc làm | Hệ quả thực tế |
@@ -1215,7 +1251,15 @@ Nên không bao giờ thấy dòng `Child init`. Còn khi static initializer né
 
 Lần đầu dùng class, `<clinit>` ném `NumberFormatException`, và JVM bọc nó trong `ExceptionInInitializerError`. Từ lần thứ hai trở đi, JVM không thử lại nữa: class đã bị đánh dấu hỏng vĩnh viễn, và mọi lần dùng sau đều nhận `NoClassDefFoundError: Could not initialize class`. Vì vậy khi thấy dòng này trong log, đừng đi tìm jar bị thiếu; hãy kéo log lên tìm `ExceptionInInitializerError` **đầu tiên**, đó mới là nguyên nhân thật.
 
-**Bước 2: parent delegation, đọc thẳng từ mã nguồn JDK.** Khi cần một class, JVM nhờ một **classloader** (đối tượng biết cách tìm và đọc file class) nạp nó. Các classloader xếp thành tầng cha con, và quy tắc nạp nằm gọn trong method `java.lang.ClassLoader.loadClass(String, boolean)`. Đây là mã nguồn JDK, rút gọn bằng cách bỏ các dòng đo thời gian `PerfCounter`:
+**Bước 2: parent delegation — hỏi cha trước.** Khi cần một class, JVM nhờ một **classloader** (đối tượng biết cách tìm và đọc file class) nạp nó. Các classloader xếp thành tầng cha con, và quy tắc nạp nằm gọn trong method `ClassLoader.loadClass`. Method này làm đúng ba bước:
+
+1. **Đã nạp rồi thì trả luôn.** Loader kiểm tra chính nó đã từng nạp class này chưa. Nếu có thì dùng lại, không đọc file lần nữa.
+2. **Hỏi cha trước.** Nếu chưa nạp, loader không tự tìm mà chuyển câu hỏi lên loader cha. Cha lại làm y hệt, hỏi tiếp lên cha của nó, cho tới loader gốc nhất là **Bootstrap**. Bootstrap được viết bằng C++ chứ không phải một object Java, nên loader nào "không có cha" thì thực chất là đang hỏi Bootstrap. Nếu cha không tìm thấy, nó ném `ClassNotFoundException`, và loader con lặng lẽ nuốt exception đó vì đây là chuyện bình thường.
+3. **Cha không có thì mới tự tìm.** Chỉ khi cả chuỗi cha đều không thấy, loader hiện tại mới gọi `findClass` để tìm trong nguồn của chính nó (classpath, thư mục, jar...).
+
+Toàn bộ quá trình nằm dưới một khóa theo tên class, nên hai thread cùng xin một class sẽ không nạp trùng.
+
+**Nếu muốn nhìn ba bước này trong mã nguồn:** đây là `java.lang.ClassLoader.loadClass(String, boolean)` của JDK, chỉ bỏ các dòng đo thời gian. Đây là phần để đối chiếu, không cần nhớ; chỉ cần nhận ra ba dòng đánh số (1), (2), (3) ứng với ba bước ở trên:
 
 ```java
 protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
@@ -1247,11 +1291,9 @@ protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundE
 }
 ```
 
-Đọc đoạn này theo ba bước đã đánh số trong comment:
+Chi tiết đáng để ý trong code là khối `catch` để trống ở bước (2): cha không tìm thấy là chuyện bình thường, nên exception bị nuốt và loader đi tiếp xuống bước (3).
 
-1. **Đã nạp rồi thì trả luôn.** `findLoadedClass` kiểm tra loader này đã từng nạp class này chưa. Nếu có thì dùng lại, không đọc file lần nữa.
-2. **Hỏi cha trước.** Nếu chưa nạp, loader không tự tìm mà chuyển câu hỏi lên loader cha. Cha lại làm y hệt, hỏi tiếp lên cha của nó, cho tới loader gốc nhất là **Bootstrap**. Bootstrap được viết bằng C++ chứ không phải một object Java, nên khi `parent == null`, code gọi thẳng `findBootstrapClassOrNull`. Nếu cha không tìm thấy, nó ném `ClassNotFoundException`, và khối `catch` trống nuốt exception đó vì đây là chuyện bình thường.
-3. **Cha không có thì mới tự tìm.** Chỉ khi cả chuỗi cha đều không thấy, loader hiện tại mới gọi `findClass` để tìm trong nguồn của chính nó.
+> 📎 **Để tra mã nguồn (không cần thuộc):** bước 1 = `findLoadedClass`; bước 2 = `parent.loadClass(...)`, hoặc `findBootstrapClassOrNull` khi `parent == null`; bước 3 = `findClass`; khóa theo tên class = `getClassLoadingLock`.
 
 JVM có sẵn ba loader xếp tầng như sau:
 
@@ -1268,15 +1310,17 @@ ClassLoaderHierarchyDemo -> jdk.internal.loader.ClassLoaders$AppClassLoader@18ff
 Chuỗi parent: app (AppClassLoader) -> platform (PlatformClassLoader) -> bootstrap
 ```
 
-⚠️ Từ Java 9, các loader có sẵn (lớp cha chung của chúng là `BuiltinClassLoader`) override logic trên để hiểu được module. Trong `BuiltinClassLoader.loadClassOrNull`, nếu package của class thuộc một **named module** (module có tên, đã khai báo trong JDK hoặc qua `module-info`) mà JVM đã biết, loader đi thẳng tới loader sở hữu module đó. Còn class nằm trên classpath, là trường hợp của đa số ứng dụng Spring Boot, vẫn **hỏi parent trước** rồi mới tìm trong classpath. Ý tưởng delegation giữ nguyên.
+⚠️ Từ Java 9, các loader có sẵn override logic trên để hiểu được module. Nếu package của class thuộc một **named module** (module có tên, đã khai báo trong JDK hoặc qua `module-info`) mà JVM đã biết, loader đi thẳng tới loader sở hữu module đó. Còn class nằm trên classpath, là trường hợp của đa số ứng dụng Spring Boot, vẫn **hỏi parent trước** rồi mới tìm trong classpath. Ý tưởng delegation giữ nguyên.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** lớp cha chung của các loader có sẵn là `jdk.internal.loader.BuiltinClassLoader`, logic theo module nằm ở `loadClassOrNull`.
 
 Để thấy delegation bảo vệ hệ thống ra sao, so sánh hai lời gọi `loadClass` từ Application loader. Cột phải giả sử có ai đó đặt một file `java/lang/String.class` giả vào classpath:
 
 | Bước | `com.app.OrderService` | `java.lang.String` (kể cả khi classpath có một `java/lang/String.class` giả) |
 |---|---|---|
-| 1. `findLoadedClass` ở App | Chưa có | Chưa có ở App |
+| 1. App đã nạp chưa? | Chưa có | Chưa có ở App |
 | 2. Hỏi Platform → Bootstrap | Bootstrap không có, Platform không có | **Bootstrap tìm thấy bản thật** trong module `java.base`, trả về |
-| 3. `findClass` ở App | Tìm trong classpath, thấy, `defineClass` | Không bao giờ tới bước này, bản giả không được nạp |
+| 3. `findClass` ở App | Tìm trong classpath, thấy, đọc bytecode và tạo class | Không bao giờ tới bước này, bản giả không được nạp |
 
 Ngoài ra JVM còn một lớp bảo vệ nữa: nó cấm mọi loader không phải Bootstrap hay Platform định nghĩa class trong package `java.*`, và ném `SecurityException: Prohibited package name` nếu có ai thử.
 
@@ -1311,10 +1355,12 @@ Dòng này nói `lib.PriceUtil` được nạp từ thư mục `v1out`, tức b�
 
 - **Parent delegation** mang lại ba lợi ích: bảo mật (không ai thay được `java.lang.String`), mỗi class lõi chỉ có đúng một bản, và mọi nơi trong ứng dụng thấy cùng một kiểu `String`, `List`. Cái giá: loader cha không "nhìn xuống" được các class do loader con nạp, và không cô lập được phiên bản thư viện giữa các ứng dụng chạy chung một JVM.
 - **Có những nơi phá delegation có chủ đích**, mỗi nơi để giải một bài toán cụ thể:
-  - **Tomcat** dùng `WebappClassLoader`, loader này **tìm trong webapp trước** (`WEB-INF/classes`, `WEB-INF/lib`) rồi mới hỏi cha, trừ class lõi Java và Servlet API. Nhờ vậy webapp A dùng Jackson 2.12 còn webapp B dùng Jackson 2.17 trên cùng một server.
+  - **Tomcat** cho mỗi webapp một loader riêng, loader này **tìm trong webapp trước** (`WEB-INF/classes`, `WEB-INF/lib`) rồi mới hỏi cha, trừ class lõi Java và Servlet API. Nhờ vậy webapp A dùng Jackson 2.12 còn webapp B dùng Jackson 2.17 trên cùng một server.
   - **SPI và Thread Context ClassLoader (TCCL)**. SPI (Service Provider Interface) là cơ chế JDK định nghĩa interface còn thư viện bên ngoài cung cấp implementation. Ví dụ interface `java.sql.Driver` nằm ở loader platform, còn driver PostgreSQL nằm trên classpath. Code JDK ở loader cha cần nạp class ở loader con, điều mà delegation không cho phép. Lời giải là lấy loader gắn với thread hiện tại qua `Thread.currentThread().getContextClassLoader()`; `ServiceLoader.load(...)` dùng chính loader này.
   - **Hot reload** (DevTools): tạo loader mới để nạp lại class vừa sửa. Cái giá chính là lỗi "X cannot be cast to X".
-  - **Spring Boot fat jar**: `LaunchedClassLoader` đọc được các jar lồng bên trong `BOOT-INF/lib/`, thứ mà loader của JDK không tự đọc được.
+  - **Spring Boot fat jar**: Boot có loader riêng đọc được các jar lồng bên trong `BOOT-INF/lib/`, thứ mà loader của JDK không tự đọc được.
+
+  > 📎 **Để tra mã nguồn (không cần thuộc):** loader của Tomcat là `WebappClassLoader` (bản dùng mặc định: `ParallelWebappClassLoader`); loader fat jar của Boot là `LaunchedClassLoader`.
 - **Nạp lười và resolve lười** giúp khởi động nhanh và không tốn bộ nhớ cho class không dùng tới. Cái giá: lỗi phiên bản không lộ ra lúc khởi động, mà nằm chờ ở một nhánh code ít chạy, có khi vài tuần sau mới nổ.
 - **Viết custom loader thì override `findClass`, đừng override `loadClass`.** Như mã nguồn ở trên, `findClass` chỉ được gọi ở bước 3, sau khi cha không tìm thấy, nên override nó vẫn giữ nguyên delegation. Override `loadClass` là tự quyết định thứ tự tìm, và chỉ nên làm khi thật sự cần (như Tomcat, hay loader child-first của demo).
 
@@ -1381,6 +1427,8 @@ Mỗi lần deploy, pod mới vừa báo sẵn sàng là đã nhận ngay phần
 
 Ta đi qua bốn bước: bytecode được chạy thế nào từ lúc khởi động tới lúc "nóng", cách đọc log biên dịch, vì sao mã đã biên dịch đôi khi bị vứt bỏ (deoptimization), và inlining, tối ưu quan trọng nhất của JIT.
 
+**Cần nhớ:** C1 / C2, tiered compilation, warm-up, inlining, deoptimization, JMH.
+
 **Bước 1: từ interpreter tới JIT, theo từng tầng.** Lúc mới khởi động, bytecode được chạy bằng **interpreter** (trình thông dịch): đọc từng lệnh bytecode rồi thực hiện. Cách này khởi động ngay nhưng chậm. Trong lúc chạy, JVM thu thập **profile**, tức thống kê về cách code thực sự chạy: method được gọi bao nhiêu lần, vòng lặp chạy bao nhiêu vòng, tại mỗi lời gọi qua interface thì object thật thuộc class nào, nhánh `if` nào hay chạy. Method nào đủ "nóng" (chạy đủ nhiều) sẽ được **JIT** (Just-In-Time compiler) biên dịch thành mã máy, và mã máy đó được lưu trong **code cache**.
 
 HotSpot có hai compiler JIT:
@@ -1388,7 +1436,9 @@ HotSpot có hai compiler JIT:
 - **C1** biên dịch nhanh, chỉ tối ưu cơ bản.
 - **C2** biên dịch chậm hơn nhưng tối ưu sâu: inlining sâu, escape analysis (mục 1), tối ưu vòng lặp, vector hóa (dùng lệnh CPU xử lý nhiều phần tử cùng lúc).
 
-**Tiered compilation** (bật mặc định) kết hợp cả hai thành 5 tầng (level): level 0 là interpreter; level 1, 2, 3 là C1 với mức thu thập profile khác nhau; level 4 là C2. Một method nóng thường đi theo đường **0 → 3 → 4**: chạy bằng interpreter, rồi được C1 biên dịch kèm thu profile chi tiết, rồi được C2 biên dịch lại dựa trên profile đó. Ngưỡng tham khảo trên JDK hiện tại là `Tier3InvocationThreshold=200` và `Tier4InvocationThreshold=5000` lần gọi. Đây là giá trị nội bộ, đừng chỉnh.
+**Tiered compilation** (bật mặc định) kết hợp cả hai thành 5 tầng (level): level 0 là interpreter; level 1, 2, 3 là C1 với mức thu thập profile khác nhau; level 4 là C2. Một method nóng thường đi theo đường **0 → 3 → 4**: chạy bằng interpreter, rồi được C1 biên dịch kèm thu profile chi tiết, rồi được C2 biên dịch lại dựa trên profile đó. Ngưỡng tham khảo trên JDK hiện tại: khoảng **200** lần gọi thì lên C1 có profile, khoảng **5.000** lần gọi thì lên C2. Đây là giá trị nội bộ, đừng chỉnh.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** hai ngưỡng trên là cờ `Tier3InvocationThreshold=200` và `Tier4InvocationThreshold=5000`.
 
 Hiệu ứng của quá trình này thấy rõ trong output thật của `JitWarmupDemo`. Chương trình tính VWAP (giá trung bình theo khối lượng) của 100.000 giao dịch, lặp 200 vòng, và đo thời gian từng vòng:
 
@@ -1466,9 +1516,11 @@ Deoptimization thỉnh thoảng xảy ra là bình thường, cái giá chỉ l�
 
 C2 quyết định inline theo các quy tắc sau (giá trị mặc định trên JDK hiện tại):
 
-- Method nóng có bytecode tới **325 byte** (`FreqInlineSize`) được inline.
-- Method không nóng chỉ được inline nếu tới **35 byte** (`MaxInlineSize`).
+- Method nóng có bytecode tới **325 byte** được inline.
+- Method không nóng chỉ được inline nếu tới **35 byte**.
 - Độ sâu inline tối đa là 15 tầng.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** hai ngưỡng kích thước là cờ `FreqInlineSize` (325) và `MaxInlineSize` (35).
 
 Với lời gọi qua interface hoặc method có thể bị override, JIT không biết trước sẽ gọi vào class nào, nên nó dựa vào profile tại call site:
 
@@ -1491,7 +1543,7 @@ Hệ quả thực tế: getter/setter và các method nhỏ gần như miễn ph
 
 ### 8.4. Khi chạy thật (production): lỗi hay gặp, triệu chứng, cách phát hiện, cách sửa
 
-**Sự cố 1: latency cao sau mỗi lần deploy hoặc scale.** Triệu chứng là p99 của pod mới cao trong 1–3 phút đầu, CPU cao (do các thread `C1/C2 CompilerThread`), và timeout lan sang service gọi nó. Để chẩn đoán, so latency theo tuổi của pod, hoặc xem JFR event `jdk.Compilation`. Cách sửa: chỉ báo **readiness** (sẵn sàng nhận traffic) sau khi đã chủ động gửi request warm-up tới các endpoint chính; bật **slow start** ở load balancer để instance mới nhận traffic tăng dần; cấp thêm CPU lúc khởi động; cân nhắc AppCDS hoặc CRaC.
+**Sự cố 1: latency cao sau mỗi lần deploy hoặc scale.** Triệu chứng là p99 của pod mới cao trong 1–3 phút đầu, CPU cao (do các thread `C1/C2 CompilerThread`), và timeout lan sang service gọi nó. Để chẩn đoán, so latency theo tuổi của pod, hoặc xem các event biên dịch JIT trong JFR (`jdk.Compilation`). Cách sửa: chỉ báo **readiness** (sẵn sàng nhận traffic) sau khi đã chủ động gửi request warm-up tới các endpoint chính; bật **slow start** ở load balancer để instance mới nhận traffic tăng dần; cấp thêm CPU lúc khởi động; cân nhắc AppCDS hoặc CRaC.
 
 **Sự cố 2: log đầy `java.lang.NullPointerException` mà không có dòng `at ...` nào.** Nguyên nhân là tối ưu **`OmitStackTraceInFastThrow`** (bật mặc định). Khi một exception do JVM tự ném (NPE, `ArithmeticException`, `ArrayIndexOutOfBounds`...) bị ném lặp đi lặp lại ở cùng một chỗ trong code đã được C2 biên dịch, JVM thay nó bằng một exception dựng sẵn **không có stack trace** để tiết kiệm chi phí. Cách chẩn đoán: kéo log lên tìm lần xuất hiện **đầu tiên** của lỗi, lúc đó stack trace vẫn còn đầy đủ. Cách sửa: dựa vào lần đầu tiên đó để sửa lỗi gốc; nếu cần điều tra lâu dài thì chạy với `-XX:-OmitStackTraceInFastThrow`.
 
@@ -1503,7 +1555,7 @@ Hệ quả thực tế: getter/setter và các method nhỏ gần như miễn ph
 Đáp: Vì có nhiều thứ làm sai lệch con số. Vòng đầu chạy bằng interpreter (như vòng 1 = 11.467µs ở trên). OSR thay code giữa chừng. GC có thể chen vào. Và có **dead code elimination**: nếu kết quả tính toán không được dùng tới, C2 xóa luôn đoạn code bạn muốn đo, cho ra con số gần 0. Nên dùng **JMH**: nó có các vòng warm-up không tính vào kết quả (`@Warmup`), chạy mỗi benchmark trong một JVM riêng (`@Fork`) để profile không bị nhiễu, và có `Blackhole.consume(...)` để kết quả được coi là "đã dùng". JMH bên Java tương đương BenchmarkDotNet bên .NET.
 
 **Hỏi: OSR là gì, khi nào cần?**
-Đáp: OSR (On-Stack Replacement) là biên dịch dựa trên số vòng lặp đã chạy (số lần nhảy ngược về đầu vòng lặp, gọi là back-edge), rồi thay frame đang chạy giữa vòng lặp bằng bản đã biên dịch. Nó cần cho method chỉ được gọi một lần mà có vòng lặp rất dài, như `main` xử lý hàng triệu bản ghi: nếu chỉ đếm số lần gọi thì method đó không bao giờ "nóng". Trong `PrintCompilation`, dòng OSR có ký hiệu `%` và vị trí `@ bci` (vị trí trong bytecode).
+Đáp: OSR (On-Stack Replacement) là biên dịch dựa trên số vòng lặp đã chạy (số lần nhảy ngược về đầu vòng lặp, gọi là back-edge), rồi thay frame đang chạy giữa vòng lặp bằng bản đã biên dịch. Nó cần cho method chỉ được gọi một lần mà có vòng lặp rất dài, như `main` xử lý hàng triệu bản ghi: nếu chỉ đếm số lần gọi thì method đó không bao giờ "nóng". Trong `PrintCompilation`, dòng OSR có ký hiệu `%` và một số `@ ...` chỉ vị trí trong bytecode nơi vòng lặp bắt đầu.
 
 **Hỏi: Megamorphic call site là gì, có cần lo không?**
 Đáp: Đó là lời gọi qua interface hoặc method có thể override mà profile thấy từ 3 kiểu trở lên. C2 không inline được nó, nên mất luôn các tối ưu đi kèm inlining. Chỉ đáng lo ở hot path đã đo được là chậm, ví dụ vòng lặp xử lý hàng triệu phần tử qua một interface có nhiều implementation. Khi đó có thể tách vòng lặp theo từng kiểu, hoặc chấp nhận. Đừng tối ưu sớm khi profiler chưa chỉ ra.
@@ -1544,6 +1596,8 @@ Một service chạy với `-Xmx1g` trong pod có `resources.limits.memory: 1Gi`
 ### 9.2. Bên trong hoạt động thế nào — đi từng bước
 
 Ta đi qua bốn bước: đo xem process JVM thực sự dùng bao nhiêu bộ nhớ ngoài heap, hiểu exit 137 nghĩa là gì, xem JVM tính kích thước heap từ giới hạn của container ra sao, và cuối cùng là chuyện CPU.
+
+**Cần nhớ:** RSS lớn hơn heap, NMT (Native Memory Tracking), exit 137 = OOMKilled, `MaxRAMPercentage`, CPU throttling, `ActiveProcessorCount`.
 
 **Bước 1: RSS của process lớn hơn heap bao nhiêu?** `-Xmx` chỉ giới hạn heap. Nhưng như sơ đồ ở mục 1, process JVM còn dùng Metaspace, stack của các thread, code cache, direct buffer, cấu trúc dữ liệu của GC, bảng symbol, v.v. Tất cả đều nằm ngoài heap, và kernel tính hết vào memory limit của container.
 
@@ -1667,7 +1721,7 @@ java -XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=75.0 \
 Đáp: Có, từ Java 10 (và 8u191) nhờ `UseContainerSupport` bật mặc định; còn cgroup v2 thì từ Java 15 (backport về 11.0.16 và 8u372). Kiểm tra bằng `java -XshowSettings:system -version` trên Linux. JDK cũ chạy trên host cgroup v2 có thể không nhận ra giới hạn mà cũng không báo gì.
 
 **Hỏi: Pod limit 1 CPU thì có vấn đề gì ngoài throttling?**
-Đáp: JVM tự chọn Serial GC vì thấy dưới 2 CPU. `ForkJoinPool.commonPool` có độ song song bằng max(1, số CPU − 1) = 1, nên parallel stream gần như chạy tuần tự. JIT và GC tranh CPU với request. ⚠️ Riêng `CompletableFuture.supplyAsync` không chỉ định executor có một bẫy: trên Java 8 tới 21, khi độ song song của common pool không lớn hơn 1, nó **không dùng common pool mà tạo một thread mới cho mỗi task** (`ThreadPerTaskExecutor`), dễ thành hàng trăm thread dưới tải. JDK rất mới (máy tác giả, JDK 26) đã đổi sang một pool bảo đảm độ song song tối thiểu. Thường nên cấp ít nhất 2 CPU cho service JVM, và luôn truyền executor riêng cho `supplyAsync`.
+Đáp: JVM tự chọn Serial GC vì thấy dưới 2 CPU. `ForkJoinPool.commonPool` có độ song song bằng max(1, số CPU − 1) = 1, nên parallel stream gần như chạy tuần tự. JIT và GC tranh CPU với request. ⚠️ Riêng `CompletableFuture.supplyAsync` không chỉ định executor có một bẫy: trên Java 8 tới 21, khi độ song song của common pool không lớn hơn 1, nó **không dùng common pool mà tạo một thread mới cho mỗi task**, dễ thành hàng trăm thread dưới tải. JDK rất mới (máy tác giả, JDK 26) đã đổi sang một pool bảo đảm độ song song tối thiểu. Thường nên cấp ít nhất 2 CPU cho service JVM, và luôn truyền executor riêng cho `supplyAsync`.
 
 **Hỏi: Có nên chạy nhiều JVM trong một container?**
 Đáp: Không nên. Phần trăm heap, số CPU, health check, log và restart policy đều được thiết kế với giả định có một process chính. Một container một JVM thì mọi phép tính ở trên mới đúng.
@@ -1724,7 +1778,7 @@ Theo đặc tả thì không, nó chỉ là gợi ý. Nhưng HotSpot mặc đị
 - **Major GC** là thuật ngữ bị các tài liệu dùng lẫn lộn: có khi nghĩa là dọn Old, có khi nghĩa là Full GC. Khi trả lời, hãy nói rõ bạn dùng định nghĩa nào.
 
 **Q9. Đọc output `jstat -gcutil <pid> 1000` thế nào?**
-Lệnh này in một dòng số liệu mỗi 1000ms. Các cột `S0 S1 E O M CCS` là phần trăm sử dụng của hai Survivor, Eden, Old, Metaspace và Compressed Class Space (vùng chứa klass của class khi bật compressed class pointers). Các cột `YGC/FGC/CGC` là số lần young GC, full GC và concurrent GC. Các cột kết thúc bằng `T` là tổng thời gian tương ứng tính bằng giây, và `GCT` là tổng thời gian GC. Hãy nhìn xu hướng qua nhiều dòng: `O` sau mỗi lần GC lớn tiến dần tới 100% trong khi `FGC` tăng liên tục là sắp OOM; `YGC` tăng rất nhanh là allocation rate cao. Đây là cách nhanh nhất để "bắt mạch" heap khi chưa có dashboard.
+Lệnh này in một dòng số liệu mỗi 1000ms. Các cột `S0 S1 E O M CCS` là phần trăm sử dụng của hai Survivor, Eden, Old, Metaspace và Compressed Class Space (phần Metaspace chứa bản mô tả class mà con trỏ class nén trỏ tới). Các cột `YGC/FGC/CGC` là số lần young GC, full GC và concurrent GC. Các cột kết thúc bằng `T` là tổng thời gian tương ứng tính bằng giây, và `GCT` là tổng thời gian GC. Hãy nhìn xu hướng qua nhiều dòng: `O` sau mỗi lần GC lớn tiến dần tới 100% trong khi `FGC` tăng liên tục là sắp OOM; `YGC` tăng rất nhanh là allocation rate cao. Đây là cách nhanh nhất để "bắt mạch" heap khi chưa có dashboard.
 
 **Q10. JFR là gì, có bật trên production được không?**
 Java Flight Recorder là "hộp đen máy bay" tích hợp sẵn trong JVM. Nó ghi các sự kiện như mẫu CPU, cấp phát, GC, tranh chấp lock, I/O, exception, nạp class, JIT..., với overhead khoảng 1% (cấu hình `default`) đến 2% (cấu hình `profile`). Vì overhead thấp, bạn có thể bật nó liên tục ở chế độ vòng, chỉ giữ N giờ gần nhất (`-XX:StartFlightRecording=maxage=6h,disk=true`). Khi có sự cố, xuất dữ liệu bằng `jcmd <pid> JFR.dump name=... filename=...`, rồi phân tích bằng JDK Mission Control hoặc `jfr print`. JFR miễn phí trong OpenJDK từ Java 11.
@@ -1766,7 +1820,7 @@ Hãy tự trả lời thành tiếng từng câu, rồi bấm link để đối 
 14. ThreadLocal trên thread pool gây ra hai vấn đề gì? → [5.4](#54-khi-chạy-thật-production-lỗi-hay-gặp-triệu-chứng-cách-phát-hiện-cách-sửa)
 15. Service ăn 100% CPU: kể các lệnh bạn gõ theo thứ tự. Nếu thread nóng là `GC Thread#0` thì sao? → [6.2](#62-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 16. Thread `RUNNABLE` có chắc đang tốn CPU không? Thread chờ `ReentrantLock` ở trạng thái gì? → [6.5](#65-chuỗi-follow-up-interviewer-hay-hỏi-tiếp)
-17. Đọc `loadClass` của JDK và giải thích parent delegation. Vì sao custom loader nên override `findClass`? → [7.2](#72-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+17. Kể ba bước mà một classloader làm khi được xin một class (parent delegation). Vì sao custom loader nên override `findClass` chứ không phải `loadClass`? → [7.2](#72-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 18. `NoSuchMethodError` dù compile thành công: vì sao nổ ở lần gọi đầu chứ không phải lúc khởi động, chẩn đoán và sửa thế nào? → [7.4](#74-khi-chạy-thật-production-lỗi-hay-gặp-triệu-chứng-cách-phát-hiện-cách-sửa)
 19. Deoptimization xảy ra khi nào? Kể ví dụ biểu phí VIP và đọc dòng `made not entrant`. → [8.2](#82-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 20. Pod exit 137 không có OOM trong log: giải thích và kể các bước chẩn đoán. CFS throttling gây latency spike thế nào? → [9.2](#92-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
