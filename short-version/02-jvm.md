@@ -49,9 +49,33 @@ Trên máy tác giả, đoạn code này (lấy từ `GcLogDemo`) xử lý **54 
 
 Phần này đi theo đúng hành trình của một object: nó được đặt vào vùng nhớ nào, chiếm bao nhiêu byte, được cấp chỗ ra sao, và di chuyển qua các vùng thế nào cho tới khi bị thu hồi.
 
-**Cần nhớ:** Heap, Metaspace, stack của thread; Eden → Survivor → Old; TLAB; tenuring threshold (tuổi tối đa 15); `-Xmx`.
+**Cần nhớ:** 5 vùng nhớ (Heap, Method Area/Metaspace, JVM stack, PC register, native method stack); Eden → Survivor → Old; TLAB; tenuring threshold (tuổi tối đa 15); `-Xmx`.
 
 **Bước 1: JVM chia bộ nhớ thành những vùng nào?** Điều quan trọng nhất cần nhớ là **có vùng dùng chung cho mọi thread, và có vùng riêng của từng thread**. Vùng dùng chung thì cần GC dọn và cần đồng bộ khi nhiều thread cùng ghi. Vùng riêng thì tự dọn khi method kết thúc.
+
+**Theo đặc tả JVM, có đúng 5 vùng nhớ lúc chạy (runtime data areas): 2 vùng dùng chung và 3 vùng riêng của từng thread.** Đây là danh sách interviewer chờ nghe khi hỏi "JVM có những vùng nhớ nào", nên hãy kể đủ cả năm, theo thứ tự:
+
+1. **Heap** (dùng chung) chứa mọi object và mảng tạo bằng `new`. Đây là vùng GC quản lý.
+2. **Method Area** (dùng chung) chứa metadata của class: tên field, danh sách method, bytecode, và **runtime constant pool** (bảng hằng số cùng các tham chiếu dạng tên tới class, method, field khác). "Method Area" là tên trong đặc tả; HotSpot hiện thực nó bằng **Metaspace** từ Java 8, trước đó là PermGen. Vì vậy khi nói chuyện, "Method Area" và "Metaspace" thường được dùng thay cho nhau.
+3. **JVM stack** (riêng từng thread) chứa các stack frame của những method đang chạy trên thread đó.
+4. **PC register** (riêng từng thread) ghi thread đang chạy tới lệnh bytecode nào.
+5. **Native method stack** (riêng từng thread) chứa frame của method native, tức code C/C++ gọi qua JNI. HotSpot gộp vùng này chung với JVM stack, nên trên thực tế bạn ít khi phân biệt chúng.
+
+Đoạn code nhỏ dưới đây chỉ ra mỗi thứ trong một class bình thường rơi vào vùng nào:
+
+```java
+class Order {                        // metadata của class Order        → Method Area (Metaspace)
+    static int count;                // giá trị static field            → Heap (gắn với object Class, từ Java 8)
+    long price;                      // field của object                → Heap, nằm trong chính object Order
+}
+
+void place() {                       // mỗi lần place() chạy            → một frame mới trên JVM stack của thread
+    Order o = new Order();           // biến o: trong frame; object Order: trên Heap
+    long now = System.currentTimeMillis(); // method native             → native method stack (HotSpot: chung JVM stack)
+}                                    // suốt thời gian chạy, PC register của thread ghi lệnh bytecode hiện tại
+```
+
+Đi qua đoạn code: bản mô tả class `Order` chỉ có một bản trong Method Area dù bạn tạo bao nhiêu object. Mỗi lần `new Order()` thì có thêm một object trên Heap, và field `price` nằm ngay trong object đó. Biến `o` và `now` là biến local nên nằm trong frame của `place()`, và frame biến mất khi `place()` trả về. Ngoài năm vùng của đặc tả, một process HotSpot thật còn dùng thêm bộ nhớ ngoài heap như code cache, direct buffer và cấu trúc dữ liệu của GC. Đặc tả không liệt kê chúng, nhưng chúng tốn RAM thật (mục 9). Sơ đồ dưới gom cả hai loại:
 
 ```
                 ┌──────────────────────── Process JVM (RSS) ─────────────────────────┐
@@ -93,6 +117,8 @@ void placeOrder(long price) {
 | Class `Order` (danh sách field, bytecode của method) | Metaspace | Đây là metadata của class |
 
 > ⚠️ Câu "primitive nằm trên stack, object nằm trên heap" là **sai**. Cách nói đúng: **biến local** (cả primitive lẫn reference) nằm trong frame; còn **field** (kể cả field primitive) nằm cùng object trên heap. Ngoại lệ duy nhất là khi JIT xóa luôn việc cấp phát object nhờ escape analysis (bước 4).
+
+> 💡 **Liên hệ .NET**: Heap của Java tương ứng với managed heap của CLR, còn stack của thread thì giống hệt. Metaspace gần với các "loader heap" nơi CLR giữ metadata kiểu (MethodTable), cũng nằm ngoài vùng GC dọn hằng ngày. Khác biệt lớn: Java chưa có `struct` (value type do người dùng định nghĩa) ở dạng chính thức (Project Valhalla vẫn đang phát triển), nên mọi kiểu bạn tự viết, kể cả `record`, đều là object trên heap; chỉ 8 kiểu primitive mới được lưu trực tiếp trong frame hay trong field.
 
 **Bước 2: một object thực sự chiếm bao nhiêu byte?** Câu này hay bị hỏi vì nó giải thích vì sao `List<Integer>` tốn bộ nhớ hơn `int[]` rất nhiều. Trên HotSpot 64-bit, mỗi object bắt đầu bằng một phần đầu gọi là **object header**, dài 12 byte, gồm hai phần:
 
@@ -267,7 +293,7 @@ Service quản lý đơn hàng có quan hệ hai chiều: `Order` giữ `Custome
 
 Để trả lời bài toán, trước hết cần biết GC định nghĩa "rác" thế nào. Sau đó ta xem hai vấn đề khó hơn: làm sao GC đánh dấu đúng khi ứng dụng vẫn đang sửa các reference, và vì sao có những lúc GC buộc phải dừng mọi thread.
 
-**Cần nhớ:** GC roots, reachability, tri-color marking, barrier (G1 dùng SATB), stop-the-world, safepoint.
+**Cần nhớ:** GC roots, reachability, 4 loại reference (strong / soft / weak / phantom), tri-color marking, barrier (G1 dùng SATB), stop-the-world, safepoint.
 
 **GC không đếm reference, mà đi tìm những gì còn tới được.** Cách làm này gọi là **reachability analysis** (phân tích khả năng tiếp cận). GC bắt đầu từ một tập điểm xuất phát gọi là **GC roots**, là những chỗ chắc chắn còn đang được dùng. Từ đó nó đi theo mọi reference như duyệt một đồ thị, và đánh dấu "sống" cho mọi object gặp được trên đường. Object nào không được đánh dấu là rác, **kể cả khi chúng trỏ lẫn nhau**. GC roots gồm:
 
@@ -297,6 +323,29 @@ Sơ đồ có ba nhánh. Nhánh trên là một request đang xử lý `Order#7`
 | 4 | Order#5, Customer#9 | Không được đánh dấu, là **rác** | Hai object trỏ lẫn nhau nhưng không có đường nào từ root tới. Không cần set `null` thủ công |
 
 Vậy nỗi lo của đồng nghiệp là thừa: vòng tham chiếu vẫn được thu hồi bình thường. Cái map static mới là vấn đề thật.
+
+**Không phải reference nào cũng giữ object sống: Java có 4 loại reference, khác nhau ở độ "mạnh".** Khi GC đi theo reference từ root, nó còn xem reference đó thuộc loại nào. Chỉ reference loại mạnh mới chắc chắn giữ object lại. Bốn loại, từ mạnh tới yếu:
+
+1. **Strong** là reference bình thường bạn viết hằng ngày. Còn tới được object qua một strong reference thì GC không bao giờ thu hồi nó.
+2. **Soft** (`SoftReference`) giữ object cho tới khi JVM **thiếu bộ nhớ**. JVM bảo đảm dọn hết soft reference trước khi chịu ném `OutOfMemoryError`.
+3. **Weak** (`WeakReference`) **không** giữ object sống. Nếu object chỉ còn weak reference trỏ tới, nó bị thu hồi ở lần GC kế tiếp. `WeakHashMap` và key của bảng ThreadLocal bên trong mỗi thread dùng loại này.
+4. **Phantom** (`PhantomReference`) yếu nhất: `get()` luôn trả `null`, nên không bao giờ lấy lại được object. Nó chỉ dùng để **được báo** khi object đã bị thu hồi, để dọn tài nguyên native đi kèm. `Cleaner`, thứ thay thế `finalize()`, được xây trên loại này.
+
+```java
+Order strong = new Order();                                   // 1. strong: giữ chắc
+SoftReference<byte[]> soft = new SoftReference<>(new byte[1 << 20]);  // 2. soft: mất khi JVM thiếu bộ nhớ
+WeakReference<Order> weak = new WeakReference<>(strong);      // 3. weak: không tự giữ object
+
+strong = null;          // bỏ strong reference duy nhất tới Order
+System.gc();            // chỉ là gợi ý; HotSpot thường chạy GC thật
+System.out.println(weak.get());   // rất có thể in "null": Order chỉ còn weak reference nên đã bị thu hồi
+```
+
+Đi qua đoạn code: sau dòng `strong = null`, object `Order` chỉ còn được `weak` trỏ tới. Lần GC kế tiếp coi nó là không reachable theo nghĩa mạnh, nên thu hồi, và `weak.get()` trả `null`. Mảng 1MB trong `soft` thì vẫn còn, vì heap đang dư; nó chỉ bị dọn khi JVM sắp hết chỗ. Loại phantom luôn đi kèm một **`ReferenceQueue`**: khi object bị thu hồi, GC đẩy chính đối tượng reference vào queue, và code của bạn đọc queue để biết "object nào vừa chết". Weak và soft cũng có thể đăng ký queue như vậy.
+
+Hệ quả cho bài toán: nếu `PENDING` là một map giữ value bằng strong reference (như `HashMap`), đơn đã khớp không bao giờ được dọn. Đừng vội đổi sang `WeakHashMap` để "chữa": nó chỉ yếu ở **key**, và đơn chờ khớp sẽ biến mất bất cứ lúc nào nếu không ai khác giữ. Lời giải đúng là `remove` khi đơn khớp xong. Câu hỏi nhanh Q1, Q2, Q3 ở cuối bài đi sâu thêm về soft reference làm cache, `Cleaner` và ThreadLocal.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** cả bốn loại nằm trong package `java.lang.ref`; lớp cha chung là `java.lang.ref.Reference`.
 
 **Khó khăn khi đánh dấu trong lúc ứng dụng vẫn chạy.** Cách duyệt ở trên đơn giản nếu ứng dụng đứng yên. Nhưng các GC hiện đại (G1, ZGC, Shenandoah) muốn đánh dấu **concurrent**, tức chạy song song với ứng dụng để giảm thời gian dừng. Khi đó ứng dụng có thể sửa reference ngay trong lúc GC đang duyệt, và GC có thể bỏ sót object.
 
@@ -620,7 +669,27 @@ Bạn có hai service với hai nhu cầu trái ngược nhau. Service A là API
 
 Phần này trả lời câu hỏi cốt lõi: làm sao ZGC dời object mà không cần dừng ứng dụng. Sau đó ta xem cái giá của cách làm đó, so sánh các GC trên cùng một chương trình, và xem vì sao service C lại chạy Serial GC.
 
-**Cần nhớ:** colored pointers, load barrier, allocation stall, Generational ZGC, bộ ba throughput / latency / footprint.
+**Cần nhớ:** 5 bộ GC dùng được (Serial, Parallel, G1, ZGC, Shenandoah), colored pointers, load barrier, allocation stall, Generational ZGC, bộ ba throughput / latency / footprint.
+
+**Trước hết: HotSpot hiện có 5 bộ GC dùng được cho production, chọn bằng một cờ khi khởi động.** Câu "JVM có những GC nào?" là câu mở màn của chủ đề này, nên hãy kể đủ và nói được mỗi bộ sinh ra để làm gì:
+
+1. **Serial GC** dọn bằng **một thread**, dừng toàn bộ ứng dụng trong lúc dọn. Đơn giản và tốn ít bộ nhớ nhất, hợp với heap nhỏ và máy 1 CPU.
+2. **Parallel GC** cũng dừng toàn bộ ứng dụng, nhưng dọn bằng **nhiều thread** song song. Nó cho throughput cao nhất và là mặc định của Java 8 trên máy server.
+3. **G1** (Garbage-First), **mặc định từ Java 9**, chia heap thành region, đánh dấu song song với ứng dụng, và cố giữ pause quanh một mục tiêu (mặc định 200ms). Mục 3 đã mổ xẻ nó.
+4. **ZGC** dời object ngay trong lúc ứng dụng chạy, nên pause dưới 1ms bất kể heap lớn cỡ nào. Production-ready từ Java 15. Phần còn lại của mục này giải thích cơ chế.
+5. **Shenandoah** có cùng mục tiêu pause cực ngắn như ZGC, do Red Hat phát triển, và **không có trong bản build của Oracle**.
+
+```bash
+java -XX:+UseSerialGC     -jar app.jar   # 1. Serial
+java -XX:+UseParallelGC   -jar app.jar   # 2. Parallel
+java -XX:+UseG1GC         -jar app.jar   # 3. G1 (không ghi cờ nào cũng là G1, trừ máy < 2 CPU)
+java -XX:+UseZGC          -jar app.jar   # 4. ZGC
+java -XX:+UseShenandoahGC -jar app.jar   # 5. Shenandoah (chỉ trên bản build có nó, ví dụ Temurin, Red Hat)
+```
+
+Mỗi lần chỉ bật được một GC. Nếu không ghi cờ nào, JVM tự chọn G1, trừ khi nó thấy máy quá nhỏ thì chọn Serial (bẫy container ở cuối mục 4.2). Có hai cái tên nữa bạn có thể nghe. **CMS** (Concurrent Mark Sweep) là GC pause thấp đời trước, đã bị **gỡ hẳn từ Java 14**, nên đừng đề xuất nó. **Epsilon** (Java 11, cờ thử nghiệm `-XX:+UnlockExperimentalVMOptions -XX:+UseEpsilonGC`) là GC "không làm gì": nó cấp phát nhưng không bao giờ thu hồi, chỉ dùng để đo hiệu năng hoặc chạy job cực ngắn. Bảng so sánh đánh đổi của từng bộ nằm ở mục 4.3.
+
+> 💡 **Liên hệ .NET**: CLR chỉ có một bộ GC với vài chế độ (Workstation/Server, có hoặc không Background GC). Java thì cho bạn chọn hẳn bộ GC khác nhau. Gần đúng: Server GC giống Parallel về tinh thần "nhiều thread, ưu tiên throughput", còn Background GC giống G1 ở chỗ đánh dấu Old song song với ứng dụng.
 
 **Vấn đề: dời object trong lúc ứng dụng còn đang dùng nó.** Nhớ lại ở mục 3, G1 thu hồi bộ nhớ bằng cách copy object sống sang region khác, và việc copy luôn diễn ra trong pause. Lý do là sau khi dời object từ địa chỉ X sang địa chỉ Y, mọi reference đang trỏ tới X phải được sửa thành Y. Nếu ứng dụng vẫn chạy trong lúc đó, nó có thể đọc hoặc ghi vào bản cũ ở X. ZGC giải quyết chuyện này bằng hai cơ chế đi cùng nhau:
 
@@ -803,9 +872,39 @@ Mỗi đợt heap tăng đúng 10MB, bằng 100 phiên nhân 100KB. Chạy bản
 
 Chẩn đoán leak là một quy trình có thứ tự: đọc message để biết vùng nào cạn, xác nhận có leak thật, tìm xem cái gì đang nhiều, lấy heap dump, tìm object giữ nhiều bộ nhớ nhất, rồi tìm ai đang giữ object đó. Ta đi lần lượt từng bước.
 
-**Cần nhớ:** heap sau GC (đáy răng cưa), `jcmd <pid> GC.class_histogram`, `-XX:+HeapDumpOnOutOfMemoryError`, Eclipse MAT với Dominator Tree / retained size, Path to GC Roots.
+**Cần nhớ:** 6 nguồn leak kinh điển, heap sau GC (đáy răng cưa), `jcmd <pid> GC.class_histogram`, `-XX:+HeapDumpOnOutOfMemoryError`, Eclipse MAT với Dominator Tree / retained size, Path to GC Roots.
 
-**Bước 0: đọc message để biết vùng nào cạn.** `OutOfMemoryError` không phải chỉ có một loại. Phần message phía sau cho biết vùng nhớ nào đã cạn, và mỗi loại dẫn tới một hướng điều tra khác. Các message dưới đây là output thật từ `HeapOomDemo`:
+**Trước khi chẩn đoán: leak trong Java gần như luôn rơi vào 6 nguồn kinh điển.** Vì leak là "object không dùng nữa nhưng vẫn reachable" (mục 2), câu hỏi luôn là "reference nào còn sót lại". Interviewer hay hỏi thẳng "kể các nguồn memory leak bạn biết", và đây là sáu nguồn nên kể, mỗi nguồn kèm một dòng code điển hình:
+
+1. **Collection static hoặc cache không giới hạn.** Map static là GC root, nên mọi thứ bỏ vào mà không `remove` sẽ sống suốt đời process.
+   ```java
+   static final Map<String, Session> CACHE = new HashMap<>();
+   CACHE.put(id, session);              // không bao giờ remove, không có giới hạn kích thước
+   ```
+2. **Listener hoặc callback không hủy đăng ký.** Đối tượng phát sự kiện (thường là singleton) giữ listener, và listener giữ đối tượng đã đăng ký nó. Đây chính là đường thứ hai trong bài toán 5.1.
+   ```java
+   PriceFeed.INSTANCE.subscribe(s.onPrice);   // quên unsubscribe khi phiên kết thúc
+   ```
+3. **ThreadLocal không `remove()` trên thread pool.** Giá trị nằm trong chính object `Thread`, mà thread của pool sống suốt đời ứng dụng (chi tiết ở sự cố 1 mục 5.4).
+   ```java
+   USER.set(user);                      // thiếu USER.remove() trong finally
+   ```
+4. **Inner class không static, anonymous class hoặc lambda giữ ngầm object bên ngoài.** Một inner class không `static` luôn mang theo reference tới object bao ngoài, và lambda dùng field của object cũng bắt `this`. Đưa object nhỏ này vào nơi sống lâu là kéo theo cả object lớn bao ngoài.
+   ```java
+   class Report { byte[] data = new byte[50_000_000];
+       Runnable task() { return () -> System.out.println(data.length); } }  // lambda giữ cả Report
+   ```
+5. **Classloader leak sau redeploy.** Chỉ một reference từ bên ngoài tới một object của webapp cũ là giữ lại cả classloader của nó cùng mọi class nó đã nạp, làm Metaspace tăng sau mỗi lần redeploy (mục 7.5).
+6. **Tài nguyên không được đóng.** Stream, connection, `Inflater` quên `close()` giữ bộ nhớ native, file descriptor hoặc connection trong pool. Cách phòng là luôn dùng try-with-resources.
+   ```java
+   try (var in = Files.newInputStream(path)) { /* ... */ }   // tự close() kể cả khi có exception
+   ```
+
+Mục 5.4 còn hai nguồn hay gặp trên production là metric gắn tag theo ID và hàng đợi executor không giới hạn; về bản chất chúng là biến thể của nguồn 1. Biết trước danh sách này giúp bạn đoán nhanh khi đọc Path to GC Roots ở bước 5 bên dưới.
+
+> 💡 **Liên hệ .NET**: danh sách này gần như trùng với .NET: event handler không `-=` (nguồn 2), static collection (nguồn 1), `IDisposable` không `Dispose` (nguồn 6). Nguồn 5 tương ứng với `AssemblyLoadContext` không unload được vì còn reference.
+
+**Bước 0: đọc message để biết vùng nào cạn.** `OutOfMemoryError` không phải chỉ có một loại. Phần message phía sau cho biết vùng nhớ nào đã cạn, và mỗi loại dẫn tới một hướng điều tra khác. Có **sáu message hay gặp**, ứng với bốn nơi có thể cạn: heap (`Java heap space`, `GC overhead limit exceeded`, và `Requested array size exceeds VM limit`, loại này không phải hết chỗ mà là xin một mảng lớn quá mức JVM cho phép), Metaspace (`Metaspace`), direct memory (`Direct buffer memory`) và tài nguyên hệ điều hành (`unable to create native thread`). Ngoài ra còn trường hợp thứ bảy: process bị kernel giết mà không có message nào. Bảng dưới đi từng loại; các message là output thật từ `HeapOomDemo`:
 
 | Message | Vùng cạn | Nguyên nhân hay gặp | Hướng điều tra |
 |---|---|---|---|
@@ -1008,7 +1107,7 @@ Restart thì hết ngay, nhưng tuần sau lại bị. Nếu restart trước kh
 
 Công cụ chính của mục này là **thread dump**: bản chụp tại một thời điểm của mọi thread trong JVM, gồm tên, trạng thái, stack trace và các khóa đang giữ hoặc đang chờ. Ta đi qua quy trình xử lý CPU cao, cách đọc dump của thread nóng, cách đọc dump của tình huống treo, rồi ý nghĩa đúng của các trạng thái thread.
 
-**Cần nhớ:** `top -H`, `jcmd <pid> Thread.print`, trường `nid`, các trạng thái `RUNNABLE` / `BLOCKED` / `WAITING`, async-profiler (flame graph).
+**Cần nhớ:** `top -H`, `jcmd <pid> Thread.print`, trường `nid`, 6 trạng thái của `Thread.State` (nhất là `RUNNABLE` / `BLOCKED` / `WAITING`), async-profiler (flame graph).
 
 **Quy trình CPU cao, từng lệnh.** Mục tiêu là đi từ "process này ăn CPU" xuống "thread nào, đang chạy dòng code nào":
 
@@ -1098,6 +1197,31 @@ Cách đọc theo từng bước:
 4. `cpu=0.00ms` ở mọi thread khẳng định đây là **chờ**, không phải tính toán.
 
 Kết luận: đây là **lock contention** (tranh chấp khóa), do làm I/O chậm ngay bên trong khối `synchronized`. Cách sửa: không giữ lock trong lúc gọi I/O. Nếu cần giới hạn số request đồng thời, dùng `Semaphore` có timeout, hoặc cache lại kết quả báo cáo.
+
+**Thread trong Java có đúng 6 trạng thái, là 6 giá trị của enum `Thread.State`.** Dòng `java.lang.Thread.State:` trong dump luôn là một trong sáu giá trị này, nên đây là danh sách cần thuộc:
+
+1. **`NEW`**: đã tạo object `Thread` nhưng chưa gọi `start()`.
+2. **`RUNNABLE`**: đang chạy hoặc sẵn sàng chạy (kể cả đang chờ I/O ở tầng native, xem bẫy bên dưới).
+3. **`BLOCKED`**: đang chờ để vào một khối `synchronized` mà thread khác đang giữ.
+4. **`WAITING`**: chờ không thời hạn cho tới khi thread khác đánh thức: `wait()`, `join()`, `LockSupport.park()`.
+5. **`TIMED_WAITING`**: chờ có thời hạn: `sleep(ms)`, `wait(ms)`, `join(ms)`, `parkNanos`.
+6. **`TERMINATED`**: method `run()` đã kết thúc, thread không chạy lại được nữa.
+
+```java
+Thread t = new Thread(() -> {
+    try { Thread.sleep(1_000); } catch (InterruptedException e) { }
+});
+System.out.println(t.getState());   // NEW: chưa start
+t.start();
+Thread.sleep(100);
+System.out.println(t.getState());   // TIMED_WAITING: đang trong sleep(1000)
+t.join();
+System.out.println(t.getState());   // TERMINATED: run() đã xong
+```
+
+Đi qua đoạn code: lúc vừa tạo, thread ở `NEW`. Sau `start()` nó chạy thân lambda và gặp ngay `sleep(1000)`, nên 100ms sau main thấy nó ở `TIMED_WAITING`. `join()` làm main chờ tới khi thread kết thúc, lúc đó trạng thái là `TERMINATED`. Trong thread dump trên production, bạn hầu như chỉ gặp bốn trạng thái ở giữa, vì thread `NEW` hay `TERMINATED` không có stack để in.
+
+> 💡 **Liên hệ .NET**: .NET có `ThreadState` với các cờ như `Unstarted`, `Running`, `WaitSleepJoin`, `Stopped`. Khác biệt đáng nhớ: .NET gộp mọi kiểu chờ vào `WaitSleepJoin`, còn Java tách riêng `BLOCKED` (chờ monitor của `synchronized`) khỏi `WAITING`/`TIMED_WAITING`, và chính sự tách này giúp đọc dump nhanh hơn.
 
 **Các trạng thái thread, hiểu cho đúng.** Ví dụ trên cho thấy trạng thái thread là manh mối quan trọng, nhưng có một cái bẫy với `RUNNABLE`. Javadoc của `Thread.State` trong mã nguồn JDK ghi:
 
@@ -1211,9 +1335,31 @@ Cùng lúc đó, một đồng nghiệp chạy local với Spring Boot DevTools 
 
 Để hiểu hai lỗi trên, ta cần biết bốn điều: một class đi qua những pha nào trước khi dùng được, JVM tìm file class theo thứ tự nào (parent delegation), JVM phân biệt hai class bằng gì, và tại sao lỗi phiên bản lại nổ muộn.
 
-**Cần nhớ:** loading → linking → initialization (`<clinit>`, static block), parent delegation, Bootstrap / Platform / Application loader, `loadClass` và `findClass`, `-Xlog:class+load`.
+**Cần nhớ:** loading → linking (verification, preparation, resolution) → initialization (`<clinit>`, static block), parent delegation, Bootstrap / Platform / Application loader, `loadClass` và `findClass`, `-Xlog:class+load`.
 
-**Bước 1: vòng đời một class.** JVM nạp class theo kiểu **lười**: chỉ nạp khi class được cần tới lần đầu, không nạp hết lúc khởi động. Mỗi class đi qua các pha sau:
+**Bước 1: vòng đời một class.** JVM nạp class theo kiểu **lười**: chỉ nạp khi class được cần tới lần đầu, không nạp hết lúc khởi động.
+
+**Trước khi dùng được, mỗi class đi qua 3 giai đoạn, trong đó giai đoạn giữa có 3 bước con, tổng cộng 5 bước.** Đây là câu trả lời chuẩn cho "class được nạp thế nào":
+
+1. **Loading**: tìm file `.class` và đọc bytecode vào bộ nhớ.
+2. **Linking**, gồm 3 bước con:
+   - **Verification**: kiểm tra bytecode hợp lệ.
+   - **Preparation**: cấp chỗ cho static field và gán **giá trị mặc định** (0, `false`, `null`).
+   - **Resolution**: đổi các tham chiếu dạng tên thành tham chiếu thật (làm lười, khi lệnh dùng tới lần đầu).
+3. **Initialization**: chạy code khởi tạo static do bạn viết, tức các phép gán static và khối `static {}`.
+
+Một số tài liệu kể thêm hai pha **Using** (đang được dùng) và **Unloading** (bị gỡ khi classloader của nó bị thu hồi) thành "7 pha của vòng đời class"; nếu interviewer dùng cách đếm đó thì năm bước trên vẫn là phần cốt lõi. Ví dụ nhỏ cho thấy khác biệt giữa Preparation và Initialization, hai bước hay bị nhầm nhất:
+
+```java
+class TradingConfig {
+    static int port = 8080;                        // Preparation: port = 0  →  Initialization: port = 8080
+    static { System.out.println("TradingConfig init"); }   // chạy ở Initialization, đúng một lần
+}
+
+int p = TradingConfig.port;   // lần đầu đọc static field = "active use" → kích hoạt Initialization
+```
+
+Đi qua đoạn code: khi `TradingConfig` vừa được link, `port` đã tồn tại nhưng mang giá trị 0, và chưa dòng code nào của bạn chạy. Chỉ khi có lần dùng chủ động đầu tiên (ở đây là đọc `TradingConfig.port`), JVM mới chạy Initialization: gán `port = 8080` rồi in dòng `init`, theo đúng thứ tự viết trong source. Bảng dưới đi chi tiết từng bước và lỗi mà mỗi bước có thể ném ra:
 
 | Pha | Việc làm | Hệ quả thực tế |
 |---|---|---|
@@ -1251,7 +1397,29 @@ Nên không bao giờ thấy dòng `Child init`. Còn khi static initializer né
 
 Lần đầu dùng class, `<clinit>` ném `NumberFormatException`, và JVM bọc nó trong `ExceptionInInitializerError`. Từ lần thứ hai trở đi, JVM không thử lại nữa: class đã bị đánh dấu hỏng vĩnh viễn, và mọi lần dùng sau đều nhận `NoClassDefFoundError: Could not initialize class`. Vì vậy khi thấy dòng này trong log, đừng đi tìm jar bị thiếu; hãy kéo log lên tìm `ExceptionInInitializerError` **đầu tiên**, đó mới là nguyên nhân thật.
 
-**Bước 2: parent delegation — hỏi cha trước.** Khi cần một class, JVM nhờ một **classloader** (đối tượng biết cách tìm và đọc file class) nạp nó. Các classloader xếp thành tầng cha con, và quy tắc nạp nằm gọn trong method `ClassLoader.loadClass`. Method này làm đúng ba bước:
+**Bước 2: parent delegation — hỏi cha trước.** Khi cần một class, JVM nhờ một **classloader** (đối tượng biết cách tìm và đọc file class) nạp nó.
+
+**JVM có sẵn 3 classloader xếp thành tầng cha con, và bạn có thể tự viết thêm loader thứ tư.** Từ trên xuống:
+
+1. **Bootstrap** nạp các class lõi như `java.lang.*`, `java.util.*` (module `java.base`). Nó được viết bằng C++ bên trong JVM chứ không phải một object Java, nên với các class này, `getClassLoader()` trả về `null`.
+2. **Platform** (từ Java 9, thay cho Extension loader của Java 8) nạp các module của JDK nằm ngoài phần lõi, ví dụ `java.sql`. Cha của nó là Bootstrap.
+3. **Application** (còn gọi là System loader) nạp các class trên classpath của bạn. Cha của nó là Platform.
+4. Ngoài ra là **custom classloader** do ứng dụng hoặc framework tự tạo, thường nhận Application làm cha: loader riêng của từng webapp trong Tomcat, loader hot reload của DevTools, loader đọc fat jar của Spring Boot (mục 7.3).
+
+Output thật của `ClassLoaderHierarchyDemo` xác nhận chuỗi này:
+
+```
+String.class             -> null  (null = bootstrap, viết bằng C++)
+java.sql.Connection      -> jdk.internal.loader.ClassLoaders$PlatformClassLoader@764c12b6
+ClassLoaderHierarchyDemo -> jdk.internal.loader.ClassLoaders$AppClassLoader@18ff02e4
+Chuỗi parent: app (AppClassLoader) -> platform (PlatformClassLoader) -> bootstrap
+```
+
+Đọc output: `String` thuộc Bootstrap nên in `null`; `java.sql.Connection` thuộc Platform; class của chính demo nằm trên classpath nên thuộc Application. Dòng cuối là chuỗi cha con, đi từ dưới lên trên.
+
+> 💡 **Liên hệ .NET**: .NET Core không có chuỗi loader cha con như vậy. Thứ gần nhất là `AssemblyLoadContext`: context mặc định nạp ứng dụng, còn context tự tạo dùng để cô lập plugin hoặc unload, giống vai trò loader riêng của Tomcat. Và giống Java, cùng một assembly nạp vào hai context khác nhau cũng cho ra hai kiểu khác nhau (bước 3 bên dưới).
+
+**Quy tắc các loader phối hợp với nhau nằm gọn trong method `ClassLoader.loadClass`.** Method này làm đúng ba bước:
 
 1. **Đã nạp rồi thì trả luôn.** Loader kiểm tra chính nó đã từng nạp class này chưa. Nếu có thì dùng lại, không đọc file lần nữa.
 2. **Hỏi cha trước.** Nếu chưa nạp, loader không tự tìm mà chuyển câu hỏi lên loader cha. Cha lại làm y hệt, hỏi tiếp lên cha của nó, cho tới loader gốc nhất là **Bootstrap**. Bootstrap được viết bằng C++ chứ không phải một object Java, nên loader nào "không có cha" thì thực chất là đang hỏi Bootstrap. Nếu cha không tìm thấy, nó ném `ClassNotFoundException`, và loader con lặng lẽ nuốt exception đó vì đây là chuyện bình thường.
@@ -1294,21 +1462,6 @@ protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundE
 Chi tiết đáng để ý trong code là khối `catch` để trống ở bước (2): cha không tìm thấy là chuyện bình thường, nên exception bị nuốt và loader đi tiếp xuống bước (3).
 
 > 📎 **Để tra mã nguồn (không cần thuộc):** bước 1 = `findLoadedClass`; bước 2 = `parent.loadClass(...)`, hoặc `findBootstrapClassOrNull` khi `parent == null`; bước 3 = `findClass`; khóa theo tên class = `getClassLoadingLock`.
-
-JVM có sẵn ba loader xếp tầng như sau:
-
-- **Bootstrap** nạp các class lõi như `java.lang.*`, `java.util.*`. Với các class này, `getClassLoader()` trả về `null`, vì Bootstrap không phải object Java.
-- **Platform** (từ Java 9, thay cho Extension loader của Java 8) nạp các module của JDK nằm ngoài phần lõi, ví dụ `java.sql`.
-- **Application** nạp các class trên classpath của bạn.
-
-Output thật của `ClassLoaderHierarchyDemo` xác nhận chuỗi này:
-
-```
-String.class             -> null  (null = bootstrap, viết bằng C++)
-java.sql.Connection      -> jdk.internal.loader.ClassLoaders$PlatformClassLoader@764c12b6
-ClassLoaderHierarchyDemo -> jdk.internal.loader.ClassLoaders$AppClassLoader@18ff02e4
-Chuỗi parent: app (AppClassLoader) -> platform (PlatformClassLoader) -> bootstrap
-```
 
 ⚠️ Từ Java 9, các loader có sẵn override logic trên để hiểu được module. Nếu package của class thuộc một **named module** (module có tên, đã khai báo trong JDK hoặc qua `module-info`) mà JVM đã biết, loader đi thẳng tới loader sở hữu module đó. Còn class nằm trên classpath, là trường hợp của đa số ứng dụng Spring Boot, vẫn **hỏi parent trước** rồi mới tìm trong classpath. Ý tưởng delegation giữ nguyên.
 
@@ -1439,6 +1592,8 @@ HotSpot có hai compiler JIT:
 **Tiered compilation** (bật mặc định) kết hợp cả hai thành 5 tầng (level): level 0 là interpreter; level 1, 2, 3 là C1 với mức thu thập profile khác nhau; level 4 là C2. Một method nóng thường đi theo đường **0 → 3 → 4**: chạy bằng interpreter, rồi được C1 biên dịch kèm thu profile chi tiết, rồi được C2 biên dịch lại dựa trên profile đó. Ngưỡng tham khảo trên JDK hiện tại: khoảng **200** lần gọi thì lên C1 có profile, khoảng **5.000** lần gọi thì lên C2. Đây là giá trị nội bộ, đừng chỉnh.
 
 > 📎 **Để tra mã nguồn (không cần thuộc):** hai ngưỡng trên là cờ `Tier3InvocationThreshold=200` và `Tier4InvocationThreshold=5000`.
+
+> 💡 **Liên hệ .NET**: ý tưởng giống tiered compilation của .NET (Tier0 biên dịch nhanh, Tier1 tối ưu lại method nóng, và Dynamic PGO dùng profile thu được lúc chạy). Khác biệt: CoreCLR trên server không thông dịch IL, method được JIT (Tier0) hoặc dùng mã ReadyToRun biên dịch sẵn ngay ở lần gọi đầu; còn HotSpot bắt đầu bằng interpreter thật sự, rồi mới lên C1, C2. Hai bên cùng chung hệ quả: cần warm-up thì mới đạt hiệu năng đỉnh.
 
 Hiệu ứng của quá trình này thấy rõ trong output thật của `JitWarmupDemo`. Chương trình tính VWAP (giá trung bình theo khối lượng) của 100.000 giao dịch, lặp 200 vòng, và đo thời gian từng vòng:
 

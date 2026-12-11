@@ -433,14 +433,109 @@ Spring Security giải cả ba lỗi bằng một luồng chuẩn. Bạn chỉ c
 
 ### 2.2. Bên trong hoạt động thế nào — đi từng bước
 
-Luồng đăng nhập của Spring được chia cho bốn thành phần, mỗi cái giữ đúng một trách nhiệm. Bạn cần biết vai của từng cái trước khi theo dõi một lần đăng nhập.
+**Cần nhớ:** các cơ chế xác thực (form login, HTTP Basic, Bearer token, OAuth2 login, remember-me, endpoint login tự viết), `Authentication`, `AuthenticationManager` (bản chuẩn là `ProviderManager`), `AuthenticationProvider` (bản cho username/password là `DaoAuthenticationProvider`), `UserDetailsService`, `PasswordEncoder`/BCrypt.
 
-**Cần nhớ:** `Authentication`, `AuthenticationManager` (bản chuẩn là `ProviderManager`), `AuthenticationProvider` (bản cho username/password là `DaoAuthenticationProvider`), `UserDetailsService`, `PasswordEncoder`/BCrypt.
+#### Trước hết: Spring Security có những cách xác thực nào
+
+**Câu "Spring Security hỗ trợ những cách xác thực nào?" là câu mở rất hay gặp, và câu trả lời gọn là: có sáu cách hay dùng, khác nhau ở chỗ credential nằm ở đâu trong request.** Mỗi cách bật bằng một dòng trong DSL của `HttpSecurity`, và mỗi cách thêm vào chain một filter xác thực riêng (chính là nhóm "các filter xác thực" trong thứ tự filter ở mục 1.2). Điểm chung quan trọng nhất: dù credential đến từ đâu, filter đều đóng gói nó thành một `Authentication` chưa xác thực rồi gọi **cùng một cổng** `AuthenticationManager`, và kết quả cuối cùng luôn được đặt vào `SecurityContextHolder`. Vì vậy hiểu kỹ một luồng (username/password, phần dưới) là hiểu khung của mọi luồng còn lại.
+
+1. **Form login.** Người dùng gõ username/password vào một trang HTML, trình duyệt `POST /login` dạng form; đăng nhập thành công thì Spring lưu context vào **session**, các request sau chỉ cần cookie `JSESSIONID`. Hợp với web render phía server.
+
+   ```java
+   http.formLogin(Customizer.withDefaults());   // POST /login với field username, password
+   ```
+
+2. **HTTP Basic.** Client gửi username/password ở **mọi request**, trong header `Authorization: Basic <base64(user:pass)>`. Ví dụ `trader:trader123` thành `Authorization: Basic dHJhZGVyOnRyYWRlcjEyMw==`. Base64 chỉ là đổi cách viết, không mã hoá, nên Basic bắt buộc đi qua HTTPS. Hợp với công cụ nội bộ, actuator, script.
+
+   ```java
+   http.httpBasic(Customizer.withDefaults());
+   ```
+
+3. **Bearer token (resource server).** Client gửi một access token, thường là JWT, trong header `Authorization: Bearer <token>`. Server không thấy mật khẩu nào, chỉ kiểm token. Đây là cách module ví dụ dùng cho mọi API, và là nội dung của mục 1.2 và mục 6. Token có thể là JWT (kiểm cục bộ bằng chữ ký) hoặc token opaque (hỏi lại auth server, mục 7).
+
+   ```java
+   http.oauth2ResourceServer(rs -> rs.jwt(Customizer.withDefaults()));      // JWT
+   // http.oauth2ResourceServer(rs -> rs.opaqueToken(Customizer.withDefaults()));  // token opaque, gọi introspection
+   ```
+
+4. **OAuth2 / OIDC login ("Đăng nhập bằng Google/Keycloak").** Ứng dụng không tự nhận mật khẩu mà chuyển người dùng sang authorization server, nhận về code rồi đổi lấy token (Authorization Code flow, mục 8). Sau đó ứng dụng giữ phiên bằng session như form login.
+
+   ```java
+   http.oauth2Login(Customizer.withDefaults());   // cần khai báo client registration trong application.yml
+   ```
+
+5. **Remember-me.** Một cookie sống dài (ví dụ 2 tuần) giúp người dùng được tự đăng nhập lại khi session đã hết. Nó luôn đi **kèm** form login chứ không đứng một mình, và được coi là đăng nhập "yếu" (xem câu hỏi nhanh số 6).
+
+   ```java
+   http.rememberMe(r -> r.key("mot-khoa-bi-mat-on-dinh").tokenValiditySeconds(14 * 24 * 3600));
+   ```
+
+6. **Endpoint login tự viết (JSON) rồi phát token.** Đây là cách module ví dụ làm: một controller `POST /auth/login` nhận JSON, tự gọi `AuthenticationManager`, và nếu thành công thì phát JWT. Từ đó trở đi client dùng cách 3. Cách này không có dòng DSL riêng; nó chỉ cần bean `AuthenticationManager`.
+
+   ```java
+   Authentication auth = authenticationManager.authenticate(
+           UsernamePasswordAuthenticationToken.unauthenticated(req.username(), req.password()));
+   String jwt = tokenService.issue(auth);           // phát access token (mã phát token ở mục 6.2)
+   ```
+
+**Ngoài sáu cách trên, còn vài cách ít gặp hơn mà nên biết tên:** xác thực bằng chứng chỉ client X.509 (mTLS), SAML2 cho SSO doanh nghiệp đời cũ, LDAP (thực chất là một provider khác thay cho DB, vẫn dùng form login hoặc Basic ở phía trước), và từ Spring Security 6.4 có thêm đăng nhập bằng mã dùng một lần (one-time token, gửi qua email) và passkey (WebAuthn).
+
+Một ứng dụng có thể bật **nhiều cách cùng lúc** trong cùng một chain (ví dụ vừa form login vừa Basic), hoặc tách ra nhiều chain (API dùng Bearer, trang admin dùng form login, như sự cố 3 ở mục 1.4). Thứ tự các filter xác thực trong chain là cố định, nên request mang loại credential nào thì filter tương ứng xử lý, các filter còn lại thấy không có credential của mình thì cho qua.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** filter tương ứng: form login = `UsernamePasswordAuthenticationFilter`, Basic = `BasicAuthenticationFilter`, Bearer = `BearerTokenAuthenticationFilter`, OAuth2 login = `OAuth2LoginAuthenticationFilter` (cùng `OAuth2AuthorizationRequestRedirectFilter`), remember-me = `RememberMeAuthenticationFilter`; DSL ít gặp: `x509()`, `saml2Login()`, `oneTimeTokenLogin()`, `webAuthn()`.
+
+> 💡 Liên hệ .NET: sáu cách này tương ứng các authentication scheme trong ASP.NET Core: `AddCookie` (form login + session), `AddJwtBearer` (Bearer), `AddOpenIdConnect` (OAuth2/OIDC login). Khác biệt: ASP.NET Core chọn scheme theo tên (`DefaultScheme`, `[Authorize(AuthenticationSchemes = ...)]`), còn Spring xếp các filter xác thực theo thứ tự cố định và để mỗi filter tự nhận loại credential của mình.
+
+#### Luồng username/password: bốn thành phần
+
+Luồng đăng nhập của Spring được chia cho bốn thành phần, mỗi cái giữ đúng một trách nhiệm. Bạn cần biết vai của từng cái trước khi theo dõi một lần đăng nhập.
 
 - **`Authentication`** là đối tượng đi xuyên suốt luồng, và nó đóng hai vai. Lúc **vào**, nó chứa thông tin người dùng gửi lên: principal là username, credentials là mật khẩu thô, cờ `authenticated = false`. Lúc **ra**, nó chứa kết quả: principal là đối tượng `UserDetails` đầy đủ, kèm danh sách quyền (authorities), cờ `authenticated = true`, và mật khẩu thô đã bị xoá.
 - **`AuthenticationManager`** là "cổng" duy nhất mà filter hay controller gọi vào. Nó là interface có đúng một method `authenticate(Authentication)`.
 - **`ProviderManager`** là implementation chuẩn của cổng đó. Nó **không tự xác thực**. Nó giữ một danh sách `AuthenticationProvider` và hỏi từng provider "bạn có xử lý loại token này không?" qua method `supports()`, rồi giao việc cho provider trả lời có.
 - **`DaoAuthenticationProvider`** là provider dành cho username/password. Nó dùng **`UserDetailsService`** để tải user theo username, và **`PasswordEncoder`** để so mật khẩu người dùng gõ với hash đã lưu.
+
+**Trong thực tế, bạn chỉ phải viết đúng hai bean: một `UserDetailsService` và một `PasswordEncoder`; `ProviderManager` và `DaoAuthenticationProvider` được Spring Boot tự lắp từ hai bean đó.** `UserDetailsService` là interface có đúng một method `loadUserByUsername(String)`, trả về một `UserDetails` gồm ba thứ provider cần: hash mật khẩu, danh sách quyền, và các cờ trạng thái tài khoản (khoá, vô hiệu, hết hạn). Module ví dụ dùng bản in-memory cho gọn:
+
+```java
+@Bean
+PasswordEncoder passwordEncoder() {
+    return new BCryptPasswordEncoder();                       // cost mặc định 10
+}
+
+@Bean
+UserDetailsService users(PasswordEncoder encoder) {
+    return new InMemoryUserDetailsManager(
+        User.withUsername("trader").password(encoder.encode("trader123")).roles("TRADER").build(),
+        User.withUsername("admin").password(encoder.encode("admin123")).roles("ADMIN", "TRADER").build());
+}
+```
+
+Ứng dụng thật thì đọc từ DB. Đoạn dưới là dạng thường gặp nhất khi phỏng vấn yêu cầu "viết `UserDetailsService` dùng JPA":
+
+```java
+@Service
+class DbUserDetailsService implements UserDetailsService {
+    private final UserRepository repo;
+    DbUserDetailsService(UserRepository repo) { this.repo = repo; }
+
+    @Override
+    public UserDetails loadUserByUsername(String username) {
+        AppUser u = repo.findWithRolesByUsername(username)          // một query JOIN FETCH role (tránh N+1, xem sự cố 3)
+                .orElseThrow(() -> new UsernameNotFoundException(username));   // Spring sẽ đổi thành "Bad credentials"
+        return User.withUsername(u.getUsername())
+                .password(u.getPasswordHash())                      // hash BCrypt đã lưu, KHÔNG phải mật khẩu thô
+                .authorities(u.getRoles().stream().map(r -> "ROLE_" + r).toArray(String[]::new))
+                .accountLocked(u.isLocked())
+                .disabled(!u.isActive())
+                .build();
+    }
+}
+```
+
+Đọc đoạn code theo ba điểm. Thứ nhất, khi không tìm thấy user, cứ ném `UsernameNotFoundException` một cách tự nhiên: bạn không cần lo việc giấu nó, vì provider sẽ đổi nó thành lỗi chung (phân tích ngay bên dưới). Thứ hai, method trả về **hash**, không bao giờ so mật khẩu ở đây; việc so là của `PasswordEncoder` bên trong provider. Thứ ba, các cờ `accountLocked`, `disabled` chính là thứ provider kiểm ở bước 5 của bảng bên dưới. Nếu bạn quen ASP.NET Core Identity, `UserDetailsService` đóng vai `IUserStore.FindByNameAsync`, còn `PasswordEncoder` đóng vai `IPasswordHasher`.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** Boot lắp provider từ hai bean này trong `InitializeUserDetailsBeanManagerConfigurer`; `User.withUsername(...)` trả về `User.UserBuilder`; bản in-memory là `InMemoryUserDetailsManager`, bản JDBC có sẵn là `JdbcUserDetailsManager`.
 
 Giờ hãy theo một lần đăng nhập **sai mật khẩu** của `trader`. Trong module ví dụ, `AuthController` khởi động luồng bằng cách gọi `authenticationManager.authenticate(UsernamePasswordAuthenticationToken.unauthenticated(u, p))`:
 
@@ -583,6 +678,49 @@ Vì sao chậm lại tốt? Hãy nhìn từ phía kẻ tấn công đã lấy đ
 
 > ⚠️ BCrypt chỉ dùng **72 byte đầu** của mật khẩu, phần sau bị bỏ qua. Spring Security 6.5 chủ động từ chối trường hợp này: encode mật khẩu dài hơn sẽ ném `IllegalArgumentException("password cannot be more than 72 bytes")`. Nếu ứng dụng cho phép passphrase dài, hãy giới hạn độ dài ở tầng validate hoặc chuyển sang Argon2.
 
+#### Các PasswordEncoder có sẵn và cách đổi thuật toán
+
+**BCrypt không phải lựa chọn duy nhất: Spring có sẵn bốn encoder nên dùng, một encoder chỉ dùng cho demo, và một encoder "bọc" để đổi thuật toán dần dần.** Interviewer hay hỏi "Spring có những PasswordEncoder nào, chọn cái nào?", nên hãy nhớ danh sách này. Cả bốn encoder nên dùng đều có chung hai tính chất đã phân tích ở trên với BCrypt: salt ngẫu nhiên nằm trong chính chuỗi hash, và chậm có chủ đích với độ chậm chỉnh được.
+
+1. **`BCryptPasswordEncoder`**: lựa chọn mặc định phổ biến nhất, chỉnh độ chậm bằng cost (phần trên).
+
+   ```java
+   new BCryptPasswordEncoder(12);                         // cost 12
+   ```
+
+2. **`Argon2PasswordEncoder`**: OWASP xếp hạng đầu, vì tốn cả CPU lẫn **bộ nhớ** nên GPU khó chạy song song. Cần thêm thư viện Bouncy Castle.
+
+   ```java
+   Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8();  // Argon2id với tham số khuyến nghị
+   ```
+
+3. **`SCryptPasswordEncoder`**: cũng tốn bộ nhớ như Argon2, ra đời trước, ít được chọn hơn.
+
+   ```java
+   SCryptPasswordEncoder.defaultsForSpringSecurity_v5_8();
+   ```
+
+4. **`Pbkdf2PasswordEncoder`**: chỉ tốn CPU (lặp HMAC rất nhiều lần), chọn khi tổ chức buộc phải theo chuẩn FIPS.
+
+   ```java
+   Pbkdf2PasswordEncoder.defaultsForSpringSecurity_v5_8();
+   ```
+
+5. **`NoOpPasswordEncoder`**: lưu mật khẩu **thô**, không băm gì cả. Nó đã bị đánh dấu deprecated chính là để cảnh báo, chỉ dùng trong test hoặc demo, tuyệt đối không dùng ở production.
+
+6. **`DelegatingPasswordEncoder`**: không tự băm, mà đọc tiền tố trong ngoặc nhọn ở đầu hash để chọn một trong các encoder trên. Đây là encoder mà Spring Boot dùng khi bạn không khai báo bean `PasswordEncoder` nào.
+
+   ```java
+   PasswordEncoder encoder = PasswordEncoderFactories.createDelegatingPasswordEncoder();
+   encoder.encode("trader123");      // "{bcrypt}$2a$10$..."  (mã hoá mới luôn dùng bcrypt)
+   encoder.matches("trader123", "{argon2}$argon2id$v=19$...");   // đọc tiền tố {argon2} rồi giao cho Argon2
+   encoder.matches("trader123", "$2a$10$...");                  // không có tiền tố -> IllegalArgumentException (sự cố 2 ở 2.4)
+   ```
+
+**Vì sao cần encoder "bọc" thứ sáu?** Vì DB thật thường chứa hash của nhiều thế hệ: user đăng ký năm 2018 có hash kiểu cũ, user mới có hash BCrypt. Nhờ tiền tố `{id}`, một encoder duy nhất so được cả hai loại, còn mọi mật khẩu **mới** đều được băm bằng thuật toán mặc định (`bcrypt`). Kết hợp với cơ chế nâng cấp hash khi đăng nhập thành công (phần trade-off ngay dưới), bạn chuyển dần toàn bộ DB sang thuật toán mới mà không bắt ai đổi mật khẩu.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** danh sách id có sẵn nằm trong `PasswordEncoderFactories#createDelegatingPasswordEncoder` (`bcrypt`, `argon2`, `scrypt`, `pbkdf2`, `noop`, cùng vài id cũ như `MD5`, `SHA-256`, `sha256`, `ldap` chỉ để đọc dữ liệu cũ); id mặc định khi encode là `bcrypt`.
+
 ### 2.3. Vì sao thiết kế như vậy — trade-off
 
 **Vì sao `AuthenticationManager` chỉ có một method, còn `ProviderManager` duyệt danh sách provider?** Để một ứng dụng hỗ trợ được nhiều cách đăng nhập (username/password từ DB, LDAP, JWT, API key) mà filter chỉ cần gọi một cổng chung. Mỗi provider tự khai báo loại token mình xử lý qua `supports()`. Cái giá: khi có nhiều provider cùng nhận một loại token, thứ tự đăng ký quyết định kết quả. Và lỗi "No AuthenticationProvider found for ..." (`ProviderNotFoundException`, nghĩa là không provider nào nhận loại token bạn gửi) thường làm người mới bối rối.
@@ -605,6 +743,7 @@ Vì sao chậm lại tốt? Hãy nhìn từ phía kẻ tấn công đã lấy đ
 **Sự cố 2: `There is no PasswordEncoder mapped for the id "null"`.**
 - *Triệu chứng:* đăng nhập luôn lỗi 500 sau khi nâng cấp từ Spring Security 4 lên 5+, hoặc khi ai đó chèn user thủ công vào DB.
 - *Nguyên nhân:* ứng dụng đang dùng `DelegatingPasswordEncoder` (Boot dùng mặc định khi bạn không khai báo bean encoder), mà hash trong DB không có tiền tố `{bcrypt}`, nên encoder không biết dùng thuật toán nào.
+- *Lưu ý về câu chữ của lỗi:* dòng tiêu đề ở trên là thông điệp của Spring Security 5. Ở bản 6.5.11, cùng tình huống đó (hash không có tiền tố) ném `IllegalArgumentException` với thông điệp "Given that there is no default password encoder configured, each password must have a password encoding prefix. Please either prefix this password with '{noop}' or ...". Còn nếu hash có tiền tố nhưng là id lạ (ví dụ `{foo}`), thông điệp là "There is no password encoder mapped for the id 'foo'". Nguyên nhân và cách sửa vẫn như dưới đây.
 - *Sửa:* thêm tiền tố cho dữ liệu cũ (`UPDATE users SET password = CONCAT('{bcrypt}', password)`), hoặc khai báo rõ `@Bean PasswordEncoder` là `BCryptPasswordEncoder` nếu toàn bộ dữ liệu đều là BCrypt.
 
 **Sự cố 3: `UserDetailsService` gọi DB chậm làm login chậm gấp đôi.**
@@ -679,11 +818,42 @@ public void sendConfirmation(long orderId) {
 
 ### 3.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** `SecurityContextHolder` (thực chất là ThreadLocal), `@Async` làm mất context, `MODE_INHERITABLETHREADLOCAL` (đừng dùng với pool), `DelegatingSecurityContextAsyncTaskExecutor`, `ReactiveSecurityContextHolder` cho WebFlux.
+**Cần nhớ:** `SecurityContextHolder` (thực chất là ThreadLocal), `@Async` làm mất context, ba mode lưu (`MODE_THREADLOCAL` mặc định; `MODE_INHERITABLETHREADLOCAL` đừng dùng với pool; `MODE_GLOBAL` chỉ cho desktop), `DelegatingSecurityContextAsyncTaskExecutor`, `ReactiveSecurityContextHolder` cho WebFlux.
 
 **`SecurityContextHolder` thực chất là một ThreadLocal.** Bản thân nó chỉ là một lớp tĩnh, chuyển mọi lời gọi cho một "strategy" (chiến lược lưu trữ). Strategy mặc định bên trong chỉ có đúng một ThreadLocal chứa context. **ThreadLocal** là một biến mà mỗi thread có một bản riêng: thread A đặt giá trị vào thì chỉ thread A đọc ra được.
 
 > 📎 **Để tra mã nguồn (không cần thuộc):** interface strategy là `SecurityContextHolderStrategy`, bản mặc định `ThreadLocalSecurityContextHolderStrategy` giữ một `ThreadLocal<Supplier<SecurityContext>>` (bọc `Supplier` để nạp trì hoãn).
+
+**`SecurityContextHolder` có ba chế độ lưu (strategy), và câu hỏi "có mấy mode, khác nhau thế nào?" là câu hỏi kinh điển.** Chế độ được chọn một lần cho cả JVM, bằng system property `spring.security.strategy` hoặc bằng lời gọi `SecurityContextHolder.setStrategyName(...)` lúc khởi động:
+
+1. **`MODE_THREADLOCAL`** (mặc định): mỗi thread một context riêng, như đã mô tả ở trên. Đúng cho mô hình "một request một thread" của Servlet.
+2. **`MODE_INHERITABLETHREADLOCAL`**: như trên, nhưng thread con **được tạo ra** từ một thread có context thì sao chép context đó. Nghe như lời giải cho `@Async`, nhưng sai với thread pool, phần dưới sẽ chứng minh bằng một chương trình chạy thật.
+3. **`MODE_GLOBAL`**: **cả JVM dùng chung một context duy nhất**. Chỉ hợp với ứng dụng desktop một người dùng (ví dụ app Swing). Dùng trong server thì mọi request thấy cùng một user, tức là lỗi bảo mật nghiêm trọng; Javadoc của Spring ghi rõ mode này "chắc chắn không phù hợp cho server".
+
+```java
+// cách đặt mode (chỉ để biết; trong server hãy giữ mặc định)
+SecurityContextHolder.setStrategyName(SecurityContextHolder.MODE_INHERITABLETHREADLOCAL);
+// hoặc: java -Dspring.security.strategy=MODE_INHERITABLETHREADLOCAL -jar app.jar
+```
+
+**Trong code ứng dụng, có bốn cách lấy user hiện tại, và cả bốn đều đọc cùng một context ở trên.** Khác nhau chỉ ở chỗ cách nào dễ test và dễ đọc hơn:
+
+```java
+// 1. Gọi thẳng holder: dùng được ở MỌI tầng (service, repository, AOP), nhưng phụ thuộc biến tĩnh, khó test
+String name = SecurityContextHolder.getContext().getAuthentication().getName();
+
+// 2. Tham số Authentication trong controller: Spring MVC tự truyền vào
+@GetMapping("/api/me") Map<String, Object> me(Authentication auth) { ... auth.getName(), auth.getAuthorities() ... }
+
+// 3. Tham số Principal (chuẩn Java): chỉ có getName()
+@GetMapping("/api/hello") String hello(Principal principal) { return "Xin chào " + principal.getName(); }
+
+// 4. @AuthenticationPrincipal: lấy thẳng "principal" bên trong Authentication, đúng kiểu
+@GetMapping("/api/me2") String me2(@AuthenticationPrincipal Jwt jwt) { return jwt.getClaimAsString("sub"); }   // resource server
+// với form login thì principal là UserDetails:  me3(@AuthenticationPrincipal UserDetails user)
+```
+
+Quy tắc chọn đơn giản: trong controller dùng cách 2 hoặc 4 (tham số tường minh, test chỉ cần truyền giá trị giả), còn ở tầng service mà không muốn truyền tham số xuống thì dùng cách 1. Bên ASP.NET Core, cách 2 và 4 tương ứng `HttpContext.User` / `ClaimsPrincipal` được truyền vào controller, còn cách 1 tương ứng `IHttpContextAccessor`.
 
 Điều này giải thích một điều thoạt nghe vô lý: `SecurityContextHolder` là biến tĩnh, "toàn cục", vậy mà mỗi request lại thấy một user khác nhau. Lý do là mô hình Servlet truyền thống cho **mỗi request chiếm một thread từ đầu tới cuối**, và mỗi thread có bản context riêng.
 
@@ -1025,6 +1195,35 @@ void rethrowSecurity(RuntimeException e) { throw e; }   // để ExceptionTransl
 
 Module ví dụ chỉ khai báo handler cho một loại cụ thể, `@ExceptionHandler(NoSuchElementException.class)`, nên không rơi vào bẫy này. Bằng chứng là test `lenhKhongTonTai_404_khongBiNuotThanh500` và `idor_traderKhacXemLenh_bi403` cùng xanh.
 
+#### Tuỳ chỉnh body JSON cho 401 và 403
+
+**Mặc định, 401 và 403 của resource server có body rỗng, chỉ có header `WWW-Authenticate`; muốn trả JSON thống nhất (kiểu `ProblemDetail`), bạn viết hai thành phần đã gặp trong cây quyết định: một entry point cho 401 và một access denied handler cho 403.** Cả hai đều là interface có đúng một method, nhận request, response và exception, nên viết bằng lambda được:
+
+```java
+AuthenticationEntryPoint jsonEntryPoint = (request, response, ex) -> {
+    response.setStatus(401);
+    response.setHeader("WWW-Authenticate", "Bearer");                  // giữ header theo chuẩn RFC 6750
+    response.setContentType("application/problem+json");
+    response.getWriter().write("{\"status\":401,\"title\":\"Chưa xác thực\"}");
+};
+AccessDeniedHandler jsonDeniedHandler = (request, response, ex) -> {
+    response.setStatus(403);
+    response.setContentType("application/problem+json");
+    response.getWriter().write("{\"status\":403,\"title\":\"Không đủ quyền\"}");
+};
+
+http
+    .exceptionHandling(e -> e                                // đường chính: ExceptionTranslationFilter
+        .authenticationEntryPoint(jsonEntryPoint)
+        .accessDeniedHandler(jsonDeniedHandler))
+    .oauth2ResourceServer(rs -> rs                           // đường tắt: token sai/hết hạn ở BearerTokenAuthenticationFilter
+        .authenticationEntryPoint(jsonEntryPoint)
+        .accessDeniedHandler(jsonDeniedHandler)
+        .jwt(Customizer.withDefaults()));
+```
+
+Điểm đáng chú ý là **phải gắn ở hai chỗ**. Chỗ thứ nhất (`exceptionHandling`) phục vụ đường chính qua `ExceptionTranslationFilter`. Chỗ thứ hai (`oauth2ResourceServer`) phục vụ đường tắt số 1 ở trên: khi token sai hoặc hết hạn, filter Bearer tự gọi entry point **của resource server**, không đọc cấu hình chung. Chỉ gắn một chỗ thì token hết hạn vẫn trả body rỗng. Lưu ý thêm: hai handler này chỉ phục vụ các lỗi đi qua filter; lỗi 403 do `@PreAuthorize` ném ra mà bị `@ControllerAdvice` bắt trước (cái bẫy ở trên) thì không bao giờ tới đây.
+
 ### 4.3. Vì sao thiết kế như vậy — trade-off
 
 **Vì sao tách `AuthenticationEntryPoint` và `AccessDeniedHandler` thành hai interface?** Vì cách "yêu cầu xác thực" phụ thuộc vào cơ chế đăng nhập: web app thì redirect sang `/login`, API dùng Basic thì trả `WWW-Authenticate: Basic realm=...`, resource server thì trả `WWW-Authenticate: Bearer`. Còn "từ chối" thì lúc nào cũng là 403, chỉ khác nội dung. Tách riêng cho phép một ứng dụng nhiều chain dùng entry point khác nhau cho từng chain.
@@ -1101,7 +1300,45 @@ Hệ thống có ba loại người dùng: `VIEWER` (xem lệnh của mình), `T
 
 ### 5.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** `GrantedAuthority` và tiền tố `ROLE_` (`hasRole` vs `hasAuthority`), quy tắc URL "khớp đầu tiên thắng", `@PreAuthorize`/`@EnableMethodSecurity` chạy bằng proxy nên dính self-invocation, `@PostAuthorize` và IDOR.
+**Cần nhớ:** ba lớp phân quyền (URL, method, dữ liệu), `GrantedAuthority` và tiền tố `ROLE_` (`hasRole` vs `hasAuthority`), quy tắc URL "khớp đầu tiên thắng", `@PreAuthorize`/`@EnableMethodSecurity` chạy bằng proxy nên dính self-invocation, `@PostAuthorize` và IDOR.
+
+**Trước khi đi vào từng lỗi, hãy nắm khung: Spring cho bạn phân quyền ở ba lớp, mỗi lớp trả lời một câu hỏi khác nhau.** Ba lỗi ở 5.1 ứng đúng với ba lớp này, và câu trả lời mẫu ở cuối mục cũng đi theo đúng khung này:
+
+1. **Lớp URL** (trong `authorizeHttpRequests`), trả lời "request tới đường dẫn này, với HTTP method này, có được đi tiếp không?". Chạy ở `AuthorizationFilter`, trước khi request tới controller.
+
+   ```java
+   .requestMatchers("/api/admin/**").hasRole("ADMIN")
+   ```
+
+2. **Lớp method** (annotation như `@PreAuthorize` trên service hoặc controller), trả lời "người này có được gọi method này với các tham số này không?". Chạy bằng AOP proxy, nên bảo vệ cả lời gọi không đến từ HTTP (Kafka listener, job).
+
+   ```java
+   @PreAuthorize("hasAuthority('SCOPE_orders.write')")
+   public Order place(PlaceOrderRequest req) { ... }
+   ```
+
+3. **Lớp dữ liệu** (kiểm quyền sở hữu), trả lời "bản ghi cụ thể này có thuộc về người gọi không?". Không lớp nào ở trên trả lời được câu này, vì nó phụ thuộc vào dữ liệu trong DB.
+
+   ```java
+   @PostAuthorize("returnObject.owner == authentication.name")    // hoặc: WHERE owner = :currentUser trong query
+   public Order findById(long id) { ... }
+   ```
+
+**Ở lớp URL, mỗi quy tắc kết thúc bằng một trong mười một điều kiện có sẵn.** Đây là danh sách đầy đủ trong DSL của Spring Security 6.5, nên biết hết tên để đọc cấu hình người khác viết:
+
+| Điều kiện | Nghĩa |
+|---|---|
+| `permitAll()` | Ai cũng qua, kể cả anonymous |
+| `denyAll()` | Không ai qua |
+| `authenticated()` | Đã đăng nhập bằng bất kỳ cách nào (kể cả remember-me), không phải anonymous |
+| `fullyAuthenticated()` | Đã đăng nhập đầy đủ, **không** tính remember-me |
+| `rememberMe()` | Đăng nhập bằng cookie remember-me |
+| `anonymous()` | **Chỉ** anonymous (ví dụ trang đăng ký: người đã đăng nhập không cần vào) |
+| `hasRole("X")`, `hasAnyRole("X","Y")` | Có authority `ROLE_X` (tự thêm tiền tố, xem ngay dưới) |
+| `hasAuthority("X")`, `hasAnyAuthority("X","Y")` | Có đúng chuỗi authority `X` |
+| `access(authorizationManager)` | Điều kiện tự viết, ví dụ kiểm IP hay giờ giao dịch |
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** các điều kiện là method của `AuthorizeHttpRequestsConfigurer.AuthorizedUrl`; `access(...)` nhận một `AuthorizationManager<RequestAuthorizationContext>`.
 
 #### Role chỉ là authority có tiền tố
 
@@ -1176,6 +1413,58 @@ Lỗi số 2 đến từ cách Spring duyệt các quy tắc URL. Hãy nhìn c�
 > 📎 **Để tra mã nguồn (không cần thuộc):** thành phần duyệt quy tắc URL là `RequestMatcherDelegatingAuthorizationManager` (tên này xuất hiện trong log TRACE "Checking authorization ...").
 
 #### Method security: proxy → interceptor → target
+
+**Có sáu annotation method security, chia làm ba nhóm theo cách bật.** Tất cả đều cần `@EnableMethodSecurity` trên một class cấu hình; nhóm đầu bật sẵn, hai nhóm sau phải bật thêm cờ:
+
+```java
+@Configuration
+@EnableMethodSecurity(securedEnabled = true, jsr250Enabled = true)   // mặc định chỉ bật nhóm 1
+class MethodSecurityConfig { }
+```
+
+1. **`@PreAuthorize`** (nhóm 1, bật sẵn): kiểm biểu thức SpEL **trước** khi method chạy. Dùng nhiều nhất.
+
+   ```java
+   @PreAuthorize("hasRole('ADMIN') or #userId == authentication.name")   // đọc được tham số #userId
+   public void resetPassword(String userId) { ... }
+   ```
+
+2. **`@PostAuthorize`** (nhóm 1): kiểm **sau** khi method trả về, đọc được giá trị trả về qua `returnObject`. Dùng cho IDOR khi đọc một bản ghi (phần IDOR bên dưới).
+
+   ```java
+   @PostAuthorize("returnObject.owner == authentication.name")
+   public Order findById(long id) { ... }
+   ```
+
+3. **`@PreFilter`** (nhóm 1): lọc bớt phần tử của một **tham số kiểu collection** trước khi method chạy; `filterObject` là từng phần tử.
+
+   ```java
+   @PreFilter("filterObject.owner == authentication.name")    // chỉ giữ lệnh của chính người gọi
+   public void cancelOrders(List<Order> orders) { ... }
+   ```
+
+4. **`@PostFilter`** (nhóm 1): lọc bớt phần tử của **collection trả về**. Tiện nhưng lọc trong bộ nhớ, nên tốn kém với danh sách lớn (xem 5.3).
+
+   ```java
+   @PostFilter("filterObject.owner == authentication.name")
+   public List<Order> listAll() { ... }
+   ```
+
+5. **`@Secured`** (nhóm 2, cần `securedEnabled = true`): annotation đời cũ của Spring, chỉ liệt kê được danh sách authority, không có SpEL.
+
+   ```java
+   @Secured("ROLE_ADMIN")
+   public void cancelAll() { ... }
+   ```
+
+6. **`@RolesAllowed`** (nhóm 3, cần `jsr250Enabled = true`): annotation chuẩn Jakarta (JSR-250), tương tự `@Secured`; dùng khi muốn code không phụ thuộc annotation của Spring.
+
+   ```java
+   @RolesAllowed("ADMIN")                                     // tự thêm tiền tố ROLE_
+   public void cancelAll() { ... }
+   ```
+
+Dự án mới nên dùng nhóm 1 cho nhất quán, vì chỉ nhóm này đọc được tham số, giá trị trả về và gọi được bean. Bên ASP.NET Core, `@PreAuthorize` gần nhất với `[Authorize(Policy = "...")]`, còn kiểm theo dữ liệu (lớp 3) tương ứng resource-based authorization qua `IAuthorizationService.AuthorizeAsync(user, order, "...")`. Phần còn lại của mục này phân tích cơ chế chạy chung cho cả sáu annotation.
 
 Lớp phân quyền thứ hai nằm ở method, bằng các annotation như `@PreAuthorize`. Để hiểu cả sức mạnh lẫn điểm yếu của nó, bạn cần biết nó chạy thế nào. Khi bạn bật `@EnableMethodSecurity`, Spring đăng ký các **advisor AOP** (thành phần chèn logic vào trước hoặc sau method). Kết quả là bean `OrderService` mà bạn inject thực chất không phải object `OrderService` gốc, mà là một **proxy CGLIB**: một lớp con được sinh ra lúc chạy, đứng chắn trước object thật. Test in ra đúng tên lớp: `com.tutorial.security.order.OrderService$$SpringCGLIB$$0 (isAopProxy=true)`.
 
@@ -1341,7 +1630,55 @@ Hệ thống có 6 microservice (orders, accounts, market-data, notification...)
 
 ### 6.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** `header.payload.signature` (chỉ ký, không mã hoá), các claim `iss`/`exp`/`aud` (`aud` không được kiểm mặc định), HS256 (đối xứng) vs RS256/ES256 + JWKS + `kid`, hai tấn công `alg: none` và algorithm confusion.
+**Cần nhớ:** `header.payload.signature` (chỉ ký, không mã hoá), ba loại claim (registered, public, private), `JwtEncoder` để phát token, các claim `iss`/`exp`/`aud` (`aud` không được kiểm mặc định), HS256 (đối xứng) vs RS256/ES256 + JWKS + `kid`, hai tấn công `alg: none` và algorithm confusion.
+
+#### JWT gồm ba phần, payload chứa ba loại claim
+
+**Một JWT là ba chuỗi base64url nối bằng dấu chấm: `header.payload.signature`; mỗi phần trả lời một câu hỏi riêng.** Đây là câu mở gần như chắc chắn gặp, nên hãy nói được cả ba phần kèm ví dụ:
+
+1. **Header** trả lời "token này được ký bằng thuật toán nào, bằng khoá nào?". Các trường hay gặp: `alg` (thuật toán ký, ví dụ `HS256`, `RS256`), `typ` (thường là `JWT`), và `kid` (mã của khoá đã ký, dùng khi có nhiều khoá, phần JWKS bên dưới).
+
+   ```json
+   {"alg":"RS256","typ":"JWT","kid":"k1"}
+   ```
+
+2. **Payload** trả lời "token này nói gì về ai?". Nó chứa các **claim**, tức các cặp tên–giá trị.
+
+   ```json
+   {"iss":"http://localhost:8081","sub":"trader","exp":1765363500,"roles":["TRADER"],"scope":"orders.read"}
+   ```
+
+3. **Signature** trả lời "header và payload có bị sửa không, có đúng do bên giữ khoá viết ra không?". Nó là kết quả ký trên chuỗi `base64url(header) + "." + base64url(payload)`, rồi lại mã hoá base64url.
+
+   ```
+   HMACSHA256(base64url(header) + "." + base64url(payload), secret)   // với HS256
+   ```
+
+**Claim trong payload chia làm ba loại**, và phân biệt được ba loại này cho thấy bạn đã đọc chuẩn (RFC 7519):
+
+- **Registered claims**: bảy claim được chuẩn đặt tên sẵn, đều viết tắt ba chữ cái: `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`. Ý nghĩa và việc Spring kiểm cái nào nằm ở bảng "Các claim và việc verify" bên dưới.
+- **Public claims**: tên đã được đăng ký công khai để nhiều hệ thống dùng chung nghĩa, ví dụ `email`, `name`, `preferred_username` của OIDC.
+- **Private claims**: tên do hai bên tự thoả thuận, ví dụ `roles` và `scope` trong module ví dụ, hay `realm_access` của Keycloak. Spring không hiểu sẵn các claim này, nên bạn phải tự cấu hình converter để đổi chúng thành quyền (mục 5.2).
+
+**Trong Spring, phát hành một JWT chỉ cần một bean `JwtEncoder`.** Module ví dụ phát token ngay sau khi đăng nhập thành công (cách 6 ở mục 2.2). Đoạn dưới rút gọn từ `TokenService`:
+
+```java
+JwtClaimsSet claims = JwtClaimsSet.builder()
+        .issuer("http://localhost:8081")                // iss
+        .subject(auth.getName())                        // sub = username
+        .issuedAt(now)                                  // iat
+        .expiresAt(now.plus(Duration.ofMinutes(15)))    // exp: access token ngắn hạn
+        .id(UUID.randomUUID().toString())               // jti: để blacklist nếu cần
+        .claim("roles", List.of("TRADER"))              // private claim
+        .claim("scope", "orders.read orders.write")
+        .build();
+JwsHeader header = JwsHeader.with(MacAlgorithm.HS256).build();   // PHẢI ghi rõ: mặc định của encoder là RS256
+String token = jwtEncoder.encode(JwtEncoderParameters.from(header, claims)).getTokenValue();
+```
+
+Đi qua đoạn code: builder dựng payload, mỗi method ứng với một registered claim, còn `claim(...)` thêm private claim. `JwsHeader` dựng header; dòng này bắt buộc với HS256 vì encoder mặc định giả định RS256 và sẽ không tìm thấy khoá RSA. Bean `JwtEncoder` ở module ví dụ được tạo từ cùng secret với `JwtDecoder`, nên token phát ra được chính ứng dụng kiểm lại ở mọi request. Phần dưới dựng lại đúng token như vậy bằng tay để thấy từng byte.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** encoder mặc định là `NimbusJwtEncoder` (tạo từ `ImmutableSecret` cho HS256, hoặc từ một `JWKSource` chứa khoá RSA cho RS256); cấu hình ở `JwtConfig`, phát token ở `TokenService.issue`.
 
 #### Dựng một token HS256 bằng tay (giá trị thật)
 
@@ -1528,7 +1865,7 @@ Ngược lại, nếu rút access token xuống 5 phút, người dùng phải �
 
 ### 7.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** session (stateful) vs JWT (stateless), access token ngắn + refresh token opaque lưu dạng hash, rotation kèm phát hiện dùng lại (thu hồi cả "họ" token), blacklist `jti` hoặc token version khi cần thu hồi tức thì, BFF cho SPA.
+**Cần nhớ:** session (stateful) vs JWT (stateless), bốn giá trị `SessionCreationPolicy` (mặc định `IF_REQUIRED`, API dùng `STATELESS`), access token ngắn + refresh token opaque lưu dạng hash, rotation kèm phát hiện dùng lại (thu hồi cả "họ" token), blacklist `jti` hoặc token version khi cần thu hồi tức thì, BFF cho SPA.
 
 #### Session vs JWT
 
@@ -1539,7 +1876,22 @@ Hai cách này khác nhau ở một điểm gốc: trạng thái đăng nhập �
 
 > 💡 Hình dung đời thường: session giống **vé gửi xe có số**. Thông tin xe nằm trong sổ của bãi, mất vé thì bãi gạch số đó là xong. JWT giống **giấy phép lái xe có dấu đỏ chống giả**. Cảnh sát nhìn dấu là tin, không cần gọi về trung tâm; nhưng nếu giấy phép đã bị thu hồi mà bạn vẫn cầm bản gốc, cảnh sát ở xa không thể biết.
 
-Từ điểm khác biệt gốc đó, mọi khác biệt khác suy ra được. Bảng sau tóm tắt:
+**Trong Spring Security, việc "có dùng session hay không" được điều khiển bằng một cấu hình duy nhất: `SessionCreationPolicy`, với bốn giá trị.** Interviewer hay hỏi "STATELESS khác NEVER thế nào?", nên hãy nhớ cả bốn:
+
+1. **`IF_REQUIRED`** (mặc định): Spring chỉ tạo session khi cần, ví dụ khi form login thành công và phải lưu context. Request không cần thì không tạo.
+2. **`ALWAYS`**: luôn tạo session cho mọi request, kể cả khi chưa ai đăng nhập.
+3. **`NEVER`**: Spring **không tự tạo** session, nhưng nếu session đã tồn tại (do phần khác của ứng dụng tạo) thì vẫn **dùng** nó để đọc context.
+4. **`STATELESS`**: Spring không tạo session **và cũng không đọc** context từ session, kể cả khi có session. Đây là giá trị dành cho API JWT.
+
+```java
+http.sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS));   // module ví dụ
+```
+
+Khác biệt giữa `NEVER` và `STATELESS` nằm ở chữ "đọc": với `NEVER`, nếu một servlet khác lỡ tạo session và có context trong đó, Spring vẫn coi người dùng là đã đăng nhập; với `STATELESS`, mỗi request bắt buộc tự mang credential (token). Lưu ý `STATELESS` chỉ ràng buộc **Spring Security**: code của bạn gọi `request.getSession()` thì Tomcat vẫn tạo session như thường. Bên ASP.NET Core không có công tắc tương ứng, vì cookie authentication và JWT bearer là hai scheme tách hẳn nhau.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** enum `SessionCreationPolicy`; giá trị mặc định nằm ở `SessionManagementConfigurer` (`IF_REQUIRED` khi không cấu hình); với `STATELESS`, context được lưu theo request thay vì theo session.
+
+Từ điểm khác biệt gốc giữa session và JWT, mọi khác biệt khác suy ra được. Bảng sau tóm tắt:
 
 | Tiêu chí | Session | JWT stateless |
 |---|---|---|
@@ -1700,7 +2052,45 @@ OAuth2 định nghĩa bốn vai trò. Áp vào ví dụ trên:
 
 ### 8.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** bốn vai trò (resource owner, client, authorization server, resource server), Authorization Code + PKCE (`code_verifier`/`code_challenge`, `state`), Client Credentials cho service-to-service, ID token (OIDC) khác access token, resource server cấu hình bằng `issuer-uri` + `audiences`.
+**Cần nhớ:** bốn vai trò (resource owner, client, authorization server, resource server), các grant type (bốn nên dùng, hai đã bị loại), Authorization Code + PKCE (`code_verifier`/`code_challenge`, `state`), Client Credentials cho service-to-service, ID token (OIDC) khác access token, resource server cấu hình bằng `issuer-uri` + `audiences`.
+
+#### Các grant type: bốn cách nên dùng, hai cách đã bị loại
+
+**"OAuth2 có những flow (grant type) nào, dùng khi nào?" là câu gần như chắc chắn bị hỏi; câu trả lời là có bốn grant type nên dùng hôm nay và hai grant type đã bị loại.** "Grant type" là cách client chứng minh mình được phép nhận token, và nó hiện ra trong request tới endpoint `/token` qua tham số `grant_type`. Chọn grant type dựa vào hai câu hỏi: có người dùng ngồi trước màn hình không, và thiết bị có trình duyệt không.
+
+1. **Authorization Code (kèm PKCE)**: có người dùng, có trình duyệt hoặc app mobile. Đây là flow mặc định cho mọi ứng dụng có đăng nhập, phân tích từng bước ngay dưới.
+
+   ```
+   POST /token  grant_type=authorization_code&code=abc&redirect_uri=...&client_id=trading-spa&code_verifier=dBjft...
+   ```
+
+2. **Client Credentials**: không có người dùng, service tự gọi service. Phân tích ở phần sau.
+
+   ```
+   POST /token  grant_type=client_credentials&client_id=recon&client_secret=***&scope=orders.read
+   ```
+
+3. **Refresh Token**: không phải cách đăng nhập, mà là cách **đổi refresh token lấy access token mới** khi access token hết hạn, không bắt người dùng đăng nhập lại (cơ chế rotation ở mục 7).
+
+   ```
+   POST /token  grant_type=refresh_token&refresh_token=R1&client_id=trading-spa
+   ```
+
+4. **Device Authorization (RFC 8628)**: có người dùng nhưng thiết bị **không có trình duyệt hoặc khó gõ phím**, như smart TV, CLI, thiết bị IoT. Thiết bị hiện một mã ngắn, người dùng mở điện thoại vào một URL và gõ mã đó để đăng nhập, trong lúc thiết bị hỏi định kỳ `/token` xem đã xong chưa.
+
+   ```
+   POST /device_authorization  client_id=tv-app            -> device_code, user_code=WDJB-MJHT, verification_uri
+   POST /token  grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=...&client_id=tv-app   (hỏi lặp lại)
+   ```
+
+Hai grant type **đã bị loại** khỏi OAuth 2.1 và khuyến nghị bảo mật hiện hành (RFC 9700); bạn cần biết tên và lý do, vì interviewer hay hỏi "sao không dùng Password grant cho nhanh?":
+
+5. **Implicit**: trả access token thẳng trong URL redirect, không qua bước đổi code. Bị loại vì token lộ qua URL (lý do chi tiết ở đoạn "Vì sao không trả token thẳng ở bước 4?" bên dưới).
+6. **Resource Owner Password Credentials (Password grant)**: client nhận thẳng username/password của người dùng rồi gửi lên `/token`. Bị loại vì phá vỡ mục đích uỷ quyền (lý do chi tiết ở 8.3).
+
+Ngoài sáu cái tên trên còn có các grant type mở rộng cho tình huống đặc biệt, đáng nhắc tên nếu được hỏi sâu: **Token Exchange** (RFC 8693, đổi một token lấy token khác có `aud` hẹp hơn khi service gọi tiếp service, xem câu hỏi về gateway ở 8.5) và **JWT Bearer** (RFC 7523, client dùng một JWT tự ký làm bằng chứng thay cho `client_secret`).
+
+> 💡 Liên hệ .NET: trong ASP.NET Core, `AddOpenIdConnect` mặc định dùng Authorization Code + PKCE (giống `oauth2Login()` của Spring), còn Client Credentials thường làm bằng `IdentityModel` hoặc Duende `AccessTokenManagement` (giống `OAuth2AuthorizedClientManager` của Spring).
 
 #### Authorization Code + PKCE
 
@@ -1745,6 +2135,27 @@ reconciliation-job ── GET /api/orders  Authorization: Bearer ... ──► o
 ```
 
 Flow này không có refresh token: token hết hạn thì service chỉ việc xin token mới bằng chính client credentials của nó. Trong Spring, bạn dùng `spring-boot-starter-oauth2-client`, khai báo một registration với `authorization-grant-type: client_credentials`. `OAuth2AuthorizedClientManager` sẽ tự xin token, cache lại, xin lại khi hết hạn, và gắn token vào `RestClient` hoặc `WebClient`.
+
+**Cấu hình đó trông như sau, và nó gồm hai khối: "tôi là client nào" (registration) và "xin token ở đâu" (provider).**
+
+```yaml
+spring:
+  security:
+    oauth2:
+      client:
+        registration:
+          recon:                                         # tên registration, dùng lại trong code
+            provider: keycloak
+            client-id: recon
+            client-secret: ${RECON_CLIENT_SECRET}        # lấy từ biến môi trường, không ghi vào git
+            authorization-grant-type: client_credentials
+            scope: orders.read
+        provider:
+          keycloak:
+            issuer-uri: http://localhost:8080/realms/trading   # Spring tự tìm token endpoint qua discovery
+```
+
+Đọc từ trên xuống: khối `registration.recon` khai báo danh tính của job (`client-id`, `client-secret`), grant type, và scope nó xin; khối `provider.keycloak` chỉ cho Spring biết authorization server ở đâu, và từ `issuer-uri` Spring tự tìm ra endpoint `/token`. Trong code, bạn chỉ cần nói "gọi API này bằng token của registration `recon`"; mọi việc xin, cache, xin lại token do `OAuth2AuthorizedClientManager` lo, giống như `AddClientCredentialsTokenManagement` bên .NET.
 
 #### Resource server trong Spring Boot
 
@@ -1857,6 +2268,8 @@ Bước 2 là gốc rễ của mọi thứ: **trình duyệt tự đính credent
 
 #### Cách phòng và cách Spring làm
 
+**Có ba cách phòng CSRF, và chúng bổ sung cho nhau chứ không thay thế nhau:** (1) **CSRF token**, một giá trị bí mật mà trang khác không đọc được, bắt buộc kèm theo mọi request thay đổi trạng thái; (2) **thuộc tính `SameSite` của cookie**, để trình duyệt không gửi cookie trong request khởi phát từ site khác; (3) **kiểm header `Origin`/`Referer`** ở server. Spring Security làm sẵn cách 1; cách 2 là cấu hình cookie (Spring Boot: `server.servlet.session.cookie.same-site`); cách 3 bạn tự thêm nếu cần. Ba đoạn dưới đi qua từng cách theo đúng thứ tự đó.
+
 **Cách thứ nhất, và chắc chắn nhất, là CSRF token** (còn gọi là synchronizer token). Server sinh một token ngẫu nhiên gắn với phiên của người dùng. Mọi request thay đổi trạng thái phải gửi kèm token đó, trong một field ẩn của form hoặc trong header `X-CSRF-TOKEN`/`X-XSRF-TOKEN`. Trang `evil` không đọc được token, vì **Same-Origin Policy** (SOP, quy tắc của trình duyệt cấm JavaScript của trang này đọc nội dung của trang khác) ngăn lại. Vì vậy request giả luôn thiếu token. **Spring Security bật cơ chế này mặc định**, thông qua `CsrfFilter`. Filter này có ba đặc điểm đáng nhớ:
 
 1. **Chỉ những method có thể thay đổi trạng thái mới bị kiểm.** `GET`, `HEAD`, `TRACE`, `OPTIONS` đi qua không cần token. Spring giả định những method này chỉ đọc, nên quy tắc đi kèm là: **GET không bao giờ được thay đổi trạng thái**, nếu không thì CSRF có đường lách.
@@ -1908,7 +2321,9 @@ Quy tắc chung rút ra từ bảng: câu hỏi không phải là "có dùng JWT
 
 #### SPA dùng session cookie
 
-Trường hợp khó hơn là một SPA dùng session cookie: cần CSRF, nhưng SPA không render form từ server nên không có chỗ đặt field ẩn. Cách làm là để server đưa token vào một cookie mà JavaScript đọc được:
+**Trước hết cần biết Spring có hai nơi cất CSRF token phía server, và chọn nơi nào quyết định client lấy token bằng cách nào.** Bản mặc định cất token trong **session** (`HttpSessionCsrfTokenRepository`); trang HTML do server render (Thymeleaf, JSP) lấy token từ request attribute `_csrf` và in vào field ẩn của form. Bản thứ hai cất token trong một **cookie** (`CookieCsrfTokenRepository`), dành cho client không render HTML từ server.
+
+Trường hợp khó hơn là một SPA dùng session cookie: cần CSRF, nhưng SPA không render form từ server nên không có chỗ đặt field ẩn. Cách làm là dùng bản thứ hai, để server đưa token vào một cookie mà JavaScript đọc được:
 
 ```java
 http.csrf(csrf -> csrf
@@ -1996,7 +2411,7 @@ Console trình duyệt báo: "Access to fetch at ... has been blocked by CORS po
 
 ### 10.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** Origin và Same-Origin Policy, preflight `OPTIONS` (không mang token), `http.cors()` + bean `CorsConfigurationSource` để `CorsFilter` đứng trước xác thực, không dùng `*` kèm credentials; CORS không bảo vệ server.
+**Cần nhớ:** Origin và Same-Origin Policy, preflight `OPTIONS` (không mang token), `http.cors()` + bean `CorsConfigurationSource` để `CorsFilter` đứng trước xác thực (ba chỗ khai báo cấu hình: `@CrossOrigin`, `addCorsMappings`, bean; cả ba cần `http.cors()`), sáu header `Access-Control-Allow-*`, không dùng `*` kèm credentials; CORS không bảo vệ server.
 
 Trước hết cần ba khái niệm:
 - **Origin** là bộ ba scheme + host + port. `localhost:3000` và `localhost:8081` khác port, nên là hai origin khác nhau.
@@ -2071,6 +2486,43 @@ CorsConfigurationSource corsConfigurationSource() {
 ```
 
 Khi bạn gọi `http.cors(Customizer.withDefaults())`, Spring Security tìm bean `CorsConfigurationSource` này và đặt `CorsFilter` vào chain ở đúng vị trí định sẵn, tức trước `CsrfFilter` và trước các filter xác thực.
+
+**Đoạn cấu hình trên điều khiển đúng sáu header CORS mà server có thể trả về; biết tên sáu header này giúp bạn đọc được tab Network khi debug.** Ba header đầu chỉ xuất hiện trong response của preflight; `Allow-Origin` và `Allow-Credentials` xuất hiện ở cả preflight lẫn request thật; `Expose-Headers` thì Spring ghi ở cả hai, nhưng trình duyệt chỉ dùng nó cho response của request thật:
+
+| Header trả về | Setter tương ứng | Ý nghĩa |
+|---|---|---|
+| `Access-Control-Allow-Methods` | `setAllowedMethods` | Các method được phép (chỉ có trong response preflight) |
+| `Access-Control-Allow-Headers` | `setAllowedHeaders` | Các header client được gửi, ví dụ `Authorization` (chỉ có trong preflight) |
+| `Access-Control-Max-Age` | `setMaxAge` | Trình duyệt được cache kết quả preflight bao lâu (giây) |
+| `Access-Control-Allow-Origin` | `setAllowedOrigins` / `setAllowedOriginPatterns` | Origin nào được đọc response |
+| `Access-Control-Allow-Credentials` | `setAllowCredentials(true)` | Có cho gửi kèm cookie và đọc response kèm cookie không |
+| `Access-Control-Expose-Headers` | `setExposedHeaders` | Header nào của response mà JavaScript được đọc (mặc định JS chỉ đọc được vài header cơ bản, ví dụ không đọc được `Location` hay `X-Total-Count`) |
+
+**Trong ứng dụng Spring Boot có Spring Security, có ba chỗ khai báo cấu hình CORS, và chỉ cần nhớ một quy tắc: dù khai báo ở đâu, phải bật `http.cors()` thì preflight mới được trả lời trước khi bị chặn.**
+
+1. **`@CrossOrigin` trên controller hoặc method**: tiện cho một vài endpoint, nhưng cấu hình rải rác.
+
+   ```java
+   @CrossOrigin(origins = "http://localhost:3000")
+   @RestController class OrderController { ... }
+   ```
+
+2. **`WebMvcConfigurer.addCorsMappings`**: cấu hình tập trung ở tầng Spring MVC.
+
+   ```java
+   @Configuration
+   class WebConfig implements WebMvcConfigurer {
+       @Override public void addCorsMappings(CorsRegistry registry) {
+           registry.addMapping("/api/**").allowedOrigins("http://localhost:3000").allowedMethods("GET", "POST");
+       }
+   }
+   ```
+
+3. **Bean `CorsConfigurationSource`** (cách của module ví dụ, đoạn code ở trên): cấu hình tập trung mà Spring Security đọc trực tiếp.
+
+**Chi tiết hay bị hiểu sai: cách 1 và cách 2 không "hỏng" khi có Spring Security, chúng chỉ hỏng khi thiếu `http.cors()`.** Khi bạn bật `http.cors(Customizer.withDefaults())`, Spring Security tìm cấu hình theo thứ tự: nếu có bean `CorsConfigurationSource` (tên `corsConfigurationSource`) thì dùng nó; nếu không có, và ứng dụng có Spring MVC, nó **hỏi lại Spring MVC** xem endpoint đích có cấu hình CORS nào không, tức là đọc được cả `@CrossOrigin` lẫn `addCorsMappings`. Vì vậy câu trả lời chính xác cho tình huống ở 10.1 là: lỗi không nằm ở `@CrossOrigin`, mà ở chỗ chain bảo mật **không có** `CorsFilter`; thêm `http.cors(Customizer.withDefaults())` là `@CrossOrigin` có tác dụng ngay. Dù vậy, cách 3 vẫn được khuyên dùng vì mọi quy tắc nằm một chỗ và không phụ thuộc vào việc tra ngược endpoint của MVC.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** thứ tự tìm cấu hình nằm ở `CorsConfigurer#getCorsFilter`: `configurationSource(...)` truyền tường minh → bean tên `corsFilter` → bean tên `corsConfigurationSource` → nếu có Spring MVC thì dùng `HandlerMappingIntrospector` (đọc cấu hình CORS của handler mapping); không có gì thì báo lỗi lúc khởi động.
 
 ### 10.3. Vì sao thiết kế như vậy — trade-off
 
@@ -2160,6 +2612,8 @@ Remember-me là tính năng tự đăng nhập lại bằng một cookie sống 
 **7. Session fixation là gì, Spring chống thế nào?**
 Đây là kiểu tấn công trong đó kẻ tấn công cài sẵn một session ID cho nạn nhân (qua link hoặc cookie), chờ nạn nhân đăng nhập bằng session đó, rồi dùng chính ID ấy để vào tài khoản. Spring Security chống bằng cách mặc định **đổi session ID khi đăng nhập thành công** (gọi `HttpServletRequest.changeSessionId()`), nên ID cũ mà kẻ tấn công biết trở nên vô dụng. Log TRACE của module ví dụ có dòng "Preparing session with ChangeSessionIdAuthenticationStrategy" (tên strategy này nói thêm được thì là điểm cộng).
 
+Hành vi này chỉnh được qua `http.sessionManagement(s -> s.sessionFixation(f -> f.xxx()))`, với bốn lựa chọn: `changeSessionId()` (mặc định, giữ nguyên dữ liệu session, chỉ đổi ID), `migrateSession()` (tạo session mới và chép dữ liệu cũ sang), `newSession()` (tạo session mới, không chép dữ liệu ứng dụng, chỉ giữ các thuộc tính của chính Spring Security), và `none()` (không làm gì, tức là để ngỏ lỗ hổng; không nên dùng).
+
 **8. `HeaderWriterFilter` thêm những header nào?**
 Mặc định nó thêm:
 - `X-Content-Type-Options: nosniff`: cấm trình duyệt tự đoán kiểu nội dung.
@@ -2212,3 +2666,9 @@ Không dính CSRF, nhưng bất kỳ lỗ hổng XSS nào cũng đọc được 
 19. Đi qua Authorization Code + PKCE từng bước; `state` và `code_verifier` mỗi cái chống gì? → [mục 8](#8-oauth2-và-openid-connect-authorization-code--pkce-client-credentials)
 20. Khi nào tắt CSRF an toàn? JWT trong cookie `HttpOnly` thì sao? → [mục 9](#9-csrf-vì-sao-tấn-công-được-và-khi-nào-tắt-an-toàn)
 21. Vì sao `@CrossOrigin` vẫn lỗi khi có Spring Security, và `CorsFilter` xử lý preflight thế nào? → [mục 10](#10-cors-preflight-và-vì-sao-phải-cấu-hình-ở-security)
+22. Kể sáu cách xác thực hay dùng trong Spring Security, mỗi cách credential nằm ở đâu; và các PasswordEncoder có sẵn. → [mục 2](#2-luồng-xác-thực-usernamepassword-và-lưu-mật-khẩu)
+23. Ba mode của `SecurityContextHolder` và bốn cách lấy user hiện tại trong code. → [mục 3](#3-securitycontextholder-threadlocal-và-async)
+24. Ba lớp phân quyền, và sáu annotation method security (cái nào cần bật cờ riêng). → [mục 5](#5-phân-quyền-url-method-security-role_-và-idor)
+25. JWT gồm những phần nào, ba loại claim là gì, và phát token trong Spring bằng gì? → [mục 6](#6-jwt-cấu-trúc-chữ-ký-các-kiểu-tấn-công)
+26. Bốn giá trị `SessionCreationPolicy`; `NEVER` khác `STATELESS` ở đâu? → [mục 7](#7-session-hay-jwt-refresh-token-rotation-và-thu-hồi)
+27. Kể các grant type của OAuth2, cái nào nên dùng khi nào, cái nào đã bị loại và vì sao. → [mục 8](#8-oauth2-và-openid-connect-authorization-code--pkce-client-credentials)

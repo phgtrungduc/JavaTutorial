@@ -9,7 +9,7 @@ Cả file xoay quanh **một ý duy nhất**: *Spring đọc cấu hình thành 
 ## Mục lục
 
 - [1. Container khởi động và vòng đời tạo bean](#1-container-khởi-động-và-vòng-đời-tạo-bean)
-- [2. Dependency injection: constructor injection và cách Spring chọn bean](#2-dependency-injection-constructor-injection-và-cách-spring-chọn-bean)
+- [2. Dependency injection: 3 cách inject và cách Spring chọn bean](#2-dependency-injection-3-cách-inject-và-cách-spring-chọn-bean)
 - [3. Bean scope và bài toán prototype trong singleton](#3-bean-scope-và-bài-toán-prototype-trong-singleton)
 - [4. Circular dependency và three-level cache](#4-circular-dependency-và-three-level-cache)
 - [5. Configuration full mode và lite mode](#5-configuration-full-mode-và-lite-mode)
@@ -66,7 +66,39 @@ Có ba câu hỏi nghe rời rạc nhưng chung một gốc. Vì sao trong const
 
 Container làm việc theo hai giai đoạn lồng nhau. Giai đoạn A là khởi động cả container: đọc cấu hình, chuẩn bị công cụ, rồi tạo mọi bean. Giai đoạn B là quy trình tạo **một** bean, lặp lại cho từng bean bên trong giai đoạn A. Ta đi lần lượt.
 
-**Cần nhớ:** `BeanDefinition`, `BeanFactoryPostProcessor`, `BeanPostProcessor`, và một ý: proxy AOP được tạo ở cuối bước khởi tạo bean, sau `@PostConstruct`.
+**Cần nhớ:** `BeanDefinition`, `BeanFactoryPostProcessor`, `BeanPostProcessor`, ba pha instantiate / populate / initialize, và một ý: proxy AOP được tạo ở cuối bước khởi tạo bean, sau `@PostConstruct`.
+
+**Câu trả lời ngắn mà interviewer chờ nghe: vòng đời một singleton bean có 8 bước theo đúng thứ tự sau.** Hãy thuộc danh sách này trước, phần còn lại của mục chỉ giải thích vì sao thứ tự lại như vậy:
+
+1. **Gọi constructor** (instantiate). Constructor injection xảy ra ở đây.
+2. **Inject field và setter, điền `@Value`** (populate).
+3. **Gọi các callback "Aware"**: nếu bean implement `BeanNameAware`, `BeanFactoryAware`, `ApplicationContextAware`... thì được báo tên bean, container.
+4. **Móc "trước khởi tạo" của các `BeanPostProcessor`**, trong đó có việc gọi `@PostConstruct`.
+5. **`afterPropertiesSet()`** nếu bean implement `InitializingBean`.
+6. **Init method tự khai báo** qua `@Bean(initMethod = "...")`.
+7. **Móc "sau khởi tạo" của các `BeanPostProcessor`**: đây là chỗ bean có thể bị thay bằng **proxy**. Sau bước này bean được cất vào cache và sẵn sàng dùng.
+8. **Khi đóng context**: `@PreDestroy`, rồi `DisposableBean.destroy()`, rồi `@Bean(destroyMethod = "...")`. Prototype bỏ qua bước này.
+
+Một class dùng đủ các móc trên trông như sau. Số trong comment là số bước ở danh sách vừa rồi:
+
+```java
+@Component
+public class LifecycleDemo implements BeanNameAware, InitializingBean, DisposableBean {
+    private OrderRepository repo;
+
+    public LifecycleDemo() { }                                        // (1) constructor
+    @Autowired void setRepo(OrderRepository repo) { this.repo = repo; } // (2) setter injection
+    @Override public void setBeanName(String name) { }                // (3) Aware
+    @PostConstruct void postConstruct() { }                           // (4) do BPP gọi ở móc "trước khởi tạo"
+    @Override public void afterPropertiesSet() { }                    // (5) InitializingBean
+    // (6) initMethod chỉ khai báo được qua @Bean(initMethod = ...) nên không có ở đây
+    // (7) không có code: auto-proxy creator chạy sau cùng, có thể trả về proxy thay cho object này
+    @PreDestroy void preDestroy() { }                                 // (8a) khi đóng context
+    @Override public void destroy() { }                               // (8b) DisposableBean
+}
+```
+
+Đây cũng là câu trả lời cho câu hỏi "có mấy cách viết code khởi tạo và hủy bean": có **3 cách cho mỗi chiều**. Khởi tạo có `@PostConstruct`, `InitializingBean.afterPropertiesSet()` và `initMethod`. Hủy có `@PreDestroy`, `DisposableBean.destroy()` và `destroyMethod`. Thứ tự chạy của chúng đúng như thứ tự liệt kê. Phần follow-up ở 1.5 bàn nên chọn cách nào. Bây giờ ta đi vào bên trong để thấy vì sao thứ tự lại như vậy.
 
 **Giai đoạn A: khởi động cả container. Spring đi qua 4 bước.**
 
@@ -277,7 +309,7 @@ Dòng log này nói rằng `orderService` đã được tạo trước khi đủ
 
 ---
 
-## 2. Dependency injection: constructor injection và cách Spring chọn bean
+## 2. Dependency injection: 3 cách inject và cách Spring chọn bean
 
 **Interviewer muốn kiểm tra gì.** Câu "Có những kiểu injection nào, bạn chọn kiểu nào, vì sao?" gần như chắc chắn gặp. Trả lời "vì Spring khuyên dùng constructor injection" là mức dùng được. Mức hiểu cơ chế phải nêu được lý do kỹ thuật cụ thể: tính bất biến, bảo đảm của Java Memory Model, khả năng phát hiện vòng lặp. Câu nối tiếp thường là "có hai bean cùng kiểu thì Spring inject cái nào?". Interviewer muốn xem bạn có biết thứ tự `@Qualifier` → `@Primary` → tên, và có biết dùng `List<T>` hay `Map<String, T>` để làm Strategy pattern không.
 
@@ -303,11 +335,36 @@ public class OrderService {
 
 ### 2.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Dependency được đưa vào ở bước nào?** Có ba "cửa" để đưa dependency vào bean, và chúng ứng với hai pha khác nhau của quy trình tạo bean ở mục 1. Constructor injection xảy ra ngay lúc tạo object (pha instantiate). Setter và field injection xảy ra sau đó, ở pha populate.
+**Cần nhớ:** 3 cách inject (constructor, setter, field), `@Qualifier`, `@Primary`, injection point, `NoUniqueBeanDefinitionException`, `ObjectProvider`.
 
-**Cần nhớ:** constructor injection, `@Qualifier`, `@Primary`, injection point, `NoUniqueBeanDefinitionException`, `ObjectProvider`.
+**Spring có đúng 3 cách đưa dependency vào bean.** Đây là câu trả lời đầu tiên interviewer chờ nghe, nên hãy kể đủ cả ba trước khi bàn chuyện chọn cái nào. Cùng một dependency `OrderRepository`, ba cách viết như sau:
 
-Khác biệt về thời điểm này kéo theo mọi khác biệt về hệ quả:
+```java
+// Cách 1 — Constructor injection: dependency là tham số constructor (khuyên dùng)
+@Service
+public class OrderService {
+    private final OrderRepository repo;                 // final được
+    public OrderService(OrderRepository repo) {         // 1 constructor duy nhất → không cần @Autowired (Spring 4.3+)
+        this.repo = repo;
+    }
+}
+
+// Cách 2 — Setter injection: Spring gọi setter có @Autowired sau khi đã new object
+@Service
+public class OrderService {
+    private OrderRepository repo;                       // không final được
+    @Autowired
+    public void setRepo(OrderRepository repo) { this.repo = repo; }
+}
+
+// Cách 3 — Field injection: Spring gán thẳng vào field bằng reflection
+@Service
+public class OrderService {
+    @Autowired private OrderRepository repo;            // không final, không có cách nào truyền mock ngoài reflection
+}
+```
+
+**Dependency được đưa vào ở bước nào?** Ba cách này ứng với hai pha khác nhau của quy trình tạo bean ở mục 1. Constructor injection xảy ra ngay lúc tạo object (pha instantiate). Setter và field injection xảy ra sau đó, ở pha populate, do cùng một `BeanPostProcessor` thực hiện. Khác biệt về thời điểm này kéo theo mọi khác biệt về hệ quả:
 
 | Kiểu | Xảy ra ở bước nào | Hệ quả |
 |---|---|---|
@@ -460,7 +517,28 @@ Bài toán thứ hai tinh vi hơn. Phiếu lệnh `OrderTicket` được đánh 
 
 **Scope là gì?** Scope quyết định container tạo bao nhiêu instance của một bean và giữ chúng bao lâu.
 
-**Cần nhớ:** singleton, prototype, request/session scope, `ObjectProvider`, `@Lookup`, scoped proxy.
+**Cần nhớ:** 6 scope (singleton, prototype, request, session, application, websocket), `ObjectProvider`, `@Lookup`, scoped proxy.
+
+**Spring có 6 scope dựng sẵn: 2 scope dùng ở mọi loại ứng dụng, và 4 scope chỉ có trong ứng dụng web.** Đây là danh sách interviewer chờ bạn kể đủ, kèm cách khai báo của từng scope:
+
+1. **`singleton`** (mặc định): một instance cho mỗi container. Không cần khai báo gì.
+2. **`prototype`**: mỗi lần lấy bean (mỗi lần `getBean` hoặc mỗi lần được inject) là một instance mới.
+3. **`request`**: một instance cho mỗi HTTP request, hết request thì bị hủy.
+4. **`session`**: một instance cho mỗi HTTP session, ví dụ giỏ hàng của một người dùng đã đăng nhập.
+5. **`application`**: một instance cho mỗi `ServletContext`. Gần giống singleton, khác ở chỗ nó gắn với web application và được cất làm attribute của `ServletContext`, nên nếu có nhiều container dùng chung một `ServletContext` thì chúng dùng chung instance này.
+6. **`websocket`**: một instance cho mỗi phiên WebSocket (dùng với STOMP messaging).
+
+```java
+@Service                                    class PriceService { }       // (1) singleton: mặc định
+@Component @Scope("prototype")              class OrderTicket { }        // (2) hoặc ConfigurableBeanFactory.SCOPE_PROTOTYPE
+@Component @RequestScope                    class RequestAudit { }       // (3) = @Scope(value="request", proxyMode=TARGET_CLASS)
+@Component @SessionScope                    class ShoppingCart { }       // (4)
+@Component @ApplicationScope                class AppCounters { }        // (5)
+@Component @Scope(scopeName = "websocket", proxyMode = ScopedProxyMode.TARGET_CLASS)
+                                            class WsSessionState { }     // (6)
+```
+
+Ngoài 6 scope này, bạn có thể tự viết scope bằng cách implement interface `Scope` và đăng ký nó với container. Spring có sẵn một ví dụ là scope "thread" (mỗi thread một instance), nhưng scope này **không** được đăng ký mặc định. Trong phỏng vấn, hai scope bị hỏi sâu nhất là singleton và prototype, nên phần còn lại của mục tập trung vào chúng.
 
 Mỗi lần ai đó xin một bean, code lấy bean của container rẽ theo một trong ba nhánh tùy scope:
 
@@ -519,7 +597,7 @@ abstract class LookupDesk {
 }
 ```
 
-Cách 1 thay vì inject phiếu, inject một `ObjectProvider` có khả năng lấy phiếu. Mỗi lần gọi `getObject()` là một lần `getBean`, nên được phiếu mới. Cách 2 khai báo một method abstract có `@Lookup`. Spring sinh một class con bằng CGLIB, override method đó để mỗi lần gọi là một lần `getBean`.
+Cách 1 thay vì inject phiếu, inject một `ObjectProvider` có khả năng lấy phiếu. Mỗi lần gọi `getObject()` là một lần `getBean`, nên được phiếu mới. Bạn có thể gặp hai biến thể cùng ý tưởng trong code cũ: `ObjectFactory<T>` (interface cha của `ObjectProvider`, chỉ có `getObject()`) và `jakarta.inject.Provider<T>` (chuẩn Jakarta, method `get()`). Cả ba đều là "inject cách lấy bean thay vì inject bean". Cách 2 khai báo một method abstract có `@Lookup`. Spring sinh một class con bằng CGLIB, override method đó để mỗi lần gọi là một lần `getBean`.
 
 **Cách 3 là scoped proxy, và nó gần như luôn sai với prototype.** Khai báo `@Scope(value = "prototype", proxyMode = ScopedProxyMode.TARGET_CLASS)` thì singleton không nhận phiếu thật mà nhận một proxy. **Mỗi lần gọi method** trên proxy, proxy lại `getBean` để lấy target. Với prototype, điều đó nghĩa là `ticket.add(o)` rơi vào phiếu #2, còn `ticket.total()` ở ngay dòng sau lại rơi vào phiếu #3 hoàn toàn rỗng. Hai lời gọi liên tiếp trên "cùng một phiếu" thật ra chạm vào hai phiếu khác nhau.
 
@@ -607,6 +685,24 @@ Vậy có ba câu hỏi cần trả lời: Spring thuần giải vòng lặp qua
 **Ý tưởng cốt lõi: cho bean khác mượn một bean "chưa hoàn chỉnh".** Với field injection, `OrderService` được tạo bằng constructor trước, rồi mới inject field. Vậy ngay sau constructor, Spring đã có một object `OrderService` dùng được, dù field `risk` của nó còn `null`. Nếu `RiskService` cần `OrderService` trong lúc đó, Spring có thể đưa tạm object này ra. Tham chiếu tới một bean chưa tạo xong như vậy gọi là **early reference** (tham chiếu sớm). Để làm được, Spring cần chỗ cất những bean đang tạo dở, và đó là vai trò của ba tầng cache.
 
 **Cần nhớ:** three-level cache, early reference, `BeanCurrentlyInCreationException`, `@Lazy`, `spring.main.allow-circular-references`.
+
+**Trước khi vào cơ chế: Spring giải được vòng lặp trong trường hợp nào?** Interviewer hay hỏi câu này dưới dạng "Spring có giải được circular dependency không?", và câu trả lời đúng là "tùy trường hợp". Có 5 trường hợp cần phân biệt, và Spring chỉ tự giải được trường hợp đầu tiên:
+
+1. **Hai singleton inject nhau qua field hoặc setter, trên Spring Framework thuần**: **giải được**, nhờ three-level cache (phần còn lại của 4.2).
+   ```java
+   @Service class A { @Autowired B b; }
+   @Service class B { @Autowired A a; }      // Spring thuần: chạy được
+   ```
+2. **Như trường hợp 1, nhưng chạy trên Spring Boot 2.6 trở lên**: **không giải**, vì Boot tắt cơ chế này theo mặc định. Muốn bật lại thì đặt `spring.main.allow-circular-references=true`.
+3. **Hai singleton inject nhau qua constructor**: **không bao giờ giải được**, ở mọi phiên bản, trừ khi đặt `@Lazy` tại một tham số.
+   ```java
+   @Service class A { A(B b) { } }
+   @Service class B { B(A a) { } }           // BeanCurrentlyInCreationException
+   ```
+4. **Vòng lặp hỗn hợp** (A inject B qua field, B inject A qua constructor): **phụ thuộc bean nào được tạo trước**. Nếu Spring tạo A trước, A đã có object sau constructor nên cho B mượn được, và chạy được. Nếu tạo B trước, B cần A ngay trong constructor, A lại cần B lúc B chưa có object nào, nên lỗi. Thứ tự tạo bean không phải thứ bạn nên dựa vào, nên coi trường hợp này là lỗi.
+5. **Có bean prototype trong vòng lặp**: **không giải được**, vì prototype không được cache nên không có gì để cho mượn.
+
+Còn một trường hợp đặc biệt nữa là vòng lặp được phép nhưng một bean trong đó có `@Async`: ứng dụng vẫn không khởi động, với lỗi "injected into other beans in its raw version" (sự cố 1 ở 4.4). Cả 5 trường hợp đều quy về một câu hỏi: **vào lúc bean kia xin tham chiếu, đã có object nào để cho mượn chưa?** Ba tầng cache dưới đây là cách Spring trả lời câu hỏi đó.
 
 Ba tầng cache là ba map nằm trong registry singleton của container, cùng một tập ghi tên các bean đang được tạo (danh sách "đang tạo" đã gặp ở mục 1). Đây là khai báo nguyên văn, comment tiếng Việt cho biết tầng nào là tầng nào:
 
@@ -765,6 +861,23 @@ Thông báo này nói đúng điều đã xảy ra: `riskService` đã nhận ph
 
 ### 5.1. Bài toán cụ thể
 
+**Nền tảng trước: Spring có 3 cách khai báo bean.** Mục này nói về `@Configuration`, nên cần đặt nó đúng chỗ trong bức tranh chung:
+
+1. **Đánh dấu class bằng stereotype annotation, để component scan tự tìm.** Có 4 stereotype: `@Component` (chung chung), `@Service` (tầng nghiệp vụ), `@Repository` (tầng truy cập dữ liệu, có thêm exception translation, xem Q2 ở cuối file), `@Controller` / `@RestController` (tầng web). Dùng cho class do bạn viết.
+   ```java
+   @Service public class OrderService { ... }
+   ```
+2. **Viết method `@Bean` trong một class cấu hình.** Dùng khi class không phải của bạn (`HikariDataSource`, client của một SDK), hoặc khi tạo bean cần logic riêng.
+   ```java
+   @Configuration
+   public class AppConfig {
+       @Bean public DataSource dataSource() { return new HikariDataSource(); }
+   }
+   ```
+3. **Đăng ký bằng code hoặc cấu hình ngoài**: `context.registerBean(...)`, `@Import(SomeClass.class)`, hoặc file XML ở các hệ thống cũ. Ít gặp trong code ứng dụng, nhưng auto-configuration của Boot thực chất là một dạng của cách này (danh sách class cấu hình được nạp từ file trong jar).
+
+Cách thứ 2 lại chia thành **2 chế độ**, và đó là nội dung của cả mục này. **Full mode** là khi method `@Bean` nằm trong class `@Configuration` (mặc định `proxyBeanMethods = true`). **Lite mode** là khi method `@Bean` nằm trong một `@Component` thường, một class không có annotation nào, hoặc trong `@Configuration(proxyBeanMethods = false)`. Hai chế độ chỉ khác nhau ở một chuyện: khi một method `@Bean` gọi method `@Bean` khác, bạn nhận lại bean có sẵn hay một object mới. Bài toán dưới đây cho thấy khác biệt đó đáng giá thế nào.
+
 Xét một class cấu hình khai báo ba bean, trong đó hai bean sau gọi method của bean đầu:
 
 ```java
@@ -784,7 +897,7 @@ Nếu đọc theo Java thuần, `dataSource()` được gọi ba lần: một l�
 
 **Spring thay class cấu hình của bạn bằng một class con.**
 
-**Cần nhớ:** full mode / lite mode, `proxyBeanMethods = false`, CGLIB, nhận dependency qua tham số method `@Bean`.
+**Cần nhớ:** 3 cách khai báo bean (stereotype, `@Bean`, đăng ký bằng code), full mode / lite mode, `proxyBeanMethods = false`, CGLIB, nhận dependency qua tham số method `@Bean`.
 
 Ở pha BFPP (bước 1 của giai đoạn A trong mục 1), BFPP xử lý cấu hình đánh dấu mỗi class `@Configuration` là "full". Rồi nó sinh ra một class con bằng CGLIB, `AppConfig$$SpringCGLIB$$0 extends AppConfig`, và sửa `BeanDefinition` để trỏ tới class con này. Vì vậy instance cấu hình mà Spring tạo ra thật sự là instance của class con. Class con override mọi method `@Bean`, và mỗi method override chuyển lời gọi vào một interceptor. Interceptor này phải phân biệt hai tình huống: container gọi method để tạo bean, hay một method `@Bean` khác gọi nó:
 
@@ -900,7 +1013,7 @@ Câu hỏi thật sự ở đây là: `QuoteService` đã compile xong, và khô
 
 **Trước hết là bộ từ vựng, gắn vào ví dụ trên.** Interviewer hay hỏi định nghĩa, nên bạn cần nói được từng từ.
 
-**Cần nhớ:** aspect / pointcut / advice / advisor, JDK dynamic proxy vs CGLIB, `spring.aop.proxy-target-class`, chuỗi interceptor và `proceed()`, `@Order` (nhỏ hơn = ngoài hơn).
+**Cần nhớ:** aspect / pointcut / advice / advisor, 5 loại advice, JDK dynamic proxy vs CGLIB (3 quy tắc chọn), `spring.aop.proxy-target-class`, chuỗi interceptor và `proceed()`, `@Order` (nhỏ hơn = ngoài hơn).
 
 - **Aspect** là class chứa logic cắt ngang, ở đây là `TimingAspect`.
 - **Join point** là một điểm trong chương trình mà ta có thể chen logic vào. Với Spring AOP chỉ có một loại join point: **một lần thực thi method**, ví dụ lần gọi `bestPrice("VNM")`.
@@ -917,6 +1030,43 @@ Có năm loại advice. Cách dễ nhớ nhất là hình dung chúng là các v
 - `@AfterThrowing` chạy khi method ném lỗi. Nó chỉ quan sát được, **không nuốt** được exception.
 - `@After` luôn chạy, như khối `finally`.
 - `@Around` bao trọn method, và tự quyết định có gọi `proceed()` hay không. Vì vậy chỉ `@Around` mới làm được retry, cache, hay sửa kết quả trả về.
+
+Viết cả năm loại trong một aspect, cùng áp lên `QuoteService.bestPrice`, trông như sau. Dòng `@Pointcut` khai báo bộ lọc một lần rồi đặt tên cho nó, để năm advice dùng lại:
+
+```java
+@Aspect @Component
+public class QuoteAudit {
+    @Pointcut("execution(* com.example.QuoteService.bestPrice(..))")
+    void bestPrice() {}                                                   // tên pointcut, thân rỗng
+
+    @Before("bestPrice()")
+    void before(JoinPoint jp) { log.info("gọi với {}", Arrays.toString(jp.getArgs())); }  // trước method
+
+    @AfterReturning(pointcut = "bestPrice()", returning = "price")
+    void ok(BigDecimal price) { log.info("giá = {}", price); }             // chỉ khi trả về bình thường
+
+    @AfterThrowing(pointcut = "bestPrice()", throwing = "ex")
+    void failed(Exception ex) { log.warn("lỗi {}", ex.toString()); }       // chỉ khi ném lỗi; không nuốt được
+
+    @After("bestPrice()")
+    void always() { log.info("xong"); }                                   // luôn chạy, như finally
+
+    @Around("bestPrice()")
+    Object around(ProceedingJoinPoint pjp) throws Throwable {             // bao trọn: tự gọi proceed()
+        return pjp.proceed();
+    }
+}
+```
+
+Đi qua đoạn trên với một lần gọi thành công, thứ tự in ra là: phần trước `proceed()` của `@Around` → `@Before` → method thật → `@AfterReturning` → `@After` → phần sau `proceed()` của `@Around`. Nếu method ném lỗi thì `@AfterThrowing` thay chỗ cho `@AfterReturning`, còn `@After` vẫn chạy. Thứ tự này đúng cho các advice trong **cùng một aspect** từ Spring 5.2.7 trở đi; giữa các aspect khác nhau thì thứ tự do `@Order` quyết định (xem trace ở dưới).
+
+**Spring chọn JDK proxy hay CGLIB theo 3 quy tắc.** Đây là câu hỏi gần như chắc chắn đi kèm, nên nói gọn trước khi đọc mã nguồn ở bước 1:
+
+1. **Cấu hình yêu cầu proxy theo class** (`proxyTargetClass = true`, mà Spring Boot đặt sẵn qua `spring.aop.proxy-target-class=true`): dùng **CGLIB**, kể cả khi bean có interface.
+2. **Bean không implement interface nào** (do bạn khai báo): dùng **CGLIB**, vì JDK proxy không có gì để implement.
+3. **Bean có interface và không yêu cầu proxy theo class** (Spring Framework thuần, hoặc Boot với `proxy-target-class=false`): dùng **JDK dynamic proxy**.
+
+Có một ngoại lệ nhỏ ở hai quy tắc đầu: nếu chính target là interface, là một JDK proxy khác, hoặc là lambda thì không tạo được class con, nên Spring quay về JDK proxy. Kết luận thực tế: **trên Spring Boot, gần như mọi bean được proxy đều là CGLIB.**
 
 **Bước 1: proxy được tạo lúc khởi động.** Như đã thấy ở mục 1, ở móc after-init, auto-proxy creator duyệt mọi advisor có trong container. Mỗi method advice trong một class `@Aspect` trở thành một advisor, còn `@Transactional` thì đã có sẵn một advisor do Spring đăng ký. Nó giữ lại những advisor có pointcut khớp với ít nhất một method của `QuoteService`, rồi sắp xếp chúng theo `@Order`. Nếu có ít nhất một advisor thì tạo proxy. Loại proxy (JDK hay CGLIB) được chọn ở đoạn sau:
 
@@ -1133,7 +1283,7 @@ Controller ──▶ Proxy.importOrders()  ──▶  target.importOrders()
 
 **Vì sao proxy gọi một target riêng thay vì gọi `super`?** Có ba lý do thiết kế. Thứ nhất, cùng một cơ chế phải chạy được cho cả JDK proxy, mà JDK proxy chỉ implement interface, không có `super` nào để gọi. Thứ hai, như đã thấy ở mục 1, object gốc đã được tạo và khởi tạo đầy đủ **trước khi** proxy ra đời, nên proxy phải bọc lấy object có sẵn đó. Không có cách nào biến một object đã tồn tại thành instance của class con. Thứ ba, vì proxy chỉ giữ "nguồn lấy target" chứ không phải chính target, target có thể thay đổi theo thời gian: lấy từ pool, thay nóng, hoặc như scoped proxy ở mục 3, lấy target mới mỗi lần gọi. Cái giá chính của thiết kế này là self-invocation.
 
-**Các cách khắc phục, kèm trade-off của từng cách:**
+**Có 5 cách khắc phục self-invocation, xếp từ nên dùng nhất tới ít dùng nhất.** Cả năm cách đều chung một ý: làm sao cho lời gọi tới `importOne` đi **qua proxy**, hoặc bỏ hẳn sự phụ thuộc vào proxy. Trade-off của từng cách:
 
 1. **Tách method sang một bean khác (nên dùng).** Lời gọi khi đó bắt buộc phải đi qua proxy của bean kia. Thiết kế cũng rõ ràng hơn: một class điều phối, một class xử lý từng đơn.
    ```java
@@ -1159,7 +1309,22 @@ Controller ──▶ Proxy.importOrders()  ──▶  target.importOrders()
    ```
    Lưu ý phải tạo một instance riêng như trên. Bean `TransactionTemplate` mà Boot cấu hình sẵn là singleton dùng chung, nên gọi `setPropagationBehavior` trên nó sẽ ảnh hưởng tới mọi chỗ khác đang dùng.
 3. **Tự inject chính mình** qua `ObjectProvider<OrderService>`, rồi gọi `self.getObject().importOne(o)`. Thứ `getObject()` trả về là proxy, nên lời gọi đi qua proxy. Không inject thẳng `OrderService` vào chính nó được, vì đó là vòng lặp phụ thuộc và bị Boot cấm (mục 4); `@Lazy` cũng là một lựa chọn. Cách này chạy được, nhưng người đọc code sau dễ thấy khó hiểu.
-4. **Dùng `AopContext.currentProxy()`**, sau khi bật `@EnableAspectJAutoProxy(exposeProxy = true)`. Code nghiệp vụ sẽ dính vào API của Spring AOP, nên ít dùng.
+   ```java
+   @Service @RequiredArgsConstructor
+   public class OrderService {
+       private final ObjectProvider<OrderService> self;   // "cách lấy" bean, không phải bean → không thành vòng lặp
+       public void importOrders(List<Order> orders) {
+           for (Order o : orders) {
+               try { self.getObject().importOne(o); }      // getObject() trả về PROXY → REQUIRES_NEW chạy
+               catch (Exception e) { log.warn("Bỏ qua đơn {}", o.getId()); }
+           }
+       }
+   }
+   ```
+4. **Dùng `AopContext.currentProxy()`**, sau khi bật `@EnableAspectJAutoProxy(exposeProxy = true)`. Method này trả về proxy đang xử lý lời gọi hiện tại (proxy cất nó vào một ThreadLocal khi `exposeProxy` bật). Code nghiệp vụ sẽ dính vào API của Spring AOP, nên ít dùng.
+   ```java
+   ((OrderService) AopContext.currentProxy()).importOne(o);   // ném IllegalStateException nếu chưa bật exposeProxy
+   ```
 5. **Dùng AspectJ weaving** (`@EnableTransactionManagement(mode = AdviceMode.ASPECTJ)` kèm agent hoặc compiler). Khi đó cả lời gọi nội bộ cũng chạy advice, nhưng cấu hình nặng, hiếm khi đáng.
 
 **Mọi annotation chạy bằng proxy đều dính lỗi này**: `@Transactional`, `@Async`, `@Cacheable`, `@Retryable`, `@PreAuthorize`, `@CircuitBreaker` của Resilience4j, và aspect tự viết.
@@ -1233,7 +1398,47 @@ Có hai vấn đề. Đoạn mở, commit, rollback, đóng bị lặp lại ở
 
 Ta sẽ đi theo lời gọi `orderService.placeOrder(order)` qua ba lớp: interceptor quyết định khi nào mở, commit, rollback; transaction manager lấy connection và cất nó đi; và một lớp ThreadLocal làm chỗ cất.
 
-**Cần nhớ:** `TransactionInterceptor`, `PlatformTransactionManager` (`DataSourceTransactionManager` / `JpaTransactionManager`), ThreadLocal, `setAutoCommit(false)`.
+**Cần nhớ:** declarative vs programmatic, các thuộc tính của `@Transactional`, `TransactionInterceptor`, `PlatformTransactionManager` (`DataSourceTransactionManager` / `JpaTransactionManager`), ThreadLocal, `setAutoCommit(false)`.
+
+**Spring có 2 cách quản lý transaction, và cả hai cuối cùng đều gọi cùng một transaction manager.** Interviewer hay mở đầu bằng câu "Spring quản lý transaction bằng những cách nào?":
+
+1. **Declarative (khai báo)**: đặt `@Transactional` lên method hoặc class, Spring mở và đóng transaction qua proxy. Đây là cách dùng trong 95% code, và là chủ đề chính của mục này.
+   ```java
+   @Transactional
+   public void placeOrder(Order o) { orderRepo.save(o); stockRepo.decrease(o.productId()); }
+   ```
+2. **Programmatic (viết bằng code)**: bạn tự mở transaction trong thân method. Có hai mức. Mức thường dùng là `TransactionTemplate`, nhận một lambda và tự commit hoặc rollback quanh nó. Mức thấp nhất là gọi thẳng `PlatformTransactionManager`.
+   ```java
+   // 2a. TransactionTemplate: commit nếu lambda chạy xong, rollback nếu lambda ném RuntimeException
+   transactionTemplate.executeWithoutResult(status -> { orderRepo.save(o); stockRepo.decrease(o.productId()); });
+
+   // 2b. PlatformTransactionManager trực tiếp: tự viết try/commit/rollback
+   TransactionStatus status = txManager.getTransaction(new DefaultTransactionDefinition());
+   try { orderRepo.save(o); txManager.commit(status); }
+   catch (RuntimeException e) { txManager.rollback(status); throw e; }
+   ```
+
+Cách 2b chính là thứ mà proxy của cách 1 làm hộ bạn, như ta sẽ thấy ở lớp 1 bên dưới. Khi nào nên dùng cách 2 thay cho cách 1 được bàn ở mục 7 (tránh self-invocation) và Q8 cuối file.
+
+**`@Transactional` có 6 nhóm thuộc tính.** Đây là những gì bạn có thể cấu hình, cùng giá trị mặc định của từng cái:
+
+| Thuộc tính | Mặc định | Ý nghĩa | Mục giải thích |
+|---|---|---|---|
+| `propagation` | `REQUIRED` | Làm gì khi đã có hoặc chưa có transaction | 10 |
+| `isolation` | `DEFAULT` (dùng mức của DB) | Thấy thay đổi của transaction song song tới đâu | 12 |
+| `readOnly` | `false` | Gợi ý tối ưu cho transaction chỉ đọc | 8.5 |
+| `timeout` (giây) | `-1` (dùng timeout của hệ thống bên dưới) | Hạn chót của transaction | 9.3 |
+| `rollbackFor` / `noRollbackFor` (và bản `...ClassName`) | rỗng (chỉ rollback với `RuntimeException`, `Error`) | Exception nào thì rollback | 9 |
+| `transactionManager` (alias `value`), `label` | rỗng (dùng manager mặc định) | Chọn transaction manager khi có nhiều DataSource | 8.4 |
+
+```java
+@Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED,
+               readOnly = false, timeout = 5, rollbackFor = Exception.class,
+               transactionManager = "reportTxManager")
+public void exportReport() { ... }
+```
+
+Annotation đặt được ở cả class lẫn method. Đặt ở class thì áp cho mọi method của class; method có annotation riêng thì annotation của method **thay thế hoàn toàn** annotation của class cho method đó.
 
 **Lớp 1: interceptor bao quanh method.** Controller gọi `orderService.placeOrder(order)`. Proxy chạy chuỗi interceptor như ở mục 6, tới `TransactionInterceptor`, và interceptor này gọi vào phần lõi xử lý transaction. Cấu trúc của nó là một khối `try/catch/finally` quen thuộc, chỉ khác là bao quanh lời gọi tới method của bạn:
 
@@ -1396,6 +1601,31 @@ public void placeOrder(Order o) throws InsufficientBalanceException {
 
 **Cần nhớ:** mặc định chỉ rollback với `RuntimeException` và `Error`, `rollbackFor` / `noRollbackFor`, rule gần nhất trong cây kế thừa thắng, `setRollbackOnly()`.
 
+**Có 5 quy tắc quyết định một method `@Transactional` kết thúc bằng commit hay rollback.** Thuộc năm quy tắc này là trả lời được gần như mọi câu hỏi về rollback; phần mã nguồn phía sau chỉ giải thích vì sao chúng đúng:
+
+1. **Method ném `RuntimeException` (unchecked) hoặc `Error` → rollback.**
+   ```java
+   @Transactional void a() { repo.save(x); throw new IllegalStateException(); }   // rollback
+   ```
+2. **Method ném checked exception (kế thừa `Exception` nhưng không kế thừa `RuntimeException`) → commit**, dù exception vẫn bay ra cho caller. Đây là quy tắc làm nhiều người bất ngờ nhất.
+   ```java
+   @Transactional void b() throws IOException { repo.save(x); throw new IOException(); }   // COMMIT
+   ```
+3. **`rollbackFor` / `noRollbackFor` đổi quy tắc mặc định**, và khi nhiều rule cùng khớp thì rule có class **gần với exception nhất** trong cây kế thừa thắng.
+   ```java
+   @Transactional(rollbackFor = Exception.class)   // giờ IOException cũng rollback
+   ```
+4. **Exception bị `catch` bên trong method và không ném lại → commit**, vì interceptor chỉ thấy exception lan ra khỏi method.
+   ```java
+   @Transactional void c() { try { repo.save(x); risky(); } catch (Exception e) { log.error("", e); } }   // COMMIT
+   ```
+5. **Transaction đã bị đánh dấu rollback-only → rollback**, dù method kết thúc bình thường. Bạn tự đánh dấu bằng `setRollbackOnly()`, hoặc một method bên trong đã đánh dấu hộ (mục 11).
+   ```java
+   catch (Exception e) { TransactionAspectSupport.currentTransactionStatus().setRollbackOnly(); }   // nuốt lỗi nhưng vẫn rollback
+   ```
+
+Giờ ta xem mã nguồn để thấy năm quy tắc này đến từ đâu.
+
 Ở mục 8 ta đã thấy khối `catch` trong lõi của `TransactionInterceptor`. Khối đó gọi một method ra quyết định, và method này **không** mặc định rollback:
 
 ```java
@@ -1457,7 +1687,7 @@ return !(winner instanceof NoRollbackRuleAttribute);
 
 ### 9.3. Vì sao thiết kế như vậy — trade-off
 
-**Vì sao checked exception lại commit?** Đây là di sản từ EJB. Trong quan niệm đó, checked exception là **lỗi nghiệp vụ dự kiến, phục hồi được** ("không đủ số dư", "hết hàng"), và có thể người gọi muốn giữ lại phần đã làm (ví dụ đã ghi log lần thử) rồi xử lý tiếp. Còn unchecked exception là **lỗi hệ thống** không lường trước, nên rollback. Cái giá là hành vi này làm hầu hết dev ngạc nhiên, nhất là dev .NET, vì C# không có checked exception. Có ba cách xử lý: đặt `rollbackFor = Exception.class` trên từng method; tạo một meta-annotation riêng như `@TxRollbackAll`; hoặc, **từ Spring 6.2**, đổi mặc định cho toàn ứng dụng bằng `@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)`.
+**Vì sao checked exception lại commit?** Đây là di sản từ EJB (Enterprise JavaBeans), mô hình component "chính thống" của Java EE trước khi Spring ra đời. Spring sinh ra để thay EJB bằng một cách nhẹ hơn, nhưng giữ lại một số quy ước của nó để người chuyển sang không bị bất ngờ, và quy tắc rollback là một trong số đó. Trong quan niệm của EJB, checked exception là **lỗi nghiệp vụ dự kiến, phục hồi được** ("không đủ số dư", "hết hàng"), và có thể người gọi muốn giữ lại phần đã làm (ví dụ đã ghi log lần thử) rồi xử lý tiếp. Còn unchecked exception là **lỗi hệ thống** không lường trước, nên rollback. Cái giá là hành vi này làm hầu hết dev ngạc nhiên, nhất là dev .NET, vì C# không có checked exception. Có ba cách xử lý: đặt `rollbackFor = Exception.class` trên từng method; tạo một meta-annotation riêng như `@TxRollbackAll`; hoặc, **từ Spring 6.2**, đổi mặc định cho toàn ứng dụng bằng `@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)`.
 
 **Vì sao chọn rule "gần nhất" chứ không phải rule khai báo trước?** Để rule cụ thể luôn thắng rule tổng quát, bất kể bạn viết theo thứ tự nào. `noRollbackFor = InsufficientBalance` vẫn thắng `rollbackFor = Exception`, dù cả hai đều khớp.
 
@@ -1515,7 +1745,19 @@ Method `transfer()` có `@Transactional`, và bên trong nó gọi `audit.record
 
 ### 10.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** `REQUIRED` / `REQUIRES_NEW` / `NESTED`, transaction vật lý vs logic, suspend / resume, savepoint, rollback-only.
+**Cần nhớ:** 7 loại propagation, `REQUIRED` / `REQUIRES_NEW` / `NESTED`, transaction vật lý vs logic, suspend / resume, savepoint, rollback-only.
+
+**Spring có 7 loại propagation.** Cách dễ nhớ nhất là mỗi loại trả lời hai câu hỏi: "nếu **đã có** transaction thì làm gì?" và "nếu **chưa có** thì làm gì?". Khai báo trên method được gọi, ví dụ `@Transactional(propagation = Propagation.REQUIRES_NEW)`:
+
+1. **`REQUIRED`** (mặc định): có rồi thì tham gia, chưa có thì tạo mới. Ví dụ: `placeOrder()` gọi `stockService.reserve()`, cả hai chung một transaction, lỗi ở đâu cũng rollback hết.
+2. **`REQUIRES_NEW`**: luôn tạo transaction mới; nếu đang có thì tạm treo (suspend) transaction cũ cho tới khi xong. Ví dụ: ghi audit phải còn lại dù chuyển tiền thất bại.
+3. **`NESTED`**: có rồi thì tạo một savepoint bên trong transaction đó, chưa có thì tạo mới như REQUIRED. Ví dụ: import 1.000 dòng, dòng lỗi chỉ rollback về savepoint của nó, cả file commit một lần.
+4. **`MANDATORY`**: có rồi thì tham gia, chưa có thì **ném lỗi**. Ví dụ: `debitAccount()` chỉ hợp lệ khi đang nằm trong một giao dịch chuyển tiền.
+5. **`SUPPORTS`**: có thì tham gia, không có thì chạy không transaction. Ví dụ: một method đọc dùng chung, không quan tâm có transaction hay không.
+6. **`NOT_SUPPORTED`**: luôn chạy không transaction; nếu đang có thì suspend transaction cũ. Ví dụ: một tác vụ dài không cần transaction, không muốn bị kéo vào transaction của caller.
+7. **`NEVER`**: luôn chạy không transaction; nếu đang có thì **ném lỗi**. Rất hiếm dùng.
+
+Ba loại đầu là ba loại bị hỏi sâu nhất, và phần còn lại của mục đi vào bên trong chúng. Bảng tổng hợp cả bảy loại, kèm số connection, nằm ở cuối 10.2.
 
 **Quyết định nằm ở đâu?** Khi interceptor gọi `tm.getTransaction()` (mục 8), lớp cha chung của mọi transaction manager kiểm tra thread hiện tại đã có transaction chưa. Nếu **đã có**, nó gọi vào nhánh "xử lý transaction đang có", và nhánh này rẽ tiếp theo propagation. Đọc lướt một lần để thấy mỗi loại propagation ứng với một nhánh:
 
@@ -1651,7 +1893,7 @@ Mỗi lần gọi `importRow` tạo một savepoint trước khi ghi. Dòng 1 th
 
 Triệu chứng là ứng dụng "treo" theo từng đợt 30 giây khi tải cao, trong khi test đơn lẻ không bao giờ thấy. Để chẩn đoán, lấy thread dump: mọi thread worker đều đứng ở `HikariPool.getConnection`, **bên trong** một frame `TransactionInterceptor`, nghĩa là chúng đang giữ sẵn một connection. Metric `hikaricp_connections_pending` bằng đúng số thread. Có thể tái hiện ngay trên máy bằng cách đặt `spring.datasource.hikari.maximum-pool-size=1` rồi chạy test REQUIRES_NEW (gợi ý có sẵn trong examples).
 
-Cách sửa tốt nhất là bỏ REQUIRES_NEW khỏi đường xử lý nóng: ghi audit sau khi commit qua event, hoặc ghi vào bảng outbox trong cùng T1. Nếu buộc phải giữ REQUIRES_NEW, HikariCP đưa ra công thức kích thước pool để không bao giờ deadlock: `pool ≥ số_thread × (số_connection_lồng_nhau_tối_đa − 1) + 1`. Hoặc giới hạn số request xử lý đồng thời nhỏ hơn kích thước pool.
+Cách sửa tốt nhất là bỏ REQUIRES_NEW khỏi đường xử lý nóng: ghi audit sau khi commit qua event, hoặc ghi vào bảng outbox trong cùng T1 (outbox là một bảng phụ chứa các bản ghi "cần xử lý sau"; vì nằm chung transaction nên không tốn connection thứ hai, và một tiến trình nền sẽ đọc bảng này để làm tiếp, mục 13.3 giải thích kỹ). Nếu buộc phải giữ REQUIRES_NEW, HikariCP đưa ra công thức kích thước pool để không bao giờ deadlock: `pool ≥ số_thread × (số_connection_lồng_nhau_tối_đa − 1) + 1`. Hoặc giới hạn số request xử lý đồng thời nhỏ hơn kích thước pool.
 
 **Sự cố 2: `MANDATORY` giúp bắt bug sớm.** `debitAccount()` được khai báo MANDATORY. Một ngày, ai đó gọi nó trực tiếp từ một scheduled job không có transaction. Thay vì âm thầm trừ tiền mà không cộng tiền ở đâu cả, job ném `IllegalTransactionStateException` ngay trên môi trường dev. Đây là ví dụ propagation được dùng như một phép kiểm tra hợp đồng.
 
@@ -1846,7 +2088,7 @@ Một yêu cầu rút 300, một yêu cầu rút 500, nên kết quả mong đ�
 
 **Isolation là gì?** Isolation là chữ "I" trong ACID. Nó quy định một transaction được nhìn thấy thay đổi của các transaction đang chạy song song tới mức nào. Isolation càng chặt thì càng ít hiện tượng lạ, nhưng càng tốn chi phí.
 
-**Cần nhớ:** dirty read / non-repeatable read / phantom read / lost update, bốn isolation level, MVCC, `@Version`, `SELECT ... FOR UPDATE` (`PESSIMISTIC_WRITE`).
+**Cần nhớ:** dirty read / non-repeatable read / phantom read / lost update, bốn isolation level (+ `Isolation.DEFAULT` của Spring), MVCC, `@Version`, `SELECT ... FOR UPDATE` (`PESSIMISTIC_WRITE`).
 
 Hãy xem chuyện gì xảy ra với bài toán 12.1 ở mức READ COMMITTED, mức mặc định của Postgres:
 
@@ -1865,6 +2107,19 @@ Hãy xem chuyện gì xảy ra với bài toán 12.1 ở mức READ COMMITTED, m
 - **Non-repeatable read**: trong cùng một transaction, đọc **cùng một dòng** hai lần mà ra hai giá trị khác nhau, vì giữa hai lần đọc có transaction khác sửa dòng đó và commit.
 - **Phantom read**: chạy **cùng một truy vấn có điều kiện** hai lần, ví dụ `WHERE status = 'OPEN'`, mà lần hai xuất hiện thêm hoặc mất bớt dòng, vì transaction khác đã INSERT hoặc DELETE rồi commit.
 - **Lost update**: hai transaction cùng đọc rồi cùng ghi, và bản ghi của bên này đè mất bản ghi của bên kia, như bảng trên.
+
+**Chuẩn SQL định nghĩa 4 isolation level, và enum `Isolation` của Spring có 5 giá trị** (thêm `DEFAULT`). Xếp từ lỏng tới chặt, mỗi mức chặn thêm một hiện tượng so với mức trước:
+
+1. **`DEFAULT`** (mặc định của Spring): không đặt gì, dùng mức mặc định của DB.
+2. **`READ_UNCOMMITTED`**: thấy cả dữ liệu chưa commit của transaction khác, nên dirty read xảy ra được. Gần như không ai dùng; Postgres thậm chí coi mức này như READ COMMITTED.
+3. **`READ_COMMITTED`**: chỉ thấy dữ liệu đã commit → chặn **dirty read**. Mỗi câu SELECT thấy trạng thái mới nhất đã commit tại thời điểm câu đó chạy.
+4. **`REPEATABLE_READ`**: dòng đã đọc thì đọc lại vẫn ra đúng giá trị cũ → chặn thêm **non-repeatable read**.
+5. **`SERIALIZABLE`**: kết quả như thể các transaction chạy lần lượt từng cái một → chặn thêm **phantom read** (và lost update).
+
+```java
+@Transactional(isolation = Isolation.REPEATABLE_READ)
+public Report monthlyReport() { ... }     // hai lần đọc cùng một dòng trong method này luôn ra cùng giá trị
+```
 
 Bảng dưới tổng hợp mỗi isolation level chặn được hiện tượng nào:
 
@@ -1906,7 +2161,7 @@ Mỗi cách giải theo một hướng khác nhau:
 
 ### 12.3. Vì sao thiết kế như vậy — trade-off
 
-**Vì sao không luôn dùng SERIALIZABLE cho an toàn?** Vì nó đổi tính đúng đắn lấy thông lượng. Tùy DB, SERIALIZABLE hoặc dùng nhiều lock hơn, hoặc hủy nhiều transaction hơn (Postgres dùng kỹ thuật SSI và ném lỗi serialization khi phát hiện xung đột). Vì vậy code **bắt buộc phải có retry**, và thông lượng giảm mạnh khi tải cao. Đa số hệ thống giữ READ COMMITTED, và xử lý các **điểm nóng** bằng locking tường minh.
+**Vì sao không luôn dùng SERIALIZABLE cho an toàn?** Vì nó đổi tính đúng đắn lấy thông lượng. Tùy DB, SERIALIZABLE hoặc dùng nhiều lock hơn, hoặc hủy nhiều transaction hơn (Postgres dùng kỹ thuật SSI, Serializable Snapshot Isolation: không khóa trước mà để các transaction chạy song song trên snapshot, theo dõi xem chúng có đọc và ghi chồng lên nhau theo kiểu không thể xếp thành một thứ tự tuần tự không, và nếu có thì hủy một bên bằng lỗi serialization). Vì vậy code **bắt buộc phải có retry**, và thông lượng giảm mạnh khi tải cao. Đa số hệ thống giữ READ COMMITTED, và xử lý các **điểm nóng** bằng locking tường minh.
 
 **Optimistic hay pessimistic?** Optimistic (`@Version`) không giữ lock nào, hợp khi xung đột hiếm, ví dụ sửa hồ sơ khách hàng. Cái giá là phải retry, và người dùng đôi khi gặp thông báo "dữ liệu đã bị người khác sửa". Pessimistic (`FOR UPDATE`) hợp khi xung đột xảy ra thường xuyên trên cùng một dòng, ví dụ số dư ví đang nóng hay tồn kho trong flash sale. Cái giá là các thread phải chờ nhau, có nguy cơ deadlock, và transaction phải thật ngắn. Còn update nguyên tử là lựa chọn tốt nhất khi logic diễn đạt được bằng một câu SQL.
 
@@ -1967,6 +2222,48 @@ public class OrderService {
 ### 13.2. Bên trong hoạt động thế nào — đi từng bước
 
 **Cần nhớ:** danh sách kiểm tra 10 nguyên nhân (gốc rễ: proxy, rollback rule, ThreadLocal), method `final` + Objenesis → NPE, `@TransactionalEventListener(phase = AFTER_COMMIT)`, Transactional Outbox.
+
+**Có 10 trường hợp `@Transactional` "không chạy" hoặc chạy không như mong đợi, chia theo 3 gốc rễ.** Đây là danh sách để đọc ra khi bị hỏi; mỗi dòng có một đoạn code tối thiểu gây ra lỗi. Phần phân tích sâu hai trường hợp khó nhất (số 4 và số 8) nằm ngay sau danh sách. Bảng ở cuối 13.2 liệt kê lại cùng các trường hợp này, nhưng xếp theo thứ tự **nên kiểm tra khi debug** (hay gặp nhất trước), gộp tách hơi khác (ví dụ gộp `private`/`static`/`final` thành một dòng) và kèm cách phát hiện nhanh, nên số thứ tự ở đó khác ở đây.
+
+*Gốc rễ thứ nhất: lời gọi không đi qua proxy, hoặc không có proxy.*
+
+1. **Self-invocation**: method gọi method `@Transactional` khác trong cùng class (mục 7).
+   ```java
+   public void importAll() { importOne(o); }        // this.importOne → bỏ qua proxy
+   ```
+2. **Bean không do Spring tạo**: bạn tự `new`, nên không có proxy nào bọc ngoài.
+   ```java
+   new OrderService(repo).placeOrder(o);             // object thường, @Transactional chỉ là chữ
+   ```
+3. **Method `private` hoặc `static`**: proxy không override được, Spring bỏ qua mà không báo.
+   ```java
+   @Transactional private void save(Order o) { ... }
+   ```
+4. **Method `final`**: không những không có transaction, mà còn gây NPE (phân tích ngay dưới).
+   ```java
+   @Transactional public final void placeOrder(Order o) { repo.save(o); }   // repo == null
+   ```
+5. **Gọi trong `@PostConstruct`**: lúc đó proxy chưa được tạo (mục 1).
+   ```java
+   @PostConstruct void init() { importDefaultOrders(); }
+   ```
+6. **Bean bị tạo quá sớm**, trước khi trạm tạo proxy sẵn sàng, thường vì một `BeanPostProcessor` phụ thuộc vào nó (mục 1, log "not eligible for auto-proxying").
+
+*Gốc rễ thứ hai: rollback rule.*
+
+7. **Checked exception, hoặc exception bị nuốt**: transaction commit thay vì rollback (mục 9).
+   ```java
+   @Transactional void a() throws IOException { repo.save(x); throw new IOException(); }   // commit
+   ```
+
+*Gốc rễ thứ ba: transaction gắn với thread (ThreadLocal), và các yếu tố bên ngoài.*
+
+8. **Code chạy trên thread khác** (`@Async`, `CompletableFuture`, `parallelStream`): thread đó không thấy transaction của thread gọi, và có thể đọc dữ liệu trước khi commit (phân tích ngay dưới).
+   ```java
+   CompletableFuture.runAsync(() -> stockRepo.decrease(id));   // chạy ngoài transaction
+   ```
+9. **Dùng nhầm transaction manager** khi có nhiều DataSource: transaction mở trên DB này, SQL chạy trên DB kia (mục 8.4).
+10. **DB hoặc annotation không đúng**: bảng MySQL dùng engine MyISAM (không hỗ trợ transaction), hoặc import nhầm `jakarta.transaction.Transactional` rồi tìm mãi không thấy `readOnly`, `isolation`.
 
 **Lỗi (1): method `final` chạy trên chính instance proxy.** Để hiểu vì sao `repo` lại `null`, cần nhớ lại hai chi tiết từ mục 6: proxy CGLIB là class con, và instance proxy được tạo bằng Objenesis mà không chạy constructor. Ghép hai chi tiết đó với từ khóa `final`, ta có chuỗi sự kiện sau:
 
@@ -2130,3 +2427,15 @@ Một điểm liên quan: `spring.jpa.open-in-view` mặc định là `true`, gi
 18. Phân tích `UnexpectedRollbackException` từng bước, kèm bốn cách sửa theo ý đồ nghiệp vụ. → [mục 11.2](#112-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 19. Lost update ở READ COMMITTED: vẽ timeline và nêu ba cách sửa kèm trade-off. → [mục 12.2](#122-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 20. Liệt kê ít nhất 8 lý do `@Transactional` "không chạy"; giải thích vì sao method `final` gây NPE và `@Async` đọc không thấy dữ liệu. → [mục 13.2](#132-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+
+**Các câu "kể đủ danh sách"** — loại câu interviewer hay dùng để mở đầu, cần trả lời trôi chảy trong 30 giây:
+
+21. Kể 8 bước vòng đời của một singleton bean theo đúng thứ tự, và 3 cách viết code khởi tạo / 3 cách viết code hủy. → [mục 1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+22. Kể 6 scope dựng sẵn của Spring và cách khai báo từng scope. → [mục 3.2](#32-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+23. Spring giải được circular dependency trong những trường hợp nào, không giải được trong những trường hợp nào? → [mục 4.2](#42-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+24. Kể 3 cách khai báo bean, 4 stereotype annotation, và điều kiện để `@Bean` chạy ở full mode hay lite mode. → [mục 5.1](#51-bài-toán-cụ-thể)
+25. Kể 5 loại advice và thứ tự chạy của chúng trong cùng một aspect; nêu 3 quy tắc chọn JDK proxy hay CGLIB. → [mục 6.2](#62-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+26. Spring quản lý transaction bằng mấy cách? `@Transactional` có những thuộc tính nào, mặc định ra sao? → [mục 8.2](#82-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+27. Kể 5 quy tắc quyết định commit hay rollback. → [mục 9.2](#92-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+28. Kể 7 loại propagation, mỗi loại trả lời "đã có transaction thì sao, chưa có thì sao". → [mục 10.2](#102-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+29. Kể 4 isolation level của chuẩn SQL và hiện tượng mà mỗi mức chặn thêm. → [mục 12.2](#122-bên-trong-hoạt-động-thế-nào--đi-từng-bước)

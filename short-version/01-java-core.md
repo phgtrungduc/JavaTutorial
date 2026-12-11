@@ -63,7 +63,7 @@ Vậy tại sao `equals` viết đúng mà `contains` vẫn trả `false`? Câu 
 
 Ta sẽ đi theo đúng đường mà một lời gọi `put` đi qua: trộn hashCode, chọn ngăn, tìm key trong ngăn, rồi nới rộng khi map đầy. Hiểu đường đi này thì câu hỏi "vì sao thiếu `hashCode` thì `contains` sai" sẽ tự có lời giải.
 
-**Cần nhớ:** `hashCode` và `equals`, bucket (ngăn), collision, load factor 0.75, resize, treeify (đổi ngăn thành cây).
+**Cần nhớ:** contract `equals`/`hashCode` (5 tính chất + 3 quy tắc), bucket (ngăn), collision, load factor 0.75, resize, treeify (đổi ngăn thành cây).
 
 **HashMap bên trong là một mảng các "ngăn chứa".** Mỗi ô của mảng gọi là một **bucket** (ngăn chứa). Mỗi cặp key/value bạn `put` vào được bọc trong một object nhỏ gọi là **node**, và node này ghi lại bốn thứ: hash của key, key, value, và tham chiếu tới node kế tiếp trong cùng ngăn.
 
@@ -183,6 +183,37 @@ final V putVal(int hash, K key, V value, boolean onlyIfAbsent, boolean evict) {
 | `put("Aa",99)`: (h) | value đổi thành 99, trả về `1`; `modCount` vẫn là 2 | Ghi đè value không phải thay đổi cấu trúc, nên không tăng `modCount` (liên quan mục 4). |
 
 **Giờ quay lại `OrderKey` thiếu `hashCode()`.** Khi class không override `hashCode`, nó dùng bản mặc định của `Object`, trả về **identity hash**: một con số gắn với từng object cụ thể (thường do JVM sinh ngẫu nhiên), không liên quan gì tới nội dung. Hai object `new OrderKey("ACC-1","C-100")` có nội dung giống hệt nhau nhưng identity hash khác nhau, nên gần như chắc chắn rơi vào hai ngăn khác nhau. `contains` đi tới ngăn của object thứ hai, thấy ngăn trống hoặc chỉ toàn node có hash khác, rồi kết luận "không có". Trong suốt quá trình đó, **`equals` của bạn không hề được gọi**. Vì thế contract mới bắt buộc: *hai object equals nhau thì hashCode phải bằng nhau*.
+
+**Contract đầy đủ gồm những điều gì?** Interviewer thường hỏi thẳng "contract của equals và hashCode là gì", và câu trả lời là một danh sách cố định nên học thuộc. Với `equals`, có **năm tính chất** (ví dụ dùng ba object `x`, `y`, `z` khác null):
+
+1. **Reflexive (phản xạ)**: `x.equals(x)` luôn là true.
+2. **Symmetric (đối xứng)**: `x.equals(y)` là true thì `y.equals(x)` cũng phải true.
+3. **Transitive (bắc cầu)**: `x.equals(y)` và `y.equals(z)` đều true thì `x.equals(z)` phải true.
+4. **Consistent (nhất quán)**: gọi `x.equals(y)` bao nhiêu lần cũng cho cùng kết quả, miễn là không ai sửa hai object.
+5. **So với null**: `x.equals(null)` luôn là false, không được ném NPE.
+
+Với `hashCode`, có **ba quy tắc**:
+
+1. Gọi nhiều lần trên một object không bị sửa thì phải trả cùng một số.
+2. Hai object `equals` nhau thì **bắt buộc** có cùng hashCode. Đây là quy tắc mà `OrderKey` vi phạm.
+3. Hai object khác nhau **được phép** trùng hashCode. Trùng chỉ là collision, làm map chậm đi chứ không làm sai kết quả (đúng như "Aa" và "BB" ở trên).
+
+**Viết đúng cho `OrderKey` thì trông thế nào?** Có hai cách. Cách thứ nhất là tự viết cả hai method, dùng các hàm tiện ích của `Objects` để không phải tự xử lý null và tự trộn số:
+
+```java
+@Override public boolean equals(Object o) {
+    if (this == o) return true;                              // cùng reference: chắc chắn bằng
+    if (!(o instanceof OrderKey k)) return false;            // khác kiểu (hoặc null): không bằng
+    return accountId.equals(k.accountId) && clientOrderId.equals(k.clientOrderId);
+}
+@Override public int hashCode() {
+    return Objects.hash(accountId, clientOrderId);           // dùng ĐÚNG các field đã dùng trong equals
+}
+```
+
+Điểm cần để ý là `hashCode` phải dựa trên **đúng tập field** mà `equals` dùng (hoặc một tập con của nó). Nếu `hashCode` dùng thêm một field mà `equals` bỏ qua, hai object equals nhau vẫn có thể ra hash khác nhau, và ta quay lại đúng lỗi ban đầu. Cách thứ hai gọn hơn nhiều, và là cách nên dùng từ Java 16: khai báo `record OrderKey(String accountId, String clientOrderId) {}`, compiler tự sinh cả hai method theo mọi component (xem mục 9.2).
+
+> 💡 **Liên hệ .NET**: contract này giống hệt cặp `Equals`/`GetHashCode` của C#, và `Objects.hash(a, b)` tương đương `HashCode.Combine(a, b)`. Record của Java cũng tự sinh equality theo giá trị giống `record` của C# 9.
 
 **Bước 4: nới rộng mảng (resize).** Khi số phần tử vượt ngưỡng (bằng capacity × 0.75), HashMap tạo một mảng mới gấp đôi rồi chia lại các node vào mảng mới. Câu hỏi là: mỗi node đi về ngăn nào trong mảng mới?
 
@@ -397,7 +428,38 @@ Cả hai lỗi đều xuất phát từ hai đặc điểm của String trong Ja
 
 Ta sẽ xem ba thứ theo thứ tự: một object String chứa gì, String pool là gì và compiler dùng nó ra sao, và cuối cùng là chuyện gì thật sự xảy ra khi bạn nối chuỗi.
 
-**Cần nhớ:** immutable, String pool, `intern()`, compile-time constant, compact strings, `StringBuilder`.
+**Cần nhớ:** immutable, String pool, `intern()`, compile-time constant, compact strings, `StringBuilder` / `StringBuffer`.
+
+**Trước khi vào bên trong, hai danh sách nền tảng cần nói được ngay.** Thứ nhất, **có hai cách tạo một String**, và chúng cho kết quả khác nhau với `==`:
+
+1. **Literal**: `String a = "FILLED";`. JVM lấy object có sẵn trong String pool (tạo mới nếu pool chưa có), nên mọi literal cùng nội dung là **cùng một object**.
+2. **Toán tử `new`**: `String b = new String("FILLED");`. Luôn tạo một object **mới** trên heap, nằm ngoài pool, dù nội dung giống hệt.
+
+```java
+String a = "FILLED";
+String b = new String("FILLED");
+a == b;          // false: hai object khác nhau, == so reference
+a.equals(b);     // true:  equals so nội dung từng ký tự
+a == b.intern(); // true:  intern() trả về object chuẩn trong pool
+```
+
+Ba dòng cuối tóm gọn câu hỏi kinh điển "`==` khác `equals` thế nào": `==` hỏi "hai biến có trỏ tới **cùng một object** không", còn `equals` của String hỏi "hai chuỗi có **cùng nội dung** không". Phần còn lại của mục này giải thích vì sao literal lại dùng chung object.
+
+Thứ hai, **Java có ba class để làm việc với chuỗi**, khác nhau ở chỗ có sửa được không và có thread-safe không:
+
+| Class | Sửa được nội dung? | Thread-safe? | Dùng khi nào |
+|---|---|---|---|
+| `String` | Không (immutable) | Có, vì không ai sửa được | Mặc định cho mọi giá trị chuỗi |
+| `StringBuilder` (Java 5) | Có | Không | Xây dựng chuỗi từng phần, ví dụ nối trong vòng lặp |
+| `StringBuffer` (Java 1.0) | Có | Có, mọi method `synchronized` | Gần như không còn lý do dùng (giải thích ở cuối mục này) |
+
+```java
+StringBuilder sb = new StringBuilder();
+for (Trade t : trades) sb.append(t.toCsvLine()).append('\n');  // sửa tại chỗ, không tạo String mới mỗi vòng
+String csv = sb.toString();                                     // chỉ tạo String một lần ở cuối
+```
+
+`StringBuilder` và `StringBuffer` có API giống hệt nhau (`append`, `insert`, `reverse`, `toString`...), chỉ khác ở việc có khóa hay không. Vì sao `StringBuilder` nhanh hơn `+=` trong vòng lặp được phân tích ở phần "Chuyện gì xảy ra khi bạn nối chuỗi?" bên dưới.
 
 **Một String bên trong chứa gì?** Từ Java 9, một object String giữ bốn thứ đáng chú ý:
 
@@ -572,6 +634,20 @@ Kết quả là màn hình chậm hơn so với dùng ArrayList tới hàng ch�
 
 **Cần nhớ:** capacity, amortized O(1), hệ số tăng 1,5 lần, `System.arraycopy`, cache line, `ArrayDeque`.
 
+**Bảng độ phức tạp mà interviewer chờ bạn nói ra đầu tiên.** Đây là câu trả lời "sách vở" cho từng thao tác. Nó đúng về lý thuyết, và bạn vẫn phải nói được nó trước, rồi mới giải thích vì sao thực tế khác đi. Mọi dòng trong bảng sẽ được giải thích ở phần bên dưới:
+
+| Thao tác | ArrayList | LinkedList | Ghi chú |
+|---|---|---|---|
+| `get(i)` / `set(i, x)` | **O(1)** | O(n) | LinkedList phải đi bộ qua các node (tối đa n/2 bước) |
+| `add(x)` vào cuối | **amortized O(1)** | O(1) | ArrayList thỉnh thoảng phải nới mảng |
+| `add(0, x)` / `remove(0)` ở đầu | O(n) | **O(1)** | ArrayList phải dịch cả mảng |
+| `add(i, x)` / `remove(i)` ở giữa | O(n) (dịch mảng) | O(n) (đi bộ tới vị trí) | Cả hai O(n), nhưng ArrayList nhanh hơn nhiều trong thực tế |
+| `iterator.remove()` / `listIterator.add()` khi đã đứng ở vị trí | O(n) | **O(1)** | Trường hợp duy nhất LinkedList thật sự thắng |
+| `contains(x)` / `indexOf(x)` | O(n) | O(n) | Cả hai duyệt tuần tự và gọi `equals` |
+| Bộ nhớ thêm cho mỗi phần tử | ~4–6 byte | ~24 byte | Tính ở phần "tốn bộ nhớ" bên dưới |
+
+Đọc bảng theo cột: ArrayList thắng ở truy cập theo index, LinkedList thắng ở thao tác ở hai đầu và khi đã đứng sẵn tại vị trí. Điều bảng **không** cho thấy là hằng số ẩn sau mỗi chữ O, và đó mới là thứ quyết định tốc độ thật.
+
 **ArrayList bên trong là một mảng bình thường.** Nó chỉ giữ hai thứ: một mảng `Object[]` để chứa phần tử, và một biến `size` cho biết đang có bao nhiêu phần tử thật. Hai con số này thường khác nhau. Mảng luôn được cấp **dư** một ít ô trống để lần `add` sau có chỗ đặt vào ngay. Số ô của mảng gọi là **capacity** (sức chứa), còn `size` là số ô đã dùng. Ví dụ một ArrayList có `size = 7` có thể đang nằm trên một mảng 10 ô, trong đó 3 ô cuối còn trống.
 
 Vì là mảng, việc lấy phần tử thứ `i` rất đơn giản: máy tính lấy địa chỉ đầu mảng cộng với `i` nhân kích thước một ô là ra ngay vị trí cần đọc, không phải duyệt gì cả. Đó là lý do `get(i)` của ArrayList là O(1).
@@ -708,6 +784,8 @@ Duyệt LinkedList thì làm hỏng cả hai. Node tiếp theo nằm ở một �
 
 > 📎 **Để tra mã nguồn (không cần thuộc):** class nội bộ đó là `java.util.Arrays$ArrayList` (tên này hiện ra khi bạn in `getClass()` hoặc đọc stack trace).
 
+**Hỏi: ArrayList khác `Vector` thế nào?** Đáp: Cả hai đều là mảng tự giãn và implement `List`, khác nhau ở hai điểm. Thứ nhất, mọi method của `Vector` đều `synchronized`, nên mỗi lời gọi đều tốn chi phí lấy khóa, kể cả khi chỉ có một thread dùng. Thứ hai, khi đầy, `Vector` mặc định **gấp đôi** capacity (trừ khi bạn truyền `capacityIncrement` khi tạo), còn ArrayList tăng 1,5 lần. `Vector` có từ Java 1.0, trước khi có Collections Framework, và ngày nay coi như di sản. Khóa từng method cũng không làm nó an toàn thật sự: đoạn `if (!v.contains(x)) v.add(x)` vẫn là check-then-act không nguyên tử. Khi cần list cho đa luồng, dùng `CopyOnWriteArrayList` (đọc nhiều ghi ít) hoặc `Collections.synchronizedList` kèm khóa ngoài khi duyệt.
+
 **Hỏi: Vậy queue và stack nên dùng gì? Sao không dùng class `Stack`?** Đáp: Nên dùng `ArrayDeque`. Nó là một mảng vòng, thêm và bớt ở cả hai đầu đều amortized O(1), và không tạo node nào. Class `Stack` thì có hai vấn đề. Nó kế thừa `Vector`, nên mọi method đều `synchronized`, tốn chi phí khóa vô ích. Và nó để lộ cả các method của List như `add(index, e)`, cho phép chèn vào giữa, phá vỡ ý nghĩa của một ngăn xếp. Lưu ý nhỏ: `ArrayDeque` không chấp nhận phần tử null.
 
 ### 3.6. Trả lời mẫu
@@ -831,7 +909,31 @@ Chuyện gì đã xảy ra? Sau khi xóa "c", list còn 3 phần tử, và vị 
 
 Đó là lý do Javadoc nói cơ chế **fail-fast** (hỏng ngay khi phát hiện bất thường) chỉ là **best effort**: cố gắng hết mức, nhưng không đảm bảo. Bạn không bao giờ được viết logic dựa vào việc CME có ném hay không.
 
-**Cách xóa đúng, và vì sao `removeIf` nhanh hơn.** Cách xóa hợp lệ đầu tiên là gọi `it.remove()` của iterator, vì nó tự cập nhật bản chụp. Nhưng với ArrayList, mỗi lần xóa vẫn phải dịch toàn bộ phần đuôi sang trái một ô (như phần "xóa ở giữa" ở mục 3.2). Xóa k phần tử trên list n phần tử nghĩa là dịch k lần, tổng O(n·k). Cách tốt hơn là `removeIf`, vì nó làm việc trong hai lượt, mỗi lượt chỉ đi qua mảng một lần:
+**Vậy có những cách nào để xóa phần tử an toàn trong lúc duyệt?** Đây là câu interviewer hỏi ngay sau khi bạn giải thích CME. **Có năm cách**, xếp theo mức độ nên dùng (cách 1 đến 4 dùng cho collection thường trong một thread, cách 5 cho đa luồng):
+
+1. **`removeIf` (Java 8)**: một dòng, nhanh nhất với ArrayList (O(n), giải thích ngay bên dưới).
+   ```java
+   pending.removeIf(Order::isExpired);
+   ```
+2. **Gọi `remove()` của chính iterator**: viết vòng lặp iterator tường minh thay vì for-each, vì iterator tự cập nhật bản chụp `modCount`.
+   ```java
+   for (Iterator<Order> it = pending.iterator(); it.hasNext(); ) {
+       if (it.next().isExpired()) it.remove();
+   }
+   ```
+3. **Duyệt theo index từ cuối về đầu**: xóa ở vị trí `i` chỉ làm dịch những phần tử đã duyệt rồi, nên không sót (phân tích ở mục 4.5).
+   ```java
+   for (int i = pending.size() - 1; i >= 0; i--) if (pending.get(i).isExpired()) pending.remove(i);
+   ```
+4. **Không sửa list đang duyệt, mà tạo list mới**: lọc ra list kết quả bằng stream, hoặc gom phần tử cần xóa vào một list riêng rồi `removeAll` sau vòng lặp.
+   ```java
+   List<Order> alive = pending.stream().filter(o -> !o.isExpired()).toList();
+   ```
+5. **Dùng collection không ném CME** như `CopyOnWriteArrayList` hay `ConcurrentHashMap`, khi collection thật sự được nhiều thread dùng chung (giải thích ở cuối mục này).
+
+Cách duy nhất **sai** là cách ở mục 4.1: gọi `list.remove(...)` bên trong for-each.
+
+**Cách xóa đúng, và vì sao `removeIf` nhanh hơn.** Hãy so cách 2 với cách 1 ở danh sách trên. Gọi `it.remove()` của iterator là hợp lệ, vì nó tự cập nhật bản chụp. Nhưng với ArrayList, mỗi lần xóa vẫn phải dịch toàn bộ phần đuôi sang trái một ô (như phần "xóa ở giữa" ở mục 3.2). Xóa k phần tử trên list n phần tử nghĩa là dịch k lần, tổng O(n·k). Cách tốt hơn là `removeIf`, vì nó làm việc trong hai lượt, mỗi lượt chỉ đi qua mảng một lần:
 
 - **Lượt 1 chỉ đánh dấu, chưa xóa gì.** Nó duyệt từng phần tử, gọi điều kiện lọc của bạn, và phần tử nào cần xóa thì bật một bit tương ứng trong một **bitmap**: mảng `long` dùng mỗi bit để ghi "có/không" cho một phần tử, nên rất nhỏ. Cuối lượt này còn kiểm tra `modCount` một lần, phòng trường hợp chính điều kiện lọc lại sửa list.
 - **Lượt 2 dồn các phần tử còn sống lên đầu mảng.** Nó giữ một vị trí ghi. Mỗi phần tử không bị đánh dấu được chép về vị trí ghi rồi vị trí ghi tăng lên. Cuối cùng phần đuôi thừa được gán null.
@@ -941,7 +1043,32 @@ Hiểu type erasure là hiểu chính xác vì sao lỗi nổ ở chỗ đó, v�
 
 Ta sẽ đi theo những gì compiler làm với code generic: kiểm tra, xóa kiểu, sinh bridge method. Sau đó xem cái gì còn sót lại lúc runtime, và cuối cùng là chuyện quan hệ cha con giữa các kiểu generic.
 
-**Cần nhớ:** type erasure, heap pollution, bridge method, super type token (`TypeReference`), invariance, PECS.
+**Cần nhớ:** generic class / interface / method, bounded type (`<T extends X>`), type erasure, heap pollution, bridge method, super type token (`TypeReference`), invariance, PECS.
+
+**Trước hết: tham số kiểu được khai báo ở đâu?** Tầng "dùng được" đòi hỏi bạn viết ra được cú pháp. **Có ba nơi khai báo tham số kiểu**, và một cách giới hạn nó:
+
+1. **Generic class**: tham số kiểu đặt sau tên class, dùng được trong mọi field và method của instance.
+   ```java
+   class Box<T> { private T value; T get() { return value; } void set(T v) { value = v; } }
+   Box<String> b = new Box<>();        // "<>" (diamond, Java 7): compiler tự suy ra String
+   ```
+2. **Generic interface**: giống class, ví dụ `interface Repository<T, ID> { Optional<T> findById(ID id); }`. Class implement thì hoặc chốt kiểu (`implements Repository<Order, Long>`), hoặc giữ nguyên tham số (`class JpaRepo<T, ID> implements Repository<T, ID>`).
+3. **Generic method**: tham số kiểu đặt **trước kiểu trả về**, chỉ có hiệu lực trong method đó, kể cả khi class không generic. Đây là cách viết của hầu hết method tiện ích trong JDK.
+   ```java
+   static <T> T firstOrDefault(List<T> list, T def) { return list.isEmpty() ? def : list.get(0); }
+   String s = firstOrDefault(names, "n/a");   // compiler suy ra T = String từ đối số
+   ```
+
+**Giới hạn tham số kiểu (bounded type)** dùng `extends` để yêu cầu `T` phải là con của một kiểu nào đó, nhờ vậy bên trong method gọi được các method của kiểu đó. Có thể giới hạn bởi nhiều kiểu bằng dấu `&`, với tối đa một class và class phải đứng đầu:
+
+```java
+static <T extends Comparable<T>> T max(T a, T b) { return a.compareTo(b) >= 0 ? a : b; } // gọi được compareTo
+static <T extends Number & Comparable<T>> T clampMax(T v, T limit) { ... }                // nhiều giới hạn
+```
+
+Quy ước đặt tên: `T` (type), `E` (element, dùng trong collection), `K`/`V` (key/value), `R` (kiểu kết quả, như trong `Function<T, R>`). Phần còn lại của mục này đi theo những gì compiler làm với các khai báo trên.
+
+> 💡 **Liên hệ .NET**: cú pháp gần như giống C#, chỉ khác chỗ đặt: C# viết `T Max<T>(T a, T b) where T : IComparable<T>`, Java viết `<T extends Comparable<T>> T max(T a, T b)`. Java không có ràng buộc `where T : new()`, vì erasure (giải thích ngay dưới đây) không giữ `T` tới lúc chạy nên không có gì để gọi constructor; cũng không có `where T : struct`, vì tham số kiểu của Java chỉ nhận kiểu tham chiếu, không nhận `int`, `long`...
 
 **Bước 1: compiler kiểm tra kiểu.** Mọi thao tác trên một `List<OrderDto>` đều được kiểm tra lúc compile. Ví dụ `orders.add("abc")` là lỗi compile ngay. Đây chính là toàn bộ giá trị của generics: đưa lỗi sai kiểu từ lúc chạy về lúc biên dịch.
 
@@ -997,7 +1124,13 @@ Integer x = ints.get(2);       // ClassCastException: Double cannot be cast to I
 
 Qua biến `nums`, bạn bỏ được một `Double` vào cái list mà biến `ints` vẫn tin là chỉ chứa `Integer`. Lỗi nổ ở dòng cuối, xa nơi gây ra. Compiler chặn từ gốc bằng cách cấm luôn dòng gán thứ hai.
 
-Nhưng invariance làm method trở nên quá cứng. Một method `double sum(List<Number> list)` chỉ **đọc** số ra để cộng, hoàn toàn an toàn với `List<Integer>`, vậy mà bạn không truyền `List<Integer>` vào được. **Wildcard** (dấu `?`) giải quyết chuyện này: nó cho phép nới lỏng kiểu, đổi lại bạn bị giới hạn bớt quyền đọc hoặc ghi. Bảng sau tóm tắt từng dạng:
+Nhưng invariance làm method trở nên quá cứng. Một method `double sum(List<Number> list)` chỉ **đọc** số ra để cộng, hoàn toàn an toàn với `List<Integer>`, vậy mà bạn không truyền `List<Integer>` vào được. **Wildcard** (dấu `?`) giải quyết chuyện này: nó cho phép nới lỏng kiểu, đổi lại bạn bị giới hạn bớt quyền đọc hoặc ghi. **Có ba dạng wildcard**:
+
+1. **Unbounded** `List<?>`: list của một kiểu bất kỳ, không biết là gì.
+2. **Upper-bounded** `List<? extends Number>`: list của `Number` hoặc một kiểu con nào đó của `Number`.
+3. **Lower-bounded** `List<? super Integer>`: list của `Integer` hoặc một kiểu cha nào đó của `Integer`.
+
+Bảng sau so ba dạng này với kiểu không có wildcard (`List<Number>`), theo hai câu hỏi: nhận được loại list nào, và được đọc/ghi gì:
 
 | Kiểu tham số | Nhận được | Đọc ra được kiểu | Ghi vào được |
 |---|---|---|---|
@@ -1101,7 +1234,7 @@ Bạn mong exception ở (2) sẽ làm rollback bước (1). Thực tế transac
 
 ### 6.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** checked / unchecked (`RuntimeException`, `Error`), `finally` cất giá trị return vào biến tạm, try-with-resources, suppressed exception, `rollbackFor`.
+**Cần nhớ:** checked / unchecked (`RuntimeException`, `Error`), `throw` / `throws`, `finally` cất giá trị return vào biến tạm, try-with-resources (`AutoCloseable`), suppressed exception, `rollbackFor`.
 
 **Exception được phân loại thế nào?** Mọi thứ có thể `throw` đều kế thừa `Throwable`, và cây này chia làm hai nhánh:
 
@@ -1109,6 +1242,49 @@ Bạn mong exception ở (2) sẽ làm rollback bước (1). Thực tế transac
 - **`Exception`**: lỗi mà ứng dụng có thể xử lý. Bên trong nhánh này, các class con của `RuntimeException` là **unchecked**: compiler không ép bạn xử lý. Phần còn lại là **checked**: compiler bắt buộc bạn phải `catch` hoặc khai báo `throws`.
 
 Tóm lại một câu: *unchecked gồm `RuntimeException` và `Error`, mọi thứ khác là checked*. Một điều ít người để ý: "checked" là khái niệm **chỉ tồn tại ở compiler**. JVM không phân biệt hai loại, và bytecode không kiểm tra `throws`. Kotlin không có checked exception, và annotation `@SneakyThrows` của Lombok ném checked exception mà không cần khai báo, đều dựa vào điều này.
+
+**Mỗi nhánh có những exception nào hay gặp?** Interviewer thường hỏi "kể vài checked và vài unchecked exception". Cây dưới đây là những cái nên nói được ngay:
+
+```
+Throwable
+├── Error                                  (unchecked, không nên bắt)
+│   ├── OutOfMemoryError
+│   ├── StackOverflowError
+│   └── NoClassDefFoundError
+└── Exception
+    ├── IOException                        (checked)
+    │   └── FileNotFoundException
+    ├── SQLException                       (checked)
+    ├── InterruptedException               (checked)
+    ├── ClassNotFoundException             (checked)
+    └── RuntimeException                   (unchecked)
+        ├── NullPointerException
+        ├── IllegalArgumentException
+        │   └── NumberFormatException
+        ├── IllegalStateException
+        ├── ArithmeticException            (ví dụ chia cho 0)
+        ├── IndexOutOfBoundsException
+        ├── ClassCastException
+        ├── UnsupportedOperationException
+        └── ConcurrentModificationException
+```
+
+Nhìn vào cây sẽ thấy một quy luật: các checked exception đều mô tả sự cố **từ bên ngoài** chương trình (file, mạng, DB, thread bị ngắt), còn các unchecked đều mô tả **lỗi của chính code** (truyền null, sai index, ép kiểu sai). Đây đúng là ý định thiết kế được phân tích ở mục 6.3.
+
+**Gặp một checked exception thì có những cách xử lý nào, và `throw` khác `throws` ra sao?** Hai từ khóa này hay bị hỏi cùng nhau. `throw` là **câu lệnh** ném một exception cụ thể, đặt trong thân method: `throw new InsufficientFundsException(from);`. `throws` là **phần khai báo** trong signature, báo cho người gọi biết method có thể ném những checked exception nào: `void transfer(...) throws InsufficientFundsException`. Khi code của bạn gọi một method ném checked exception, compiler bắt bạn chọn **một trong ba cách**:
+
+```java
+// Cách 1: bắt và xử lý tại chỗ
+try { Files.readString(path); } catch (IOException e) { log.warn("fallback", e); return DEFAULT; }
+
+// Cách 2: khai báo throws, đẩy trách nhiệm lên người gọi
+String load(Path path) throws IOException { return Files.readString(path); }
+
+// Cách 3: bọc thành unchecked, giữ exception gốc làm cause
+try { return Files.readString(path); } catch (IOException e) { throw new UncheckedIOException(e); }
+```
+
+Cách 3 là cách phổ biến nhất trong code Spring hiện đại, vì những lý do sẽ nói ở mục 6.3. Điều bắt buộc ở cả cách 1 lẫn cách 3 là **giữ lại exception gốc** (truyền `e` vào logger hoặc làm cause), nếu không bạn mất stack trace (sự cố 3 ở mục 6.4).
 
 **`finally` được biên dịch thế nào?** Không có lệnh bytecode nào tên là "finally". Compiler thực hiện nó bằng hai cách kết hợp:
 
@@ -1133,6 +1309,24 @@ static int value()   { int x = 1; try { return x; } finally { x = 2; } } // tr�
 Bẫy thứ hai nguy hiểm nhất: exception biến mất hoàn toàn, không log, không dấu vết. Bẫy thứ ba thì cần nói thêm một ý. Nếu `value` trả về một object có thể sửa (ví dụ `StringBuilder`) thay vì một số `int`, thì finally **vẫn sửa được nội dung** của object đó. Lý do là biến tạm chỉ giữ bản copy của reference, và cả biến tạm lẫn `x` cùng trỏ tới một object. Đây đúng là quy tắc pass-by-value sẽ nói ở mục 11.
 
 **Vậy finally có luôn chạy không?** Gần như luôn, trừ vài trường hợp: gọi `System.exit()` hoặc `Runtime.halt()`, JVM crash hoặc bị `kill -9`, thread daemon (thread chạy nền, không giữ JVM sống) bị bỏ ngang khi JVM thoát, hoặc khối try chạy vô hạn không bao giờ kết thúc.
+
+**try-with-resources dùng thế nào, và resource cần điều kiện gì?** Trước khi xem nó được dịch ra sao, cần biết cách viết. Bạn khai báo resource trong cặp ngoặc ngay sau `try`, và Java tự gọi `close()` khi khối try kết thúc, dù kết thúc bình thường hay do exception. **Điều kiện duy nhất** là kiểu của resource phải implement interface `AutoCloseable` (có đúng một method `close()`). Interface `Closeable` quen thuộc của I/O là con của `AutoCloseable`, nên mọi stream, reader, writer, `Connection`, `PreparedStatement`, `ResultSet` đều dùng được. Class của bạn cũng dùng được nếu implement `AutoCloseable`, ví dụ một lock hay một span tracing cần đóng.
+
+```java
+// Java 7: khai báo resource ngay trong ngoặc, nhiều resource cách nhau bằng dấu chấm phẩy
+try (Connection c = dataSource.getConnection();
+     PreparedStatement ps = c.prepareStatement(sql)) {
+    ps.executeUpdate();
+}   // tự đóng ps rồi tới c
+
+// Java 9: dùng lại một biến đã có sẵn, miễn là biến đó final hoặc effectively final
+Connection conn = dataSource.getConnection();
+try (conn) { ... }
+```
+
+Đoạn đầu khai báo hai resource; khi khối try kết thúc, Java đóng `ps` trước rồi mới tới `c`, tức ngược thứ tự khai báo. Đoạn sau là cú pháp rút gọn từ Java 9, hữu ích khi resource được tạo ở chỗ khác rồi truyền vào. Vì sao thứ tự đóng là ngược, và chuyện gì xảy ra khi `close()` cũng ném exception, là nội dung của phần dưới.
+
+> 💡 **Liên hệ .NET**: try-with-resources + `AutoCloseable` tương ứng `using` + `IDisposable`. Khác biệt quan trọng: trong C#, exception ném từ `Dispose` **đè mất** exception gốc, còn Java giữ exception gốc và gắn lỗi khi đóng vào làm suppressed.
 
 **try-with-resources (Java 7) thực chất là gì?** Đặc tả ngôn ngữ Java (JLS §14.20.3.1) định nghĩa nó bằng cách cho một đoạn code tương đương. Với một resource, `try (R r = expr) { body }` được dịch thành một khối try có ghi nhớ "exception gốc" (nếu thân try ném), và một khối `finally` đóng resource theo hai nhánh:
 
@@ -1280,7 +1474,40 @@ Cả ba đều có vấn đề, mỗi cái một kiểu:
 
 Một stream chạy qua ba pha: dựng pipeline, nối các bộ xử lý lại với nhau, rồi đẩy dữ liệu qua. Sau đó ta xem hai trường hợp đặc biệt (thao tác cần thấy hết dữ liệu như `sorted`, và collector), và cuối cùng là parallel stream.
 
-**Cần nhớ:** intermediate (lazy) và terminal, xử lý theo chiều dọc, short-circuit, stateful operation (`sorted`), `Collector`, `ForkJoinPool.commonPool()`.
+**Cần nhớ:** nguồn → intermediate (lazy) → terminal, xử lý theo chiều dọc, short-circuit, stateful operation (`sorted`), `Collector`, `ForkJoinPool.commonPool()`.
+
+**Trước hết, trả lời thẳng câu mở đầu: một stream gồm ba phần, và mỗi thao tác thuộc loại nào?** Mọi pipeline đều có dạng *một nguồn → không hoặc nhiều intermediate operation → đúng một terminal operation*:
+
+```java
+orders.stream()                         // 1. nguồn
+      .filter(o -> o.qty() > 100)       // 2. intermediate: trả về Stream mới, chưa chạy gì
+      .map(Order::symbol)               // 2. intermediate
+      .distinct()                       // 2. intermediate
+      .toList();                        // 3. terminal: kích hoạt cả pipeline, trả kết quả
+```
+
+**Phần 1, nguồn: có nhiều cách tạo stream**, những cách hay dùng nhất là:
+
+| Cách tạo | Ví dụ |
+|---|---|
+| Từ collection | `list.stream()`, `set.parallelStream()`, `map.entrySet().stream()` |
+| Từ các giá trị cụ thể | `Stream.of("a", "b", "c")` |
+| Từ mảng | `Arrays.stream(arr)` |
+| Dãy số | `IntStream.range(0, 10)` (0 đến 9), `IntStream.rangeClosed(1, 10)` |
+| Vô hạn | `Stream.iterate(1, i -> i * 2)`, `Stream.generate(UUID::randomUUID)` (phải chặn bằng `limit` hoặc thao tác short-circuit) |
+| Từ file / chuỗi | `Files.lines(path)` (nhớ đóng bằng try-with-resources), `"a,b".chars()` |
+
+**Phần 2 và 3: cách phân biệt intermediate với terminal** rất đơn giản: nhìn kiểu trả về. Thao tác nào trả về một `Stream` là intermediate; thao tác nào trả về thứ khác (một giá trị, một collection, `Optional`, hoặc `void`) là terminal.
+
+| Loại | Thao tác | Ghi chú |
+|---|---|---|
+| Intermediate, **stateless** (xử lý từng phần tử độc lập) | `filter`, `map`, `flatMap`, `mapToInt`, `peek` | Không cần nhớ gì về các phần tử khác |
+| Intermediate, **stateful** (cần nhớ trạng thái qua nhiều phần tử) | `sorted`, `distinct`, `limit`, `skip` | `sorted` phải thấy hết dữ liệu (phân tích ở dưới) |
+| Terminal, trả kết quả gộp | `collect`, `toList()` (Java 16), `reduce`, `count`, `min`, `max`, `sum` (trên `IntStream`...) | Duyệt hết dữ liệu |
+| Terminal, short-circuit | `findFirst`, `findAny`, `anyMatch`, `allMatch`, `noneMatch` | Dừng ngay khi có đáp án |
+| Terminal, side effect | `forEach`, `forEachOrdered` | Trả `void` |
+
+`limit` vừa là stateful vừa là short-circuit: nó đếm số phần tử đã qua, và báo dừng khi đủ. Hai bảng trên là "bản đồ". Phần còn lại của mục này giải thích **vì sao** intermediate lazy và short-circuit dừng được, bằng cách đi qua ba pha bên trong.
 
 **Pha 1: dựng pipeline, chưa chạy gì cả.** Mỗi lời gọi intermediate như `filter`, `map` chỉ tạo ra một object gọi là **stage** (giai đoạn), trỏ ngược về stage trước nó. Các stage nối với nhau giống một danh sách liên kết: `nguồn ← filter ← map`. `filter` không duyệt phần tử nào cả. Stage nó tạo ra chỉ ghi nhớ một "công thức": *khi được yêu cầu, hãy dựng một **bộ nhận phần tử** (sink) chạy predicate cho mỗi phần tử, đúng thì chuyển phần tử cho bộ nhận kế tiếp, sai thì bỏ qua.*
 
@@ -1544,6 +1771,29 @@ Với `orElseGet(() -> createGuestUser(email))`, đối số vẫn được tín
 
 **Optional bên trong là gì?** Rất đơn giản: một class `final` chỉ có một field `private final` giữ giá trị (hoặc `null` nếu rỗng). `Optional.empty()` trả về một object rỗng duy nhất dùng chung (singleton). Optional thuộc loại **value-based class**, nghĩa là bạn chỉ nên quan tâm tới giá trị nó chứa, không nên dựa vào danh tính object: đừng so sánh bằng `==`, đừng `synchronized` trên nó, đừng dùng identity hash của nó.
 
+**Có ba cách tạo một Optional**, chọn theo việc bạn biết gì về giá trị:
+
+1. **`Optional.of(value)`**: khi chắc chắn giá trị khác null. Nếu lỡ là null, nó ném NPE **ngay tại chỗ**, giúp phát hiện sớm giả định sai.
+2. **`Optional.ofNullable(value)`**: khi giá trị có thể null, ví dụ kết quả của `map.get(k)` hay một API cũ. Null thì cho Optional rỗng.
+3. **`Optional.empty()`**: trả rõ ràng một Optional rỗng.
+
+```java
+Optional<User> a = Optional.of(currentUser);            // currentUser chắc chắn có
+Optional<User> b = Optional.ofNullable(cache.get(id));   // cache có thể trả null
+Optional<User> c = Optional.empty();                     // không tìm thấy
+```
+
+**Các method của Optional chia thành bốn nhóm**, và gần như mọi câu hỏi về Optional đều xoay quanh việc chọn đúng method trong nhóm:
+
+| Nhóm | Method | Dùng khi |
+|---|---|---|
+| Kiểm tra | `isPresent()`, `isEmpty()` (Java 11) | Hiếm khi cần; thường có cách viết tốt hơn |
+| Biến đổi | `map`, `flatMap`, `filter`, `or` (Java 9) | Xử lý giá trị nếu có, giữ rỗng nếu rỗng |
+| Lấy giá trị ra | `orElse(x)`, `orElseGet(supplier)`, `orElseThrow(...)`, `get()` | Kết thúc chuỗi; chọn theo bảng dưới |
+| Chạy hành động | `ifPresent(action)`, `ifPresentOrElse(action, emptyAction)` (Java 9) | Có side effect, không cần giá trị trả về |
+
+Nhóm "lấy giá trị ra" là nơi bẫy của mục 8.1 nằm. Quy tắc chọn: `orElse` cho hằng số hoặc giá trị đã có sẵn; `orElseGet` cho giá trị phải tính hoặc có side effect; `orElseThrow` khi rỗng là lỗi nghiệp vụ; còn `get()` thì nên tránh, vì nó ném `NoSuchElementException` với thông điệp vô nghĩa.
+
 Các thao tác chính được dùng như sau:
 
 ```java
@@ -1775,13 +2025,28 @@ Bạn chọn interface, abstract class, hay cả hai? Và chọn thế nào đ�
 
 ### 10.2. Bên trong hoạt động thế nào — đi từng bước
 
-**Cần nhớ:** default method, Template Method, overloading chọn lúc compile / overriding chọn lúc runtime, static method chỉ bị che (hiding), composition hơn inheritance (fragile base class).
+**Cần nhớ:** default method, Template Method, overloading chọn lúc compile / overriding chọn lúc runtime, static method chỉ bị che (hiding), composition hơn inheritance (fragile base class), bốn mức truy cập (package-private).
 
 **Interface đã thay đổi thế nào qua các phiên bản?** Trước Java 8, interface chỉ có method abstract và hằng số. Java 8 thêm **default method** (method có thân sẵn, class implement không cần viết lại) và **static method**. Java 9 thêm **private method**, để các default method dùng chung code mà không lộ ra ngoài.
 
 Default method ra đời vì một lý do rất cụ thể. Đội JDK muốn thêm `stream()`, `forEach`, `removeIf` vào `Collection` và `Iterable`. Nhưng nếu thêm dưới dạng method abstract, mọi class trên thế giới đang implement các interface đó sẽ lỗi compile ngay. Default method cho phép **tiến hóa interface** mà không phá code cũ. Đó cũng đúng là thứ yêu cầu (c) cần.
 
 Dù vậy, khác biệt cốt lõi giữa interface và abstract class vẫn còn. Interface **không có instance state**: mọi field trong interface đều ngầm là `public static final`, tức hằng số. Interface cũng **không có constructor**. Và một class implement được nhiều interface nhưng chỉ `extends` được **một** class. Vì default method không có state riêng, nó chỉ làm việc được bằng cách gọi các method khác của interface.
+
+**Bảng so sánh đầy đủ mà câu hỏi này chờ đợi.** Khi được hỏi "interface và abstract class khác nhau thế nào", hãy đi qua từng tiêu chí dưới đây (tính cho Java 9 trở lên):
+
+| Tiêu chí | Interface | Abstract class |
+|---|---|---|
+| Một class dùng được bao nhiêu cái | Implement **nhiều** interface | Chỉ `extends` **một** class |
+| Field | Chỉ hằng số (ngầm `public static final`) | Mọi loại field, kể cả instance field có state |
+| Constructor | Không có | Có (gọi qua `super(...)` từ class con) |
+| Method có thân | `default`, `static`, `private` | Mọi loại method |
+| Method abstract | Ngầm `public abstract` | Phải ghi rõ `abstract`; được `public`, `protected` hoặc package-private, không được `private` |
+| Mức truy cập của method | Mặc định `public` (riêng `private` từ Java 9) | Tùy ý: `public`, `protected`, package-private, `private` |
+| Ý nghĩa thiết kế | "Có khả năng làm gì" (can-do) | "Là một loại gì" (is-a), chia sẻ code và state |
+| Ví dụ trong JDK | `Comparable`, `Runnable`, `List` | `AbstractList`, `InputStream` |
+
+Đọc bảng theo hàng đầu tiên và hàng thứ hai: đó là hai khác biệt mà default method **không** xóa được, và cũng là hai lý do chính để chọn bên này hay bên kia. Phần 10.3 bàn cách chọn.
 
 Đoạn code dưới đây kết hợp cả hai, mỗi thứ đáp ứng một yêu cầu:
 
@@ -1812,7 +2077,24 @@ public abstract class AbstractGateway implements PaymentGateway {   // khung chu
 
 Đọc theo từng yêu cầu. Interface `PaymentGateway` là hợp đồng (a): service chỉ biết tới nó. Method `refund` được thêm sau dưới dạng default method (c): các cổng cũ không phải sửa gì, và cổng nào chưa hỗ trợ thì ném lỗi rõ ràng. Abstract class `AbstractGateway` là khung chung (b). Nó giữ state `audit`, thứ interface không thể có. Method `pay` của nó là một **Template Method**: định nghĩa sẵn thứ tự các bước, đánh dấu `final` để class con không đổi được thứ tự đó, và chừa lại các bước `doPay`, `sign` cho class con tự điền.
 
-**Overloading và overriding: hai quyết định ở hai thời điểm khác nhau.** Hai khái niệm này nghe giống nhau nhưng được quyết định vào hai thời điểm hoàn toàn khác nhau. Ví dụ sau cho thấy rõ:
+**Overloading và overriding là gì, và mỗi cái có quy tắc nào?** Đây là hai dạng **đa hình** (polymorphism) của Java: overloading là đa hình lúc biên dịch (compile-time, còn gọi là static polymorphism), overriding là đa hình lúc chạy (runtime, hay dynamic polymorphism). Trước khi xem chúng được chọn ra sao, cần nói được định nghĩa và quy tắc của từng cái:
+
+- **Overloading**: nhiều method **cùng tên trong cùng một class** (hoặc kế thừa từ cha), khác nhau ở danh sách tham số. Danh sách tham số được coi là khác nếu khác **số lượng**, khác **kiểu**, hoặc khác **thứ tự kiểu**. Chỉ khác **kiểu trả về**, khác tên tham số, hay khác checked exception thì **không** phải overload hợp lệ, mà là lỗi compile "already defined".
+- **Overriding**: class con định nghĩa lại một method **đã có ở class cha hoặc interface**, cùng tên và cùng danh sách tham số, để thay hành vi. Bốn quy tắc hợp lệ (cùng signature, kiểu trả về giống hoặc là kiểu con, không hẹp mức truy cập, không ném checked exception rộng hơn) được liệt kê ở mục 10.5.
+
+```java
+class Pricer {
+    BigDecimal price(Order o)                 { ... }   // bản gốc
+    BigDecimal price(Order o, Discount d)     { ... }   // overload: khác số lượng tham số
+    BigDecimal price(List<Order> batch)       { ... }   // overload: khác kiểu tham số
+    // int price(Order o) { ... }                       // LỖI compile: chỉ khác kiểu trả về
+}
+class VipPricer extends Pricer {
+    @Override BigDecimal price(Order o)       { ... }   // override: cùng signature, thay hành vi
+}
+```
+
+**Hai khái niệm này nghe giống nhau nhưng được quyết định vào hai thời điểm hoàn toàn khác nhau.** Ví dụ sau cho thấy rõ:
 
 ```java
 void print(Object o) { System.out.println("Object"); }
@@ -1872,6 +2154,17 @@ Vấn đề gốc là class con đã phụ thuộc vào **chi tiết cài đặt
 **Hỏi: Abstract class có constructor không, để làm gì?** Đáp: Có. Bạn không gọi trực tiếp nó bằng `new` được, nhưng constructor của class con gọi nó qua `super(...)` để khởi tạo state chung, như field `audit` ở trên. Một lưu ý quan trọng: đừng gọi method có thể bị override từ trong constructor của class cha. Lúc đó constructor của class con chưa chạy, nên các field của class con chưa được khởi tạo, và method override sẽ thấy chúng ở trạng thái null hoặc 0.
 
 **Hỏi: Quy tắc để override hợp lệ là gì?** Đáp: Có bốn quy tắc. Method phải cùng tên và cùng danh sách tham số. Kiểu trả về phải giống hệt, hoặc là kiểu con (gọi là **covariant return**). Mức truy cập không được hẹp hơn: cha là `public` thì con không được là `protected`. Và không được ném checked exception mới hoặc rộng hơn bản của cha. Gắn `@Override` để compiler kiểm tra tất cả những điều này.
+
+**Hỏi: Java có mấy mức truy cập, và "hẹp hơn" ở quy tắc trên nghĩa là gì?** Đáp: Có bốn mức, xếp từ rộng tới hẹp:
+
+1. **`public`**: mọi nơi đều thấy.
+2. **`protected`**: cùng package, cộng thêm class con ở package khác.
+3. **Package-private** (không ghi từ khóa nào, còn gọi là "default access"): chỉ các class **cùng package** thấy.
+4. **`private`**: chỉ bên trong chính class đó.
+
+"Hẹp hơn" nghĩa là đi xuống trong danh sách này. Class con override một method `protected` thì được giữ `protected` hoặc nới lên `public`, nhưng không được hạ xuống package-private. Lý do: code đang gọi method qua kiểu cha phải luôn gọi được, bất kể object thật là class con nào.
+
+> 💡 **Liên hệ .NET**: Java không có `internal` (giới hạn theo assembly); mức gần nhất là package-private, giới hạn theo **package**. Thêm một khác biệt dễ vấp: `protected` của Java rộng hơn của C#, vì nó cho cả class cùng package truy cập chứ không chỉ class con. Nếu không ghi gì, member trong C# mặc định là `private`, còn trong Java là package-private.
 
 **Hỏi: Interface có field được không?** Đáp: Chỉ có hằng số, vì mọi field trong interface ngầm là `public static final`. Việc dùng một interface chỉ để chứa hằng số (gọi là "constant interface") là một anti-pattern; hãy dùng một class `final` với constructor private, hoặc dùng enum.
 
@@ -2042,6 +2335,49 @@ Spring Boot 3.2 trở lên bật virtual thread bằng `spring.threads.virtual.e
 - **`final`** là từ khóa: biến không gán lại được, method không override được, class không kế thừa được. Field `final` còn có thêm một đảm bảo của Java Memory Model: sau khi constructor chạy xong, thread khác chắc chắn thấy giá trị đã khởi tạo của field đó, miễn là `this` không bị lọt ra ngoài sớm.
 - **`finally`** là khối luôn chạy sau try (mục 6).
 - **`finalize()`** là method mà GC gọi trước khi thu hồi object. Nó không đảm bảo thời điểm chạy, có thể làm object "sống lại", và làm chậm GC. Nó bị deprecated từ Java 9 và được đánh dấu để xóa ở Java 18 (JEP 421). Để dọn tài nguyên, hãy dùng try-with-resources hoặc `java.lang.ref.Cleaner`.
+
+**Q14. OOP có 4 tính chất nào? Cho ví dụ trong Java.** Câu này hay được hỏi để mở đầu buổi phỏng vấn. Liệt kê đủ bốn tên thì ai cũng làm được, nên interviewer muốn nghe bạn chỉ ra mỗi tính chất được Java hiện thực bằng cơ chế nào. Bốn tính chất đó là:
+
+1. **Đóng gói (Encapsulation):** giấu trạng thái bên trong object và chỉ cho bên ngoài thay đổi nó qua method có kiểm tra. Trong Java, việc này làm bằng field `private` cộng với method `public`. Mục đích không phải là "có getter/setter", mà là giữ cho object luôn hợp lệ (invariant).
+2. **Kế thừa (Inheritance):** class con dùng lại và mở rộng class cha bằng `extends`. Java chỉ cho kế thừa **một** class nhưng được implement **nhiều** interface. Khi kế thừa chỉ để dùng lại code thì nên thay bằng composition (Effective Java Item 18).
+3. **Đa hình (Polymorphism):** cùng một lời gọi, hành vi khác nhau tùy object thật. Có hai dạng. Đa hình lúc compile là overloading: compiler chọn method theo kiểu khai báo của tham số. Đa hình lúc chạy là overriding: JVM chọn method theo kiểu thật của object (mục 10).
+4. **Trừu tượng (Abstraction):** chỉ để lộ "làm được gì", giấu "làm thế nào". Trong Java, việc này làm bằng `interface` hoặc `abstract class`. Code gọi chỉ phụ thuộc vào hợp đồng đó.
+
+Một ví dụ nhỏ có đủ cả bốn tính chất:
+
+```java
+public interface PaymentGateway {                    // (4) trừu tượng: chỉ có hợp đồng
+    void charge(BigDecimal amount);
+}
+
+public abstract class BaseGateway implements PaymentGateway {
+    private BigDecimal totalCharged = BigDecimal.ZERO;   // (1) đóng gói: không ai sửa trực tiếp được
+
+    @Override
+    public final void charge(BigDecimal amount) {
+        if (amount.signum() <= 0) throw new IllegalArgumentException("amount phải > 0");  // giữ invariant
+        doCharge(amount);
+        totalCharged = totalCharged.add(amount);
+    }
+    protected abstract void doCharge(BigDecimal amount);
+}
+
+public class VnpayGateway extends BaseGateway {        // (2) kế thừa
+    @Override protected void doCharge(BigDecimal amount) { /* gọi API VNPay */ }
+}
+
+PaymentGateway g = new VnpayGateway();
+g.charge(new BigDecimal("100"));                     // (3) đa hình: JVM chạy doCharge của VnpayGateway
+```
+
+Đọc ví dụ theo từng tính chất:
+
+- Code gọi chỉ biết `PaymentGateway`, nên đổi sang MoMo không phải sửa dòng gọi nào. Đó là trừu tượng.
+- `totalCharged` là `private`, và chỉ tăng được qua `charge`, nơi đã chặn số tiền âm. Đó là đóng gói.
+- `VnpayGateway` dùng lại toàn bộ phần kiểm tra và cộng dồn của `BaseGateway`. Đó là kế thừa.
+- Dòng cuối khai báo kiểu `PaymentGateway` nhưng JVM gọi đúng `doCharge` của VNPay. Đó là đa hình lúc chạy.
+
+> 💡 **Liên hệ .NET**: bốn tính chất giống hệt C#. Khác biệt chính là ở đa hình. Method Java mặc định là virtual (muốn cấm override thì ghi `final`). C# thì ngược lại: method mặc định không virtual, phải ghi `virtual` và `override` mới override được.
 
 ---
 

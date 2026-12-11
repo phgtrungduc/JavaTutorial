@@ -48,7 +48,7 @@ Sau khi method chạy xong, DB có số dư mới. Một đồng nghiệp copy �
 
 Cả bốn hiện tượng ở trên chỉ giải thích được khi bạn biết Hibernate đang giữ gì trong bộ nhớ trong lúc transaction chạy, và nó quyết định sinh SQL vào lúc nào. Ta đi lần lượt: cấu trúc dữ liệu trước, rồi tới cách nó phát hiện thay đổi, rồi tới thời điểm ghi xuống DB.
 
-**Cần nhớ:** persistence context, snapshot, dirty checking, flush, và một ý: khi flush, Hibernate chạy INSERT → UPDATE → DELETE, không theo thứ tự code.
+**Cần nhớ:** persistence context, bốn trạng thái entity (transient/managed/detached/removed), snapshot, dirty checking, flush (mode `AUTO` mặc định, `readOnly` là `MANUAL`), và một ý: khi flush, Hibernate chạy INSERT → UPDATE → DELETE, không theo thứ tự code.
 
 **Persistence context là một cái map, không hơn.** Mỗi `EntityManager` (trong Hibernate gọi là `Session`) giữ riêng một persistence context. Bên trong, nó là một cái map: key là cặp **(class entity, id)**, value là object entity tương ứng. Người ta gọi kiểu cấu trúc này là **identity map**, vì nó đảm bảo mỗi row trong DB chỉ có một object đại diện.
 
@@ -78,6 +78,21 @@ Từ hai cấu trúc này, Hibernate có được bốn tính năng:
 | **Managed** | Đang nằm trong map (sau `persist()` hoặc load từ DB) | Có, dirty checking sẽ phát hiện khi flush |
 | **Detached** | Từng managed nhưng context đã đóng, hoặc bị `clear()`/`detach()` | Không, phải `merge()` |
 | **Removed** | Đã gọi `remove()`, đang chờ DELETE khi flush | Không áp dụng |
+
+**Method nào đưa entity từ trạng thái này sang trạng thái kia?** Bảng trên chỉ nói mỗi trạng thái nghĩa là gì; interviewer thường hỏi tiếp "gọi gì thì entity đổi trạng thái". Đoạn code dưới đi qua đủ bốn trạng thái theo đúng thứ tự một entity hay trải qua, mỗi dòng ghi chú trạng thái **sau** khi dòng đó chạy:
+
+```java
+Account acc = new Account("ACC-009", new BigDecimal("100.00")); // TRANSIENT: chỉ là object Java, map chưa biết
+em.persist(acc);              // MANAGED: được đặt vào map (với SEQUENCE thì đã có id, INSERT chờ tới flush)
+acc.deposit(new BigDecimal("50.00"));   // vẫn MANAGED: flush sẽ tự sinh UPDATE
+em.detach(acc);               // DETACHED: gỡ khỏi map (em.clear() gỡ tất cả; đóng EntityManager cũng vậy)
+acc.deposit(new BigDecimal("10.00"));   // không ai theo dõi: thay đổi này KHÔNG được lưu
+Account managed = em.merge(acc);        // merge trả về bản MANAGED khác; acc vẫn DETACHED (mục 2)
+em.remove(managed);           // REMOVED: DELETE nằm chờ tới flush
+em.persist(managed);          // gọi persist lên entity REMOVED thì nó quay lại MANAGED, huỷ DELETE đang chờ
+```
+
+Đọc từng bước: `persist` và `merge` là hai cửa **vào** map (khác nhau thế nào là chủ đề của mục 2); `detach`, `clear` và việc đóng `EntityManager` (trong Spring là lúc transaction kết thúc) là ba cửa **ra**; `remove` chỉ chạy được trên entity managed, nên muốn xoá entity detached phải `merge` trước. Ngoài ra, mọi entity bạn **load** bằng `find`, `getReference` hay một câu JPQL đều vào thẳng trạng thái managed. Khi không chắc một object đang ở trạng thái nào, gọi `em.contains(obj)`: `true` nghĩa là managed. So với EF Core, bốn trạng thái này tương ứng `Added`/`Unchanged`/`Modified` (managed), `Detached` và `Deleted`; điểm khác là JPA không có trạng thái "Modified" riêng, vì "đã sửa hay chưa" chỉ được tính ra lúc flush bằng snapshot.
 
 **Dirty checking: đi từng bước với giá trị thật.** "Dirty" nghĩa là "đã bị sửa so với lúc load", và **dirty checking** là việc Hibernate đi tìm những entity như vậy. Bảng dưới theo dõi test `PersistenceContextTest.dirtyChecking_...`: tài khoản id=1 đang có balance 1000.00, version 0, và ta nạp thêm 500. Hãy để ý cột SQL: suốt bước 2 và 3 không có câu ghi nào.
 
@@ -116,6 +131,19 @@ if ( loadedState != null ) {                              // không có snapshot
 2. **Trước một câu JPQL/HQL đụng tới bảng đang có thay đổi chưa flush.** Hibernate xem câu query đụng tới những bảng nào (tập bảng này gọi là **query space**), và chỉ flush nếu có việc đang chờ trên chính các bảng đó. Mục đích là để câu query thấy được những gì bạn vừa sửa trong cùng transaction.
 3. **Trước một native query** (SQL tự viết), khi Hibernate chạy dưới dạng JPA như trong Spring.
 4. **Khi bạn gọi tường minh** `em.flush()`, `repository.flush()` hoặc `saveAndFlush()`.
+
+**Có bốn flush mode, và mỗi cái thay đổi danh sách thời điểm trên.** JPA chuẩn chỉ định nghĩa hai giá trị (`FlushModeType.AUTO`, `FlushModeType.COMMIT`); Hibernate thêm hai giá trị nữa trong enum `FlushMode` của riêng nó. Bạn ít khi tự đặt, nhưng cần biết vì `readOnly = true` ngầm đổi sang một trong số này (xem bên dưới):
+1. **`AUTO`** (mặc định): flush trước commit, và trước những query cần thấy thay đổi đang chờ, đúng như bốn thời điểm vừa kể.
+2. **`COMMIT`**: chỉ flush lúc commit, không flush trước query. Query trong cùng transaction có thể **không thấy** thay đổi bạn vừa sửa, đổi lại bớt được những lần flush giữa chừng.
+3. **`MANUAL`** (chỉ Hibernate): không bao giờ tự flush, kể cả lúc commit; chỉ flush khi có người gọi `flush()`. Đây là mode mà Spring đặt cho transaction `readOnly`.
+4. **`ALWAYS`** (chỉ Hibernate): flush trước **mọi** query, kể cả query không đụng bảng có thay đổi. Đúng nhất nhưng tốn nhất.
+
+```java
+em.setFlushMode(FlushModeType.COMMIT);                         // API JPA: chỉ có AUTO và COMMIT
+em.unwrap(Session.class).setHibernateFlushMode(FlushMode.MANUAL); // API Hibernate: thêm MANUAL, ALWAYS
+```
+
+Dòng đầu đổi flush mode cho cả `EntityManager` qua API chuẩn; dòng hai phải "mở lớp vỏ" JPA bằng `unwrap` để lấy `Session` của Hibernate, vì `MANUAL` và `ALWAYS` không có trong JPA. Với EF Core, bạn có thể hình dung mọi thứ luôn chạy như `MANUAL`: không có gì xuống DB cho tới khi bạn gọi `SaveChanges()`.
 
 Log thật dưới đây chứng minh điểm 2 và 3. Thí nghiệm dùng entity `Coupon` có id sinh bằng SEQUENCE. Hãy theo dõi câu `insert` xuất hiện ở đâu:
 
@@ -295,7 +323,7 @@ Hệ thống hoá đơn dùng mã hoá đơn do nghiệp vụ sinh (`INV-2024-00
 
 Cả hai hiện tượng ở 2.1 đều bắt nguồn từ chỗ `save()` của Spring Data không phải một thao tác JPA, mà là một lớp bọc chọn giữa **hai** thao tác JPA rất khác nhau. Nên trước hết cần hiểu hai thao tác đó.
 
-**Cần nhớ:** `persist`, `merge`, `isNew` (id null hoặc version null là "mới"), `Persistable`, `getReferenceById`.
+**Cần nhớ:** `persist`, `merge`, `isNew` (id null hoặc version null là "mới"), `Persistable`, `getReferenceById`, `CascadeType` / `orphanRemoval`.
 
 **JPA có hai cách đưa object vào persistence context, và chúng khác nhau về bản chất:**
 - **`persist(entity)` dành cho entity mới.** Nó lấy **chính object** bạn truyền vào và đặt vào map của persistence context, từ đó object này thành managed. Method trả về `void`, vì không cần trả gì: object của bạn chính là object được quản lý. Nếu bạn lỡ truyền vào một entity detached (đã có id, từng thuộc context khác), Hibernate báo lỗi *"detached entity passed to persist"*.
@@ -375,6 +403,27 @@ Nhưng dòng cuối mới là điểm cần nhớ: `merged == detached` là `fal
 **`findById` khác `getReferenceById` thế nào?** Đây là một cặp hay bị hỏi kèm. `findById` chạy SELECT ngay (hoặc lấy từ first-level cache nếu đã có). `getReferenceById` (trong JPA là `em.getReference`) thì **không chạy SQL nào**. Nó chỉ trả về một **proxy**, tức một object giả đứng thay chỗ entity, chỉ biết mỗi id (cơ chế proxy sẽ giải thích kỹ ở [mục 3](#3-lazy-loading-lazyinitializationexception-và-open-session-in-view)). Log thật từ `LazyLoadingTest`: *"class thật của reference: com.tutorial.dataaccess.domain.Account$HibernateProxy, đã khởi tạo? false, số câu SQL = 0"*. Chỉ khi gọi `getAccountNo()` thì mới ra một câu SELECT.
 
 Công dụng chính của nó là gán khoá ngoại. Khi tạo lệnh mới, bạn chỉ cần `account_id` để ghi vào bảng lệnh, không cần biết gì khác về tài khoản. Viết `order.setAccount(accountRepository.getReferenceById(accountId))` thì Hibernate chỉ INSERT lệnh, không tốn SELECT tài khoản. Cái giá là nếu id không tồn tại, lỗi không lộ ra ngay: nó chỉ xuất hiện khi proxy được khởi tạo (`EntityNotFoundException`), hoặc khi DB kiểm tra khoá ngoại lúc INSERT.
+
+**Cascade: khi persist/merge/remove cha, thao tác có lan sang con không?** Tới giờ ta mới nói `persist` và `merge` trên **một** entity. Nhưng `TradeOrder` có danh sách `executions`; persist lệnh thì các lần khớp mới tạo có được persist theo không? Mặc định là **không**: JPA không lan thao tác nào qua quan hệ, trừ khi bạn khai báo `cascade` trên annotation quan hệ. **Có sáu kiểu cascade (`CascadeType`), mỗi kiểu ứng với một thao tác của `EntityManager`:**
+1. **`PERSIST`**: `persist(cha)` thì persist luôn các con mới.
+2. **`MERGE`**: `merge(cha)` thì merge luôn các con; đây là thứ làm `save()` một **aggregate** detached (một cụm cha và các con luôn được lưu cùng nhau, như lệnh và các lần khớp) lưu được cả con.
+3. **`REMOVE`**: `remove(cha)` thì remove luôn các con.
+4. **`REFRESH`**: `refresh(cha)` thì đọc lại cả con từ DB.
+5. **`DETACH`**: `detach(cha)` thì gỡ cả con khỏi persistence context.
+6. **`ALL`**: gồm cả năm kiểu trên.
+
+Đi kèm cascade còn một cờ riêng hay bị hỏi chung là **`orphanRemoval = true`**: con bị gỡ khỏi collection của cha (trở thành "mồ côi") thì bị DELETE, dù cha vẫn còn. Mapping thật trong module:
+
+```java
+// TradeOrder.java (module ví dụ)
+@OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+private List<Execution> executions = new ArrayList<>();
+
+@ManyToOne(fetch = FetchType.LAZY)        // KHÔNG cascade: lưu lệnh không được phép tạo/xoá tài khoản
+private Account account;
+```
+
+Đọc mapping này: lệnh **sở hữu** các lần khớp của nó (một lần khớp không có nghĩa khi đứng một mình), nên `ALL` cộng `orphanRemoval` là hợp lý: persist lệnh thì lần khớp mới được INSERT theo, xoá lệnh thì lần khớp bị xoá theo, `order.getExecutions().remove(e)` thì `e` bị DELETE. Ngược lại, tài khoản là dữ liệu sống độc lập, nên quan hệ `account` không có cascade nào. Quy tắc tóm gọn: **cascade đi từ cha xuống con trong một aggregate (`@OneToMany` composition), không bao giờ đi ngược lên qua `@ManyToOne`**. Sự cố 2 ở 2.4 là hậu quả cụ thể khi vi phạm quy tắc này. Với EF Core, khái niệm gần nhất là cascade delete cấu hình qua `OnDelete(DeleteBehavior.Cascade)`, nhưng EF tự đưa con mới vào change tracker khi bạn `Add(cha)`, còn JPA thì phải khai `PERSIST` mới làm vậy.
 
 ### 2.3. Vì sao thiết kế như vậy — trade-off
 
@@ -456,6 +505,20 @@ Trên máy dev chạy bình thường. Một bạn trong team đặt `spring.jpa
 **Cần nhớ:** LAZY/EAGER mặc định, proxy, `LazyInitializationException`, Open Session In View (`spring.jpa.open-in-view`), `JOIN FETCH` / `@EntityGraph`.
 
 **Mặc định của JPA (phải thuộc lòng).** Quy tắc dễ nhớ theo đuôi tên annotation: quan hệ kết thúc bằng **One** (`@ManyToOne`, `@OneToOne`) mặc định là **EAGER**, tức load ngay; quan hệ kết thúc bằng **Many** (`@OneToMany`, `@ManyToMany`) mặc định là **LAZY**. Trong code mẫu, `TradeOrder.account` được chủ động đặt `fetch = FetchType.LAZY` để đi ngược mặc định (lý do ở 3.3).
+
+**Có hai FetchType và bốn loại quan hệ, nên phải thuộc bốn mặc định:**
+
+```java
+@ManyToOne                 private Account account;        // mặc định EAGER  (đuôi "One")
+@OneToOne                  private Profile profile;        // mặc định EAGER  (đuôi "One")
+@OneToMany(mappedBy = "order") private List<Execution> executions; // mặc định LAZY (đuôi "Many")
+@ManyToMany                private Set<Tag> tags;          // mặc định LAZY   (đuôi "Many")
+@Basic                     private String symbol;          // cột thường: mặc định EAGER (lazy cần bytecode enhancement, xem 3.5)
+
+@ManyToOne(fetch = FetchType.LAZY) private Account account; // cách viết khuyến nghị: tự đặt LAZY cho quan hệ "One"
+```
+
+Bốn dòng đầu là bốn loại quan hệ với mặc định của chúng; dòng `@Basic` nhắc rằng cột thường cũng có FetchType nhưng gần như luôn được load cùng entity; dòng cuối là cách bạn sẽ viết trong code thật. Cần phân biệt rõ: **FetchType chỉ trả lời câu hỏi "load lúc nào"** (ngay hay khi chạm vào), còn **"load bằng câu SQL nào"** (JOIN trong cùng câu, query riêng, hay gom theo lô) là chuyện của cách bạn viết query, chủ đề của mục 4. So với EF Core thì ngược lại hẳn: EF không load navigation nào cả trừ khi bạn `Include()` hoặc bật lazy-loading proxies; JPA thì có quan hệ load ngay theo mặc định.
 
 **Với quan hệ đơn như `@ManyToOne`, chỗ trống được lấp bằng một proxy.** Khi load một `TradeOrder`, Hibernate đọc được cột `account_id = 1` trong row, nhưng không load `Account`. Thay vào đó, nó gán vào field `account` một **proxy**: một object "đóng thế" cho `Account`. Cụ thể, proxy là một class con của `Account` được sinh ra lúc chạy bằng thư viện sinh bytecode ByteBuddy (nên tên class có dạng `Account$HibernateProxy`). Proxy chỉ biết hai thứ: id của tài khoản, và tham chiếu tới Session đã tạo ra nó. Vì là class con, nó override mọi method của `Account`, nên mỗi lời gọi method trên proxy đều bị chặn lại và đi qua hai bước kiểm tra:
 
@@ -636,6 +699,14 @@ Máy dev có 10 lệnh: 11 câu SQL, vài mili giây, không ai để ý. Produc
 Mục 3 đã cho thấy mỗi collection lazy tự chạy một câu SELECT khi bị chạm vào. N+1 chỉ là hệ quả tự nhiên của điều đó khi bạn chạm vào collection của **từng phần tử** trong một danh sách. Ta xem hiện tượng trước, rồi đi qua bốn cách sửa, mỗi cách đánh đổi một thứ khác nhau.
 
 **Cần nhớ:** N+1, `JOIN FETCH`, `@EntityGraph`, `@BatchSize` / `default_batch_fetch_size`, DTO projection, và hai bẫy: phân trang kèm fetch collection, `MultipleBagFetchException`.
+
+**Có bốn cách sửa N+1, chia làm ba hướng.** Trước khi đi sâu, đây là danh sách để bạn trả lời được ngay câu "kể các cách sửa", mỗi cách một dòng code; phần dưới sẽ cho xem SQL thật và giới hạn của từng cách:
+1. **`JOIN FETCH` trong JPQL**: lấy cha và con trong một câu. `@Query("select o from TradeOrder o left join fetch o.executions")`
+2. **`@EntityGraph`**: khai báo cần fetch gì, không phải viết JPQL, gắn được lên derived query. `@EntityGraph(attributePaths = "executions") List<TradeOrder> findByStatus(Status s);`
+3. **Batch fetching**: không sửa query nào, Hibernate gom các lần lazy load thành `where order_id in (...)`. `spring.jpa.properties.hibernate.default_batch_fetch_size=50` hoặc `@BatchSize(size = 50)` trên collection.
+4. **DTO projection**: không dùng entity nữa, chỉ select đúng cột cần. `select new com.x.OrderSummary(o.id, o.symbol, count(e)) from TradeOrder o left join o.executions e group by ...`
+
+Cách 1 và 2 cùng một bản chất (một câu LEFT JOIN, nên chung hai bẫy ở cuối mục), cách 3 giảm N câu xuống N/size câu, cách 4 loại bỏ hẳn khả năng lazy load. Còn "đổi sang `FetchType.EAGER`" **không** phải là một cách sửa: như mục 3 đã nói, EAGER trên một câu JPQL vẫn sinh N query phụ.
 
 **Hiện tượng.** Log thật từ `NPlusOneTest`, với 10 lệnh, mỗi lệnh có 3 lần khớp:
 
@@ -859,6 +930,21 @@ Câu hỏi của mục này là: ai sinh ra id, và sinh vào lúc nào so với
 - **`TABLE`**: giả lập sequence bằng một bảng đếm, mỗi lần lấy id phải khoá dòng đếm. Chậm và gây tranh chấp giữa các transaction, nên tránh.
 - **`AUTO`**: để Hibernate tự chọn. Hibernate 6 chọn SEQUENCE cho id kiểu số, mặc định mỗi entity một sequence riêng tên `<entity>_SEQ`, bước nhảy 50. Trên DB không có sequence như MySQL, Hibernate **giả lập sequence bằng bảng**, tức là quay về đúng chi phí của `TABLE`.
 
+Trong code, năm chiến lược trên chỉ khác nhau ở tham số `strategy` (và kiểu của field id):
+
+```java
+@Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;   // DB sinh lúc INSERT
+@Id @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "tick_seq")
+@SequenceGenerator(name = "tick_seq", sequenceName = "tick_seq", allocationSize = 50)
+private Long id;                                                            // lấy từ sequence trước INSERT
+@Id @GeneratedValue(strategy = GenerationType.UUID) private UUID id;        // sinh trong Java
+@Id @GeneratedValue(strategy = GenerationType.TABLE) private Long id;       // bảng đếm, tránh dùng
+@Id @GeneratedValue private Long id;                                        // AUTO (mặc định khi không ghi strategy)
+@Id private String invoiceNo;                                               // không @GeneratedValue: id tự gán (mục 2)
+```
+
+Dòng cuối không phải một `GenerationType` mà là trường hợp thứ sáu hay gặp: không có `@GeneratedValue`, ứng dụng tự gán id (mã nghiệp vụ), chính là bẫy `isNew()` ở mục 2. Với người từ .NET: EF Core với SQL Server mặc định dùng cột IDENTITY cho khoá `int`, nhưng EF vẫn gom được INSERT vì nó dùng `OUTPUT INSERTED.Id` trong một lệnh nhiều dòng; Hibernate thì không làm vậy, nên lựa chọn chiến lược id ở JPA ảnh hưởng tới batch nhiều hơn hẳn.
+
 **Vì sao IDENTITY làm mất batch insert?** Hãy nhớ lại mục 1: persistence context là một map với key `(class, id)`. Ngay khi `persist()` trả về, entity phải đã nằm trong map, nghĩa là Hibernate **cần id ngay lúc đó**. Với SEQUENCE thì dễ, cứ lấy id trước rồi để INSERT chờ tới flush. Nhưng với IDENTITY, id chỉ có sau khi INSERT chạy xong. Hibernate không còn cách nào khác ngoài **chạy INSERT ngay trong `persist()`**. Cụ thể, việc INSERT của entity IDENTITY được đánh dấu là "early insert", tức chèn sớm, không chờ flush. Khi một việc INSERT được đưa vào hàng đợi thao tác, Hibernate rẽ hai nhánh:
 - **Nếu là IDENTITY (chèn sớm).** Hibernate chạy ngay những INSERT khác đang chờ (để giữ đúng thứ tự), rồi chạy luôn INSERT này, đọc id DB vừa sinh qua `getGeneratedKeys()` của JDBC, và đặt entity vào map với id đó.
 - **Nếu là SEQUENCE hoặc UUID.** Id đã có từ trước, nên INSERT chỉ được thêm vào danh sách chờ. Tới lúc flush, cả danh sách được gửi đi một lượt, và đó là lúc batch phát huy tác dụng.
@@ -1036,7 +1122,14 @@ Kết quả cuối phải là 1.300. Thực tế, log thật từ `OptimisticLoc
 
 Muốn chọn đúng cách chống, trước hết phải thấy chính xác tiền "biến mất" ở bước nào. Ta vẽ timeline của hai transaction, rồi lần lượt xem ba cách chặn: kiểm tra lúc ghi (optimistic), khoá lúc đọc (pessimistic), và gộp đọc-ghi vào một câu (atomic update).
 
-**Cần nhớ:** lost update, `@Version`, `ObjectOptimisticLockingFailureException`, `@Lock(PESSIMISTIC_WRITE)` (tức `SELECT ... FOR UPDATE`), `SKIP LOCKED`, atomic update.
+**Cần nhớ:** lost update, `@Version`, `ObjectOptimisticLockingFailureException`, `@Lock(PESSIMISTIC_WRITE)` (tức `SELECT ... FOR UPDATE`), `LockModeType`, `SKIP LOCKED`, atomic update.
+
+**Có ba cách chống lost update, khác nhau ở chỗ chặn xung đột vào lúc nào:**
+1. **Optimistic locking**: không khoá gì khi đọc, kiểm tra lúc ghi. `@Version private Long version;` → `update ... where id=? and version=?`
+2. **Pessimistic locking**: khoá row ngay lúc đọc tới khi commit. `@Lock(LockModeType.PESSIMISTIC_WRITE)` → `select ... for update`
+3. **Atomic conditional update**: không đọc lên Java, để DB tính trong một câu. `update stock set qty = qty - 1 where id = ? and qty > 0`
+
+Ba cách này không loại trừ nhau; phần dưới đi qua từng cách bằng timeline thật, và bảng ở 6.3 so sánh khi nào dùng cách nào.
 
 **Timeline lost update, khi không có cơ chế khoá nào:**
 
@@ -1121,6 +1214,24 @@ Khác với optimistic, ở đây không ai thất bại và không ai phải re
 - **`PESSIMISTIC_READ`** là khoá chia sẻ (`for share` trên PostgreSQL và MySQL 8): nhiều người đọc cùng giữ được một lúc, nhưng người muốn ghi phải chờ tất cả nhả ra.
 - **Hint `jakarta.persistence.lock.timeout`** điều khiển chuyện chờ. Giá trị `0` được dịch thành `NOWAIT`: không chờ, row đang bị khoá thì lỗi ngay. Giá trị `-2` được dịch thành `SKIP LOCKED`: bỏ qua những row đang bị khoá, chỉ lấy row còn trống. Giá trị dương thì tuỳ DB: Oracle có cú pháp `for update wait 5`, còn PostgreSQL và H2 không có cú pháp chờ N giây trong câu SQL, nên thời gian chờ do cấu hình của DB quyết định.
 - **Mặc định mỗi DB chờ bao lâu rất khác nhau.** PostgreSQL chờ **vô hạn** nếu bạn không đặt `lock_timeout`; khi có đặt và hết hạn, nó báo *"canceling statement due to lock timeout"* (SQLState `55P03`). MySQL InnoDB chờ theo `innodb_lock_wait_timeout`, mặc định **50 giây**, rồi báo lỗi 1205 *"Lock wait timeout exceeded; try restarting transaction"*. H2 chỉ chờ khoảng 1–2 giây. Ở tầng Spring, mọi lỗi này được dịch thành một lớp con của `PessimisticLockingFailureException`, thường là `CannotAcquireLockException`.
+
+**Tổng hợp: JPA có sáu lock mode (`LockModeType`) đáng nhớ, ba optimistic và ba pessimistic.** `PESSIMISTIC_WRITE` và `PESSIMISTIC_READ` vừa gặp ở trên chỉ là hai trong số đó; interviewer hay hỏi "còn những mode nào nữa". Bạn truyền chúng qua `@Lock` trên method repository, hoặc `em.find(Account.class, id, LockModeType.X)`, hoặc `em.lock(entity, LockModeType.X)`:
+1. **`NONE`** (mặc định): không khoá gì thêm; nếu entity có `@Version` thì UPDATE vẫn kiểm tra version như thường.
+2. **`OPTIMISTIC`** (tên cũ `READ`): kiểm tra version ngay cả khi bạn **chỉ đọc** entity. Lúc commit, Hibernate chạy thêm `select version from accounts where id=?`; version đã đổi thì ném lỗi optimistic lock. Dùng khi quyết định của bạn dựa trên một entity mà bạn không sửa. Hai mode optimistic đều đòi entity có `@Version`.
+3. **`OPTIMISTIC_FORCE_INCREMENT`** (tên cũ `WRITE`): tăng version của entity lúc commit dù bạn không sửa field nào của nó. Dùng để "khoá" cả một aggregate qua entity gốc (gặp lại ở 6.5).
+4. **`PESSIMISTIC_READ`**: khoá chia sẻ, `select ... for share`.
+5. **`PESSIMISTIC_WRITE`**: khoá độc quyền, `select ... for update`.
+6. **`PESSIMISTIC_FORCE_INCREMENT`**: `for update` và tăng version luôn, để cả những luồng chỉ dùng optimistic cũng thấy có người đã ghi.
+
+```java
+@Lock(LockModeType.OPTIMISTIC)                       // chỉ đọc tỷ giá, nhưng muốn chắc nó không đổi tới lúc commit
+Optional<FxRate> findByCurrency(String currency);
+
+Account acc = em.find(Account.class, 1L, LockModeType.PESSIMISTIC_WRITE);   // select ... for update
+em.lock(order, LockModeType.OPTIMISTIC_FORCE_INCREMENT);                   // tăng version của lệnh khi commit
+```
+
+Ví dụ đầu: tính phí theo tỷ giá, bạn không sửa tỷ giá nhưng nếu ai đó đổi nó giữa chừng thì phép tính sai; `OPTIMISTIC` biến tình huống đó thành exception lúc commit. Ví dụ hai là cách viết `FOR UPDATE` không qua Spring Data. Ví dụ ba dùng khi bạn sửa các lần khớp con nhưng muốn version của lệnh cha cũng tăng, để người đang cầm version cũ của lệnh bị từ chối.
 
 `SKIP LOCKED` có một ứng dụng kinh điển: **hàng đợi job với nhiều worker**. Mỗi worker chạy `select * from jobs where status='NEW' order by id limit 10 for update skip locked`. Worker đầu khoá 10 job đầu; worker thứ hai bỏ qua 10 job đang bị khoá và lấy 10 job tiếp theo. Không ai lấy trùng, và không ai phải chờ ai.
 
@@ -1231,6 +1342,24 @@ Cùng một service chuyển khoản viết bằng Spring, `@Transactional` mặ
 Isolation (mức cô lập) trả lời câu hỏi: trong lúc transaction của tôi đang chạy, tôi thấy được bao nhiêu thay đổi của các transaction khác? Mức càng cao thì càng ít thấy, càng an toàn, nhưng càng tốn. Để hiểu mỗi mức chặn được gì, trước hết cần biết những **anomaly** (hiện tượng sai) có thể xảy ra. Ta đi qua từng cái bằng timeline, cùng dùng bảng tài khoản id=1, balance 1000.
 
 **Cần nhớ:** bốn mức isolation và mặc định (MySQL: REPEATABLE READ, PostgreSQL: READ COMMITTED), MVCC và snapshot, consistent read vs current read, write skew.
+
+**Có năm anomaly cần biết, và bốn mức isolation.** Đây là hai danh sách interviewer chờ bạn kể ra trước tiên; phần còn lại của mục giải thích từng cái bằng timeline:
+1. **Dirty read**: đọc phải dữ liệu người khác **chưa commit**.
+2. **Non-repeatable read**: đọc lại **cùng một dòng**, ra giá trị khác.
+3. **Phantom read**: chạy lại **cùng một điều kiện**, có dòng mới xuất hiện hoặc biến mất.
+4. **Lost update**: hai bên cùng đọc rồi cùng ghi, bên sau đè mất kết quả bên trước.
+5. **Write skew**: hai bên ghi **hai dòng khác nhau** dựa trên cùng một điều kiện đã đọc, gộp lại thì vi phạm quy tắc nghiệp vụ.
+
+Ba anomaly đầu là thứ chuẩn SQL dùng để định nghĩa bốn mức isolation, từ lỏng tới chặt: **READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE**. Hai anomaly sau không có trong định nghĩa chuẩn, và chính chúng là chỗ các DB cư xử khác nhau. Trong Spring, bạn chọn mức bằng enum `Isolation`, có thêm giá trị thứ năm là `DEFAULT`:
+
+```java
+@Transactional                                           // = Isolation.DEFAULT: không đụng vào connection, dùng mặc định của DB
+@Transactional(isolation = Isolation.READ_COMMITTED)
+@Transactional(isolation = Isolation.REPEATABLE_READ)
+@Transactional(isolation = Isolation.SERIALIZABLE)       // (READ_UNCOMMITTED cũng có nhưng gần như không ai dùng)
+```
+
+Dòng đầu là lý do của bài toán ở 7.1: không ghi gì nghĩa là "theo DB", nên cùng một code chạy ở REPEATABLE READ trên MySQL nhưng READ COMMITTED trên PostgreSQL. Với EF Core, tương đương là `Database.BeginTransaction(IsolationLevel.RepeatableRead)` hoặc `TransactionScope`, và SQL Server mặc định cũng là READ COMMITTED.
 
 **Dirty read: đọc phải dữ liệu chưa commit.** T1 đọc được giá trị T2 vừa ghi nhưng chưa commit; sau đó T2 rollback, và T1 đã dùng một con số chưa từng tồn tại:
 
@@ -1371,7 +1500,7 @@ Có ba cách: atomic update (`set qty = qty - 1`), `SELECT ... FOR UPDATE` trư�
 Ý tưởng chung là biến một xung đột "ngầm" thành xung đột trên **cùng một dòng**, để khoá bình thường bắt được. Có ba cách. Một là khoá chính tập dòng đang được kiểm tra: cả hai transaction đều chạy `select ... from on_call where shift=1 for update`; bên sau phải chờ, và khi được đi tiếp thì đếm lại chỉ còn 1, nên không cho nghỉ. Hai là "vật chất hoá" xung đột bằng một dòng đại diện: ví dụ bảng `shifts` có một dòng cho ca 1, và mọi thay đổi liên quan tới ca phải khoá dòng đó trước. Ba là dùng ràng buộc của DB, nếu quy tắc biểu diễn được bằng constraint.
 
 **Hỏi: `@Transactional(isolation = ...)` có tác dụng với transaction đang chạy không?**
-Không. Isolation chỉ được áp dụng lúc **bắt đầu** một transaction mới. Một method `REQUIRED` tham gia vào transaction có sẵn sẽ chạy ở mức của transaction bên ngoài, và Spring im lặng bỏ qua khai báo của bạn (chỉ báo lỗi nếu bật `validateExistingTransaction`). Muốn có mức riêng thì phải mở transaction mới bằng `REQUIRES_NEW`, với cái giá là chiếm thêm một connection ([mục 9](#9-connection-pool-hikaricp)).
+Không. Isolation chỉ được áp dụng lúc **bắt đầu** một transaction mới. Propagation mặc định của `@Transactional` là `REQUIRED`, nghĩa là "đã có transaction thì tham gia vào, chưa có thì mở mới". Một method `REQUIRED` tham gia vào transaction có sẵn sẽ chạy ở mức của transaction bên ngoài, và Spring im lặng bỏ qua khai báo của bạn (chỉ báo lỗi nếu bật `validateExistingTransaction`). Muốn có mức riêng thì phải mở transaction mới bằng `REQUIRES_NEW`, với cái giá là chiếm thêm một connection ([mục 9](#9-connection-pool-hikaricp)).
 
 **Hỏi: Đọc ở READ COMMITTED qua JPA có luôn thấy dữ liệu mới không?**
 Không, với những entity đã nằm trong persistence context. `find` lấy thẳng từ map; JPQL thì có đọc dòng mới từ DB nhưng Hibernate vẫn giữ object cũ. Phải gọi `refresh()` hoặc `clear()`. Đây cũng là lý do thí nghiệm isolation bằng JPA rất dễ cho ra kết luận sai.
@@ -1415,7 +1544,36 @@ Bảng 50 triệu dòng, query mất 4 giây. Đội đã có index trên `statu
 
 Để biết vì sao index trên `status` vô dụng còn một composite index lại giải được bài toán, cần hình dung index nằm trên đĩa trông ra sao. Mọi quy tắc "cột nào trước, cột nào sau" đều suy ra được từ đó.
 
-**Cần nhớ:** B+tree, composite index và quy tắc leftmost prefix, covering index, `EXPLAIN (ANALYZE)`, sargable.
+**Cần nhớ:** B+tree, composite index và quy tắc leftmost prefix, covering index, clustered vs secondary, `EXPLAIN (ANALYZE)`, sargable.
+
+**Câu "có những loại index nào" có hai cách trả lời, và nên nói cả hai.** Cách thứ nhất phân loại theo **cấu trúc dữ liệu** bên dưới, tức index được cất trên đĩa ra sao; cách thứ hai phân loại theo **cách bạn định nghĩa** index (trên cột nào, ràng buộc gì). Một index cụ thể luôn có một thuộc tính ở mỗi cách, ví dụ "một B-tree, unique, composite".
+
+Theo cấu trúc dữ liệu, có năm loại hay gặp:
+1. **B-tree (B+tree)**: mặc định của PostgreSQL và InnoDB, phục vụ `=`, khoảng, `ORDER BY`, `LIKE 'abc%'`. Gần như mọi index bạn tạo là loại này; phần lớn mục này nói về nó.
+2. **Hash**: chỉ phục vụ `=`. PostgreSQL có (`USING hash`); InnoDB không cho tạo, chỉ tự dùng nội bộ (adaptive hash index).
+3. **GIN** (PostgreSQL): index "ngược", mỗi phần tử trỏ về các dòng chứa nó; dùng cho cột mảng, `jsonb` (`@>`), full-text search. MySQL có `FULLTEXT` cho mục đích tìm kiếm văn bản.
+4. **GiST / SP-GiST** (PostgreSQL): cho dữ liệu hình học, khoảng (range), tìm gần đúng; MySQL có `SPATIAL` index (R-tree) cho dữ liệu địa lý.
+5. **BRIN** (PostgreSQL): chỉ lưu min/max cho mỗi khối trang, cực nhỏ, hợp với bảng rất lớn mà dữ liệu tăng theo thời gian (log, sự kiện).
+
+Theo cách định nghĩa, có sáu khái niệm cần gọi đúng tên, cả sáu đều được giải thích kỹ ở phần dưới:
+1. **Unique index**: không cho hai dòng trùng giá trị; khoá chính và ràng buộc `UNIQUE` được DB hiện thực bằng chính loại này.
+2. **Composite index**: index trên nhiều cột, tuân theo quy tắc leftmost prefix.
+3. **Covering index**: index chứa đủ mọi cột query cần, nên không phải đọc bảng.
+4. **Partial index** (PostgreSQL): chỉ index những dòng thoả một điều kiện.
+5. **Expression / functional index**: index trên một biểu thức như `LOWER(email)`.
+6. **Clustered và secondary (non-clustered)**: clustered index là index mà lá chứa luôn dòng dữ liệu, nên bảng được sắp theo nó (InnoDB: chính là khoá chính); secondary là mọi index khác.
+
+```sql
+CREATE UNIQUE INDEX ux_accounts_no     ON accounts (account_no);                        -- unique
+CREATE INDEX ix_orders_cust_status_dt  ON trade_orders (customer_id, status, created_at); -- composite
+CREATE INDEX ix_orders_cover           ON trade_orders (customer_id, status) INCLUDE (symbol); -- covering (PostgreSQL 11+)
+CREATE INDEX ix_orders_open            ON trade_orders (customer_id) WHERE status = 'NEW';     -- partial (PostgreSQL)
+CREATE INDEX ix_users_email_lower      ON users (LOWER(email));                          -- expression
+CREATE INDEX ix_events_payload         ON events USING gin (payload);                    -- GIN cho jsonb (PostgreSQL)
+CREATE INDEX ix_logs_created_brin      ON logs USING brin (created_at);                  -- BRIN (PostgreSQL)
+```
+
+Năm câu đầu đều tạo B-tree (không ghi `USING` thì mặc định là B-tree), chỉ khác cách định nghĩa; hai câu cuối đổi hẳn cấu trúc dữ liệu. Phía JPA, bạn khai index bằng `@Table(indexes = @Index(name = "...", columnList = "customer_id, status, created_at"))`, nhưng annotation này chỉ có tác dụng khi Hibernate tự sinh schema; ở production index nên nằm trong migration Flyway/Liquibase. Người từ SQL Server cần chú ý một khác biệt: SQL Server cho bạn chọn clustered index tuỳ ý, còn InnoDB luôn cluster theo khoá chính và PostgreSQL không có clustered index thường trực (lệnh `CLUSTER` chỉ sắp lại bảng một lần).
 
 **Index là một cây B+tree.** Loại index mặc định của cả PostgreSQL lẫn InnoDB là B+tree, một cây luôn cân bằng (mọi lá cách gốc cùng số tầng). Mỗi nút của cây là một **trang** trên đĩa, tức một khối có kích thước cố định mà DB đọc/ghi một lần:
 
@@ -1623,6 +1781,24 @@ Exception ném ra là `SQLTransientConnectionException` với thông điệp *".
 | `keepalive-time` | 120.000 ms (2 phút) ở bản 6.x | Ping connection rảnh để không bị cắt ngầm |
 | `leak-detection-threshold` | 0 (tắt) | Bật thì tối thiểu 2.000 ms, nhỏ hơn thì bị tự tắt |
 
+**Trong file cấu hình thật, các tham số trên trông thế nào?** Bảng chỉ liệt kê mặc định; dưới đây là một cấu hình điển hình cho một service REST chịu tải, kèm lý do của từng con số:
+
+```yaml
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 10            # tính từ số core DB server × số instance, KHÔNG theo số thread
+      minimum-idle: 10                 # = max: pool cố định, không phải mở connection lúc đang bận
+      connection-timeout: 3000         # 3 giây thay vì 30: thất bại nhanh, không dồn hàng đợi thread
+      max-lifetime: 1500000            # 25 phút: ngắn hơn timeout của DB/firewall (ví dụ 30 phút)
+      keepalive-time: 120000           # ping connection rảnh mỗi 2 phút để firewall không cắt ngầm
+      leak-detection-threshold: 60000  # cảnh báo connection bị giữ quá 60 giây, kèm stack trace chỗ mượn
+  jpa:
+    open-in-view: false                # OSIV giữ connection suốt request (mục 3)
+```
+
+Mỗi dòng ứng với một sự cố ở 9.4: `connection-timeout` ngắn để lỗi pool cạn lộ ra trong vài giây thay vì treo 30 giây; `max-lifetime` và `keepalive-time` chống "Communications link failure" buổi sáng; `leak-detection-threshold` chỉ ra chỗ giữ connection quá lâu; tắt OSIV loại bỏ một nguồn giữ connection phổ biến. Với .NET, pool nằm sẵn trong ADO.NET và cấu hình bằng connection string (`Max Pool Size=100` là mặc định của SqlClient); Java tách pool thành một thư viện riêng, nên mới có cả một nhóm tham số như thế này.
+
 **Pool cạn vì `REQUIRES_NEW`: thí nghiệm thật.** Ngoài I/O chậm, có một cách làm cạn pool rất khó nhận ra. `REQUIRES_NEW` là kiểu propagation buộc Spring mở một transaction **mới, độc lập** cho method bên trong, kể cả khi đang có transaction bên ngoài. Thí nghiệm: pool chỉ 1 connection, `connection-timeout=2000`, transaction ngoài gọi một transaction `REQUIRES_NEW` bên trong:
 
 ```java
@@ -1725,7 +1901,38 @@ Một dev mới sửa tên field `status` thành `orderStatus` trong entity và 
 
 Bạn chỉ viết một interface, nhưng lúc chạy lại có một object thật để gọi. Câu hỏi của mục này là object đó được dựng thế nào, và một lời gọi method đi qua những tầng nào trước khi thành SQL. Biết được điều đó thì cả ba hiện tượng ở 10.1 đều có lời giải.
 
-**Cần nhớ:** JDK dynamic proxy, `SimpleJpaRepository`, derived query (phân tích lúc khởi động), `@Query` / `@Modifying`, projection, và một ý: repository mặc định `@Transactional(readOnly = true)`.
+**Cần nhớ:** `JpaRepository` và cây interface của nó, JDK dynamic proxy, `SimpleJpaRepository`, derived query (phân tích lúc khởi động), `@Query` / `@Modifying`, projection, và một ý: repository mặc định `@Transactional(readOnly = true)`.
+
+**Bạn kế thừa interface nào? Cây repository có sáu tầng.** Trước khi hỏi "implementation ở đâu ra", cần biết bạn đang khai báo cái gì. Spring Data 3.x có các interface sau, mỗi tầng thêm một nhóm method:
+1. **`Repository<T, ID>`**: interface đánh dấu, không có method nào. Kế thừa nó khi bạn chỉ muốn lộ ra đúng vài method tự khai báo.
+2. **`CrudRepository<T, ID>`**: CRUD cơ bản: `save`, `saveAll`, `findById`, `existsById`, `findAll`, `count`, `deleteById`, `delete`...; các method trả nhiều phần tử trả về `Iterable`.
+3. **`ListCrudRepository<T, ID>`** (từ 3.0): như trên nhưng trả về `List` thay cho `Iterable`.
+4. **`PagingAndSortingRepository<T, ID>`**: `findAll(Sort)` và `findAll(Pageable)`; từ 3.0 **không còn** kế thừa `CrudRepository` (bẫy ở 10.5).
+5. **`ListPagingAndSortingRepository<T, ID>`** (từ 3.0): như trên nhưng trả `List`.
+6. **`JpaRepository<T, ID>`**: gộp tầng 3 và 5, thêm các method riêng của JPA: `flush`, `saveAndFlush`, `saveAllAndFlush`, `deleteAllInBatch`, `getReferenceById`, và cả Query by Example.
+
+```java
+public interface TradeOrderRepository extends JpaRepository<TradeOrder, Long> {   // cách phổ biến nhất (module dùng đúng cách này)
+    List<TradeOrder> findByStatus(Status status);                                   // + method tự khai báo
+}
+interface AuditReadOnlyRepo extends Repository<AuditEvent, Long> {                  // chỉ lộ ra đúng 2 method, không có save/delete
+    Optional<AuditEvent> findById(Long id);
+    List<AuditEvent> findTop10ByOrderByIdDesc();
+}
+```
+
+Cách thứ nhất cho bạn toàn bộ CRUD miễn phí; cách thứ hai dùng khi muốn repository chỉ-đọc thật sự, vì method nào không khai báo thì không tồn tại để ai gọi nhầm. Cả hai cùng được dựng bằng cơ chế proxy bên dưới. So với EF Core, `JpaRepository` gần với một `DbSet<T>` được bọc sẵn thành repository, nhưng ở EF bạn tự viết repository (hoặc dùng thẳng `DbSet`), còn Spring Data **sinh** implementation từ interface.
+
+**Có bảy cách viết query trong Spring Data JPA**, từ ít code tới nhiều quyền kiểm soát:
+1. **Derived query**: suy ra từ tên method. `List<TradeOrder> findBySymbolAndStatusOrderByIdDesc(String symbol, Status status);`
+2. **`@Query` với JPQL**: `@Query("select o from TradeOrder o where o.quantity > :q") List<TradeOrder> big(@Param("q") int q);`
+3. **`@Query` native SQL**: `@Query(value = "select * from trade_orders where symbol = ?1", nativeQuery = true)`; dùng khi cần cú pháp riêng của DB (window function, `for update skip locked`...).
+4. **Named query**: `@NamedQuery(name = "TradeOrder.findOpen", query = "...")` đặt trên entity; Spring Data tự ghép theo tên method `findOpen`. Ít dùng ngày nay.
+5. **Specification (Criteria API)**: ghép điều kiện động lúc chạy, cho màn hình tìm kiếm nhiều bộ lọc tuỳ chọn (xem "Các câu hỏi nhanh").
+6. **Query by Example**: truyền một entity mẫu, field nào khác null thành điều kiện. `orders.findAll(Example.of(probe))`.
+7. **Custom implementation (fragment)**: tự viết bằng `EntityManager`, `JdbcTemplate` hoặc Querydsl/jOOQ khi các cách trên không đủ (10.5).
+
+Với derived query, phần sau `By` ghép từ **tên thuộc tính** và **từ khoá**. Những từ khoá hay dùng nhất: `And`, `Or`, `Between`, `LessThan`/`GreaterThanEqual`, `Before`/`After`, `Like`/`Containing`/`StartingWith`, `In`, `IsNull`/`IsNotNull`, `True`/`False`, `IgnoreCase`, `OrderBy...Asc/Desc`, cùng tiền tố `Top5`/`First`/`Distinct`. Ví dụ `findByStatusInAndCreatedAtBetween(List<Status> s, Instant from, Instant to)` thành `where status in (...) and created_at between ? and ?`. Phần còn lại của mục này giải thích interface bạn viết biến thành object chạy được như thế nào, và tên method biến thành SQL ra sao.
 
 **Lúc khởi động, Spring Data dựng một proxy cho mỗi interface.** Spring Boot tự bật `@EnableJpaRepositories` và quét package của ứng dụng để tìm những interface kế thừa `Repository` (log thật: *"Bootstrapping Spring Data JPA repositories in DEFAULT mode. ... Found 5 JPA repository interfaces."*). Với mỗi interface, nó đăng ký một factory chuyên tạo bean repository, và factory này lắp ráp object thật như một dây chuyền:
 1. **Tạo target.** Với JPA, target là một object `SimpleJpaRepository`, class có sẵn trong Spring Data chứa code thật cho mọi method CRUD (`save`, `findById`, `findAll`, `delete`...).
@@ -1955,3 +2162,8 @@ Trả lời thành tiếng từng câu, trong khoảng 1–2 phút, rồi mở l
 18. Gặp `Connection is not available, request timed out after 30000ms`, bạn chẩn đoán theo thứ tự nào? Vì sao `REQUIRES_NEW` có thể làm pool deadlock? → [mục 9](#9-connection-pool-hikaricp)
 19. Interface repository thành object chạy được bằng cách nào? Derived query được phân tích lúc nào? → [mục 10.2](#102-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
 20. Vì sao `deleteBy...` derived chậm với dữ liệu lớn, và `@Modifying` khác gì? → [mục 10.4](#104-khi-chạy-thật-production-lỗi-hay-gặp-triệu-chứng-cách-phát-hiện-cách-sửa)
+21. Kể bốn trạng thái entity và method nào chuyển giữa chúng; kể bốn flush mode. → [mục 1.2](#12-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+22. Kể sáu `CascadeType`; `orphanRemoval` khác `REMOVE` ở đâu; vì sao không cascade qua `@ManyToOne`? → [mục 2](#2-save-persist-hay-merge)
+23. Kể sáu `LockModeType`; khi nào dùng `OPTIMISTIC` cho entity bạn chỉ đọc? → [mục 6.2](#62-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+24. Kể các loại index theo cấu trúc dữ liệu và theo cách định nghĩa. → [mục 8.2](#82-bên-trong-hoạt-động-thế-nào--đi-từng-bước)
+25. Kể các tầng interface repository và bảy cách viết query trong Spring Data JPA. → [mục 10.2](#102-bên-trong-hoạt-động-thế-nào--đi-từng-bước)

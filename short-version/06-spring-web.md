@@ -52,7 +52,7 @@ public record PlaceOrderRequest(
 - [4. Xử lý exception: chuỗi HandlerExceptionResolver và ProblemDetail](#4-xử-lý-exception-chuỗi-handlerexceptionresolver-và-problemdetail)
 - [5. Filter vs HandlerInterceptor vs AOP](#5-filter-vs-handlerinterceptor-vs-aop)
 - [6. Thread-per-request, Tomcat thread pool và cascading failure](#6-thread-per-request-tomcat-thread-pool-và-cascading-failure)
-- [7. Thiết kế REST ở mức senior](#7-thiết-kế-rest-ở-mức-senior)
+- [7. Thiết kế REST: HTTP method, idempotency, phân trang, status code, versioning](#7-thiết-kế-rest-http-method-idempotency-phân-trang-status-code-versioning)
 
 **Phần B — WebFlux và Reactor**
 
@@ -432,7 +432,43 @@ Một ngày, team thêm thư viện xuất báo cáo, thư viện này kéo theo
 
 Ở mục 1, bước 4 "gọi controller" được nói lướt qua. Thật ra bên trong bước đó có ba việc: dựng từng tham số cho method controller (bước A), đọc body JSON thành object (bước B), và sau khi controller trả về thì chọn định dạng để ghi response (bước C). Ba việc này dùng chung một kiểu cơ chế: một **danh sách ứng viên được duyệt theo thứ tự, ai nhận trước thì thắng**.
 
-**Cần nhớ:** argument resolver (`HandlerMethodArgumentResolver`), `HttpMessageConverter`, content negotiation (`Content-Type` khi đọc, `Accept` khi ghi), `ResponseBodyAdvice` / `RequestBodyAdvice`, và cặp mã lỗi 415 / 406.
+**Cần nhớ:** argument resolver (`HandlerMethodArgumentResolver`), `HttpMessageConverter`, content negotiation (`Content-Type` khi đọc, `Accept` khi ghi), `ResponseBodyAdvice` / `RequestBodyAdvice`, và cặp mã lỗi 415 / 406, cùng bảy annotation lấy dữ liệu từ request (`@PathVariable`, `@RequestParam`, `@RequestHeader`, `@CookieValue`, `@RequestBody`, `@ModelAttribute`, `@RequestPart`).
+
+**Trước khi vào cơ chế: controller lấy dữ liệu từ request bằng những annotation nào?** Đây là câu hỏi nền mà interviewer hay hỏi trước ("liệt kê các cách nhận tham số trong controller"), và mọi phân tích phía dưới đều xoay quanh việc Spring xử lý từng annotation này ra sao. Một HTTP request có năm chỗ chứa dữ liệu: đường dẫn URL, query string, header (kể cả cookie), body, và form multipart. **Có bảy annotation chính, mỗi cái đọc từ một chỗ:**
+
+1. **`@PathVariable`** đọc một đoạn của đường dẫn. Với `GET /api/v1/orders/42`, biến `{id}` nhận `42`.
+2. **`@RequestParam`** đọc query string (`?symbol=FPT&page=0`) hoặc field của form `application/x-www-form-urlencoded`. Có `required`, `defaultValue`.
+3. **`@RequestHeader`** đọc một header, như `Idempotency-Key` trong ví dụ đặt lệnh.
+4. **`@CookieValue`** đọc một cookie theo tên.
+5. **`@RequestBody`** đọc **toàn bộ body** (thường là JSON) thành một object, qua `HttpMessageConverter` (bước B bên dưới). Mỗi method chỉ có tối đa một tham số loại này.
+6. **`@ModelAttribute`** tạo một object rồi gán các field của nó từ query param hoặc form field (gọi là *data binding*). Đây là cách nhận một bộ lọc nhiều field mà không cần body.
+7. **`@RequestPart`** (hoặc `@RequestParam` với kiểu `MultipartFile`) đọc một phần của request `multipart/form-data`, dùng cho upload file.
+
+Ngoài bảy annotation, controller còn nhận được một số kiểu **không cần annotation** vì Spring nhận ra chúng theo kiểu: `HttpServletRequest`/`HttpServletResponse`, `Principal` (người dùng đã đăng nhập), `Locale`, `UriComponentsBuilder`, và `HttpEntity<T>`/`RequestEntity<T>` (body cộng toàn bộ header).
+
+Một method minh họa đủ các loại, đặt trong `OrderController` của ví dụ:
+
+```java
+@PostMapping("/{id}/attachments")
+public ResponseEntity<Void> attach(
+        @PathVariable long id,                                        // 1. /api/v1/orders/42/attachments -> 42
+        @RequestParam(defaultValue = "false") boolean overwrite,      // 2. ?overwrite=true
+        @RequestHeader("Idempotency-Key") String idemKey,             // 3. header
+        @CookieValue(name = "SESSION", required = false) String sid,  // 4. cookie
+        @RequestPart("meta") AttachmentMeta meta,                     // 7. phần JSON trong multipart
+        @RequestPart("file") MultipartFile file,                      // 7. phần file trong multipart
+        Principal user) {                                             //    nhận theo kiểu, không cần annotation
+    ...
+}
+
+@GetMapping
+public PageResponse<Order> search(@ModelAttribute OrderFilter filter) { ... } // 6. ?symbol=FPT&status=NEW -> filter
+
+@PostMapping
+public ResponseEntity<Order> place(@Valid @RequestBody PlaceOrderRequest req) { ... } // 5. body JSON
+```
+
+Đọc lại đoạn code: hai method đầu không có body JSON nên mọi dữ liệu đến từ URL, header, cookie và các phần của multipart. Method `attach` không dùng được `@RequestBody` cùng lúc với `@RequestPart`, vì body của request multipart đã được chia thành nhiều phần, và mỗi `@RequestPart` đọc đúng một phần theo tên. Method `search` nhận cả một object lọc từ query string nhờ `@ModelAttribute` (annotation này có thể bỏ, xem nhóm catch-all ở bước A). Với .NET, bảng tương ứng gần như một-một: `[FromRoute]`, `[FromQuery]`, `[FromHeader]`, `[FromBody]`, `[FromForm]`.
 
 **Bước A: mỗi tham số của controller do một "argument resolver" tạo ra.** Argument resolver là một object biết cách tạo ra giá trị cho một loại tham số: cái này đọc `@PathVariable` từ URL, cái kia đọc `@RequestHeader`, cái khác đọc body. Adapter của `@RequestMapping` giữ một danh sách các resolver như vậy (interface `HandlerMethodArgumentResolver`). Với mỗi tham số, nó hỏi lần lượt từng resolver "bạn có xử lý được tham số này không?", và resolver đầu tiên trả lời "có" sẽ được dùng. Kết quả lần hỏi đầu được cache lại theo từng tham số, nên chỉ request đầu tiên phải duyệt cả danh sách.
 
@@ -526,6 +562,30 @@ if (body == NO_VALUE) {                                                  // khô
 Giờ đổi `Content-Type` thành `text/plain`, đúng như đối tác ở 2.1 (đây cũng là test `ValidationTest.sai_ContentType_tra415`). Converter `String` đọc được `text/plain`, nhưng chỉ đọc thành kiểu `String`, không phải `PlaceOrderRequest`. Jackson thì đọc được `PlaceOrderRequest` nhưng chỉ nhận JSON. Không ai thỏa cả hai điều kiện, nên Spring ném `HttpMediaTypeNotSupportedException` và client nhận **415**.
 
 So sánh với trường hợp `Content-Type` đúng là JSON nhưng body hỏng, ví dụ `{"symbol":`. Lúc này Jackson **đã được chọn**, chỉ là parse thất bại. Jackson ném lỗi, Spring bọc thành `HttpMessageNotReadableException`, và client nhận **400**. Tóm lại: **415 nghĩa là "không ai hiểu định dạng này", 400 nghĩa là "hiểu định dạng nhưng nội dung sai"**.
+
+**Chiều ngược lại: controller trả về những kiểu gì, và mỗi kiểu thành response ra sao?** Trước khi xem Spring chọn định dạng ghi ở bước C, cần biết những gì controller REST có thể trả về, vì interviewer hay hỏi "khi nào dùng `ResponseEntity`". **Có năm kiểu trả về hay gặp:**
+
+1. **Object thường** (`Order`, `List<Order>`, record): Spring ghi object thành body, status mặc định **200**. Muốn status khác mà vẫn trả object thì thêm `@ResponseStatus(HttpStatus.CREATED)` lên method.
+2. **`ResponseEntity<T>`**: tự đặt được cả status, header và body. Dùng khi cần 201 kèm `Location`, header tùy biến như `Idempotent-Replayed`, hay trả 204 không body.
+3. **`ProblemDetail`**: body lỗi chuẩn RFC 9457 (mục 4), content type `application/problem+json`.
+4. **`void`** (thường kèm `@ResponseStatus(HttpStatus.NO_CONTENT)`): không có body.
+5. **Kiểu bất đồng bộ** (`CompletableFuture<T>`, `DeferredResult<T>`, `Callable<T>`, `SseEmitter`): giải phóng worker Tomcat trong lúc chờ, xem 6.3 và câu hỏi nhanh 9–10.
+
+```java
+@GetMapping("/{id}")
+public Order get(@PathVariable long id) { ... }                       // 1. 200 + JSON
+
+@PostMapping
+public ResponseEntity<Order> place(...) {                             // 2. 201 + Location + header riêng
+    return ResponseEntity.created(location).header("Idempotent-Replayed", "false").body(order);
+}
+
+@DeleteMapping("/{id}")
+@ResponseStatus(HttpStatus.NO_CONTENT)
+public void delete(@PathVariable long id) { ... }                     // 4. 204, không body
+```
+
+Với cả ba method trên, phần "ghi body" đều đi qua cùng một cơ chế chọn converter mô tả ngay dưới đây; `ResponseEntity` chỉ khác ở chỗ status và header được lấy từ object bạn trả về thay vì giá trị mặc định.
 
 **Bước C: khi ghi response, định dạng được chọn theo header `Accept`.** Việc client và server thỏa thuận định dạng response được gọi là **content negotiation**: client nói "tôi chấp nhận những định dạng này" qua header `Accept`, server đối chiếu với những định dạng nó có thể tạo ra, rồi chọn một. Hãy hình dung nó như một phép giao hai tập hợp:
 
@@ -667,7 +727,30 @@ Ba lỗi khác nhau, cùng một gốc: không biết validation được kích 
 
 Trong Spring MVC có **ba đường** khác nhau dẫn tới validation. Mỗi đường được kích hoạt bởi một thứ khác nhau, chạy ở một tầng khác nhau, và ném ra một loại exception khác nhau. Ba tình huống ở 3.1 ứng với ba chỗ người viết không biết mình đang đi đường nào. Ta đi lần lượt từng đường.
 
-**Cần nhớ:** `@Valid`, `@Validated`, `ConstraintValidator` (để tự viết constraint), và ba exception ứng với ba đường: `MethodArgumentNotValidException`, `HandlerMethodValidationException`, `ConstraintViolationException`.
+**Cần nhớ:** `@Valid`, `@Validated`, `ConstraintValidator` (để tự viết constraint), bộ ba `@NotNull` / `@NotEmpty` / `@NotBlank`, và ba exception ứng với ba đường: `MethodArgumentNotValidException`, `HandlerMethodValidationException`, `ConstraintViolationException`.
+
+**Validation trong Spring dựa trên cái gì?** Spring không tự viết bộ validate. Nó dùng **Bean Validation** (tên chính thức hiện nay là Jakarta Validation), một **chuẩn** của Java định nghĩa các annotation như `@NotNull`, `@Size` và API để kiểm tra chúng. Thư viện **cài đặt** chuẩn đó, và cũng là thứ thực sự chạy, là **Hibernate Validator** (không liên quan tới Hibernate ORM ngoài cái tên). Quan hệ này giống JPA (chuẩn) và Hibernate ORM (cài đặt). Một chi tiết hay làm người mới mất nửa ngày: từ Spring Boot 2.3, `spring-boot-starter-web` **không** còn kéo theo Hibernate Validator. Bạn phải thêm `spring-boot-starter-validation`; thiếu nó thì `@Valid` không báo lỗi gì, chỉ đơn giản là không có validator nào chạy.
+
+**Các constraint hay dùng nhất.** Interviewer rất hay hỏi "`@NotNull`, `@NotEmpty`, `@NotBlank` khác nhau thế nào", nên nhớ chính xác ba cái đầu tiên. **Có ba nhóm constraint chuẩn hay gặp:**
+
+1. **Nhóm "có giá trị hay không":**
+   - `@NotNull`: chỉ cấm `null`. Chuỗi rỗng `""` và list rỗng vẫn hợp lệ.
+   - `@NotEmpty`: cấm `null` **và** rỗng. Áp dụng cho chuỗi, collection, map, mảng. Chuỗi `"   "` (toàn khoảng trắng) vẫn hợp lệ.
+   - `@NotBlank`: chỉ dùng cho chuỗi; cấm `null`, rỗng **và** toàn khoảng trắng. Đây là lựa chọn đúng cho field kiểu tên, mã.
+2. **Nhóm độ lớn và độ dài:** `@Size(min, max)` cho độ dài chuỗi hoặc số phần tử; `@Min`/`@Max` cho số nguyên; `@DecimalMin`/`@DecimalMax` và `@Digits(integer, fraction)` cho số thập phân như giá tiền; `@Positive`/`@PositiveOrZero`/`@Negative`.
+3. **Nhóm định dạng và thời gian:** `@Pattern(regexp)`, `@Email`, `@Past`/`@Future`/`@PastOrPresent`.
+
+Với ba giá trị cụ thể của field `symbol`, kết quả khác nhau như sau:
+
+| Giá trị `symbol` | `@NotNull` | `@NotEmpty` | `@NotBlank` |
+|---|---|---|---|
+| `null` | trượt | trượt | trượt |
+| `""` | qua | trượt | trượt |
+| `"   "` | qua | qua | trượt |
+
+DTO `PlaceOrderRequest` ở đầu file dùng ba nhóm trên: `@NotNull @Pattern` cho `symbol`, `@Positive` cho `quantity`, `@DecimalMin @Digits` cho `price`, cộng thêm một constraint tự viết là `@LotSize` (cách viết ở cuối đường 1). Mọi constraint chuẩn trừ nhóm 1 đều coi `null` là hợp lệ; vì vậy field bắt buộc luôn phải có thêm một annotation của nhóm 1.
+
+Khai báo constraint trên DTO mới chỉ là mô tả. Câu hỏi thật sự là **ai kích hoạt việc kiểm tra**, và câu trả lời có ba đường.
 
 **Đường 1: `@Valid @RequestBody`, cách phổ biến nhất.** Ở mục 2, ta đã thấy resolver của `@RequestBody` dùng Jackson để tạo object từ body. Validation chạy ngay sau đó, trong cùng resolver, theo thứ tự:
 
@@ -871,6 +954,25 @@ Tình huống 3 ở 3.1 được giải thích bởi hàng "cascading". **Cascad
 **Hỏi: Validation group dùng thế nào, có bẫy gì?**
 Cách dùng: khai báo các interface rỗng làm "nhãn" như `OnCreate`, `OnUpdate`, gắn `groups = OnCreate.class` cho những constraint chỉ áp dụng lúc tạo mới, rồi viết `@Validated(OnCreate.class) @RequestBody` ở controller. Bẫy nằm ở chỗ: khi bạn chỉ định một group, những constraint **không khai báo group** nào (mặc định thuộc group `Default`) sẽ **không chạy**. Muốn chúng vẫn chạy thì interface group phải kế thừa `jakarta.validation.groups.Default`. Vì quá dễ sai, nhiều team bỏ hẳn group và dùng hai DTO riêng cho create và update.
 
+Đoạn code dưới cho thấy cả cách dùng lẫn cái bẫy. Lúc tạo mới, `id` phải rỗng; lúc cập nhật, `id` bắt buộc; còn `symbol` thì lúc nào cũng phải đúng định dạng:
+
+```java
+public interface OnCreate extends Default {}   // kế thừa Default: constraint không ghi group vẫn chạy
+public interface OnUpdate extends Default {}
+
+public record OrderDto(
+        @Null(groups = OnCreate.class) @NotNull(groups = OnUpdate.class) Long id,
+        @NotBlank @Pattern(regexp = "^[A-Z]{3}$") String symbol) {}   // không ghi group -> thuộc Default
+
+@PostMapping
+public Order create(@Validated(OnCreate.class) @RequestBody OrderDto dto) { ... }
+
+@PutMapping("/{id}")
+public Order update(@PathVariable long id, @Validated(OnUpdate.class) @RequestBody OrderDto dto) { ... }
+```
+
+Đi qua một request: `POST` với `{"id": 5, "symbol": "fpt"}` chạy group `OnCreate`, nên `@Null` trên `id` trượt; và vì `OnCreate` kế thừa `Default`, `@Pattern` trên `symbol` cũng chạy và trượt, client nhận hai lỗi. Nếu xóa `extends Default` khỏi `OnCreate`, cùng request đó chỉ còn một lỗi ở `id`, còn `symbol = "fpt"` lọt qua mà không ai báo.
+
 **Hỏi: Muốn controller tự xử lý lỗi validation thay vì ném exception?**
 Khai báo một tham số `BindingResult` đứng **ngay sau** tham số `@Valid`, ví dụ `place(@Valid @RequestBody PlaceOrderRequest req, BindingResult br)`. Khi đó Spring thấy tham số kế tiếp là kiểu `Errors` (`BindingResult` kế thừa nó), nên không ném exception. Controller được gọi bình thường và tự đọc lỗi qua `br.getFieldErrors()`. Cách này ít dùng với REST, vì xử lý tập trung trong advice gọn hơn nhiều.
 
@@ -924,7 +1026,77 @@ Hệ thống có 6 microservice, mỗi team trả lỗi một kiểu: `{"error":
 
 Trong phần này, **resolver** là viết tắt của `HandlerExceptionResolver`: một object nhận exception và quyết định response lỗi. Spring có một danh sách resolver và hỏi lần lượt, giống cách nó hỏi danh sách `HandlerMapping`.
 
-**Cần nhớ:** `HandlerExceptionResolver` (chuỗi xử lý lỗi), `@ExceptionHandler` + `@RestControllerAdvice`, `ResponseEntityExceptionHandler`, `ProblemDetail` (RFC 9457), và cặp `AuthenticationEntryPoint` / `AccessDeniedHandler` của Security.
+**Cần nhớ:** `HandlerExceptionResolver` (chuỗi xử lý lỗi), `@ExceptionHandler` + `@RestControllerAdvice`, `@ResponseStatus` / `ResponseStatusException`, `ResponseEntityExceptionHandler`, `ProblemDetail` (RFC 9457), và cặp `AuthenticationEntryPoint` / `AccessDeniedHandler` của Security.
+
+**Trước khi vào cơ chế: Spring MVC cho bạn những cách nào để biến exception thành response lỗi?** Câu "có mấy cách xử lý exception trong Spring" là câu hỏi mở đầu rất hay gặp, và mỗi cách trong danh sách dưới ứng với một mắt xích của chuỗi resolver sẽ phân tích ngay sau. **Có năm cách, từ hẹp tới rộng:**
+
+1. **`@ExceptionHandler` đặt trong chính controller**: chỉ bắt exception của controller đó.
+
+   ```java
+   @RestController
+   class OrderController {
+       @ExceptionHandler(OrderNotFoundException.class)
+       ProblemDetail notFound(OrderNotFoundException ex) {
+           return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
+       }
+   }
+   ```
+
+2. **`@ExceptionHandler` đặt trong một `@RestControllerAdvice`**: bắt exception của mọi controller (hoặc một nhóm, nếu giới hạn bằng `basePackages`). Đây là cách chuẩn trong dự án thật; `@RestControllerAdvice` chính là `@ControllerAdvice` cộng `@ResponseBody`. Code đầy đủ ở ngay dưới danh sách này.
+3. **`@ResponseStatus` đặt trên class exception**: exception tự mang status code, không cần handler nào.
+
+   ```java
+   @ResponseStatus(HttpStatus.NOT_FOUND)
+   public class OrderNotFoundException extends RuntimeException { ... }
+   ```
+
+   Lưu ý: nếu advice có handler dự phòng `@ExceptionHandler(Exception.class)`, handler đó khớp với cả exception này và chạy **trước** (vì resolver `@ExceptionHandler` đứng trước resolver `@ResponseStatus`, phân tích ngay dưới), nên `@ResponseStatus` bị bỏ qua và client nhận 500.
+
+4. **Ném `ResponseStatusException` hoặc `ErrorResponseException`** ngay tại chỗ, không cần tạo class exception riêng: `throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Order 42 does not exist")`.
+5. **Tự viết một `HandlerExceptionResolver`** và đăng ký nó vào chuỗi. Rất hiếm khi cần, vì bốn cách trên đều được xây sẵn trên chính cơ chế này.
+
+Ngoài năm cách trên còn một lưới an toàn nằm **ngoài** Spring MVC: trang `/error` của Spring Boot (`BasicErrorController`), nơi nhận những exception không ai xử lý. Phần cuối của 4.2 giải thích khi nào exception rơi xuống đó.
+
+**Advice thật của module examples trông thế nào?** Đây là cách 2 ở dạng đầy đủ, rút gọn từ `06-spring-web/examples/src/main/java/com/tutorial/web/error/GlobalExceptionHandler.java`. Đọc nó trước sẽ giúp các bảng trace phía dưới dễ theo hơn:
+
+```java
+@RestControllerAdvice                                    // = @ControllerAdvice + @ResponseBody
+public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {  // có sẵn handler cho exception chuẩn của MVC
+
+    @ExceptionHandler(OrderNotFoundException.class)       // exception nghiệp vụ -> 404
+    public ProblemDetail handleNotFound(OrderNotFoundException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
+        pd.setTitle("Order not found");
+        pd.setType(URI.create("https://api.example.com/problems/order-not-found"));
+        pd.setProperty("orderId", ex.getOrderId());      // field mở rộng; "instance" Spring tự điền
+        return pd;
+    }
+
+    @ExceptionHandler(OrderStateException.class)         // hủy lệnh đã hủy -> 409
+    public ProblemDetail handleConflict(OrderStateException ex) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+    }
+
+    @Override                                            // tùy biến lỗi @Valid @RequestBody: thêm danh sách field lỗi
+    protected ResponseEntity<Object> handleMethodArgumentNotValid(MethodArgumentNotValidException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ProblemDetail pd = ex.getBody();                 // exception chuẩn của Spring 6 mang sẵn ProblemDetail
+        pd.setTitle("Validation failed");
+        pd.setProperty("errors", ex.getBindingResult().getFieldErrors().stream()
+                .map(fe -> Map.of("field", fe.getField(), "message", String.valueOf(fe.getDefaultMessage())))
+                .toList());
+        return ResponseEntity.status(status).headers(headers).body(pd);
+    }
+
+    @ExceptionHandler(Exception.class)                   // lưới an toàn: log đủ ở server, client chỉ thấy câu chung
+    public ProblemDetail handleUnknown(Exception ex) {
+        log.error("Unhandled error", ex);
+        return ProblemDetail.forStatusAndDetail(HttpStatus.INTERNAL_SERVER_ERROR, "Unexpected error");
+    }
+}
+```
+
+Đọc từ trên xuống, class này làm bốn việc. Hai handler đầu map exception nghiệp vụ sang 404 và 409, trả `ProblemDetail` nên body có định dạng chuẩn. Method override `handleMethodArgumentNotValid` không phải `@ExceptionHandler` mới mà là điểm mở rộng của lớp cha `ResponseEntityExceptionHandler`: lớp cha đã có sẵn handler cho khoảng hai chục exception chuẩn của MVC (JSON hỏng, sai method, sai content type...), và bạn chỉ override cái nào muốn đổi body. Handler cuối cùng bắt `Exception` làm lưới an toàn, và cố ý **không** đưa `ex.getMessage()` cho client. Câu hỏi còn lại là: khi `OrderNotFoundException` bay ra, ai gọi method nào trong class này, và vì sao `handleNotFound` thắng `handleUnknown` dù cả hai đều khớp. Phần dưới trả lời đúng câu đó.
 
 **Spring hỏi các resolver thế nào?** Duyệt lần lượt, mỗi resolver trả lời theo một trong ba kiểu:
 
@@ -1225,6 +1397,68 @@ public class RequestIdFilter extends OncePerRequestFilter {
 
 Bản trong examples không có `@Order` nên chạy sau các filter có order. Ở đây thêm `@Order` để đáp ứng yêu cầu "kể cả request bị Security từ chối".
 
+**Yêu cầu 2 viết bằng interceptor trông thế nào?** Interceptor là class implement `HandlerInterceptor`, và điểm khác filter nằm ở tham số thứ ba `Object handler`: đó chính là method controller sắp chạy, nên ta đọc được annotation trên nó. Code dưới gồm hai phần, interceptor và chỗ đăng ký nó:
+
+```java
+@Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
+public @interface TradingHoursOnly {}
+
+@Component
+public class TradingHoursInterceptor implements HandlerInterceptor {
+    private static final LocalTime OPEN = LocalTime.of(9, 0), CLOSE = LocalTime.of(15, 0);
+
+    @Override
+    public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object handler) throws IOException {
+        if (handler instanceof HandlerMethod hm && hm.hasMethodAnnotation(TradingHoursOnly.class)) {
+            LocalTime now = LocalTime.now(ZoneId.of("Asia/Ho_Chi_Minh"));
+            if (now.isBefore(OPEN) || now.isAfter(CLOSE)) {
+                res.sendError(HttpServletResponse.SC_FORBIDDEN, "Ngoài giờ giao dịch");
+                return false;                         // dừng: controller không chạy
+            }
+        }
+        return true;                                  // cho đi tiếp
+    }
+}
+
+@Configuration
+public class WebConfig implements WebMvcConfigurer {
+    private final TradingHoursInterceptor tradingHours;
+    public WebConfig(TradingHoursInterceptor tradingHours) { this.tradingHours = tradingHours; }
+
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(tradingHours).addPathPatterns("/api/**");   // không có dòng này thì interceptor không chạy
+    }
+}
+```
+
+Đi qua một request `POST /api/v1/orders` lúc 16:00 tới method có `@TradingHoursOnly`: filter chạy xong, `DispatcherServlet` tìm được handler `OrderController#place`, rồi gọi `preHandle`. Handler là `HandlerMethod` và có annotation, giờ hiện tại sau 15:00, nên interceptor ghi 403 và trả `false`. Như mục 1 đã phân tích, `false` làm Spring dừng ngay: controller không chạy, `postHandle` không chạy. Dòng `instanceof HandlerMethod` là bắt buộc, vì request tới file tĩnh có handler kiểu khác (xem 5.5). Hai việc khác cần nhớ: interceptor là bean nhưng **chỉ chạy khi được đăng ký** trong `addInterceptors` (đúng như `WebConfig` của examples), và `addPathPatterns` giới hạn nó vào các URL cần thiết.
+
+**Yêu cầu 3 viết bằng AOP trông thế nào?** Một aspect là bean có `@Aspect`; method `@Around` của nó bọc quanh method đích và quyết định khi nào gọi method thật bằng `pjp.proceed()`. Cần thêm `spring-boot-starter-aop` vào dependency:
+
+```java
+@Aspect
+@Component
+public class AuditAspect {
+    private static final Logger audit = LoggerFactory.getLogger("AUDIT");
+
+    @Around("execution(* com.tutorial.web.order.OrderService.place(..))")   // pointcut: method nào bị bọc
+    public Object audit(ProceedingJoinPoint pjp) throws Throwable {
+        Object[] args = pjp.getArgs();                    // tham số Java thật: PlaceOrderRequest, idemKey
+        try {
+            Object result = pjp.proceed();                // gọi OrderService.place() thật
+            audit.info("place args={} result={}", Arrays.toString(args), result);
+            return result;
+        } catch (Throwable ex) {
+            audit.warn("place args={} failed={}", Arrays.toString(args), ex.toString());
+            throw ex;                                     // không nuốt exception
+        }
+    }
+}
+```
+
+Vì aspect bọc quanh **bean** `OrderService` chứ không gắn với HTTP, lời gọi `place()` từ controller, từ Kafka consumer hay từ job đều đi qua proxy và đều được ghi audit, đúng điều yêu cầu 3 cần. Giới hạn cũng đến từ proxy: nếu một method khác **trong chính `OrderService`** gọi `this.place(...)`, lời gọi đó không qua proxy và không được audit (self-invocation, giống `@Transactional`).
+
 **Mỗi cơ chế được đăng ký và sắp thứ tự thế nào?** Ba cơ chế có ba cách bật khác nhau, và nhầm lẫn ở đây là nguồn của nhiều lỗi:
 
 - **Filter** là bean `@Component` thì Boot **tự đăng ký cho mọi URL**. Thứ tự theo `@Order` hoặc `Ordered`; không khai báo thì mặc định là `LOWEST_PRECEDENCE`, tức chạy sau cùng. Muốn giới hạn URL hoặc tắt việc tự đăng ký, dùng `FilterRegistrationBean`. Spring Security đăng ký ở order `-100` (chỉnh được bằng `spring.security.filter.order`).
@@ -1360,6 +1594,48 @@ Hiện tượng lỗi lan từ một downstream ra toàn bộ hệ thống như 
 3. **Circuit breaker** (cầu dao): khi tỉ lệ lỗi hoặc timeout vượt ngưỡng, cầu dao "ngắt", mọi lời gọi tới ngân hàng bị trả lỗi ngay (503 hoặc dữ liệu dự phòng) trong một khoảng thời gian, rồi mới thử lại dần. Nhờ vậy app không tiếp tục dồn request vào một downstream đang chết.
 4. **Health check đúng cách**: liveness probe không được phụ thuộc vào downstream. Nếu không, Kubernetes sẽ restart pod một cách vô ích, vì pod mới cũng gặp đúng downstream đó.
 
+**Ba lớp đầu viết thành code thế nào?** Timeout là cấu hình của HTTP client; bulkhead và circuit breaker thường dùng thư viện Resilience4j (gói `resilience4j-spring-boot3`, cần thêm AOP vì nó hoạt động qua proxy). Đoạn dưới là client gọi ngân hàng trong bài toán 6.1:
+
+```yaml
+spring.http.client.connect-timeout: 1s       # Boot 3.4+: áp cho RestClient/RestTemplate tạo từ builder của Boot
+spring.http.client.read-timeout: 2s
+
+resilience4j:
+  bulkhead.instances.bank:
+    max-concurrent-calls: 40                 # tối đa 40 worker được đứng chờ ngân hàng cùng lúc
+    max-wait-duration: 0                     # cuộc gọi thứ 41 bị từ chối ngay, không xếp hàng
+  circuitbreaker.instances.bank:
+    sliding-window-size: 50                  # xét 50 lời gọi gần nhất
+    minimum-number-of-calls: 20              # cần ít nhất 20 lời gọi mới bắt đầu tính tỉ lệ lỗi
+    failure-rate-threshold: 50               # >= 50% lỗi/timeout thì ngắt
+    wait-duration-in-open-state: 30s         # ngắt 30 giây rồi cho thử lại vài lời gọi
+```
+
+```java
+@Service
+public class BankLimitClient {
+    private final RestClient restClient;
+
+    public BankLimitClient(RestClient.Builder builder) {          // builder do Boot inject: đã có timeout + metric
+        this.restClient = builder.baseUrl("https://bank.example.com").build();
+    }
+
+    @Bulkhead(name = "bank")
+    @CircuitBreaker(name = "bank", fallbackMethod = "limitUnavailable")
+    public Limit checkLimit(String account) {
+        return restClient.get().uri("/limits/{acc}", account).retrieve().body(Limit.class);
+    }
+
+    private Limit limitUnavailable(String account, Throwable ex) { // chạy khi lỗi, timeout, bị bulkhead từ chối hoặc cầu dao đang ngắt
+        throw new ServiceUnavailableException("Bank limit service unavailable");  // exception của bạn, advice map sang 503
+    }
+}
+```
+
+Đi qua kịch bản ngân hàng treo với cấu hình này: mỗi lời gọi chỉ giữ worker tối đa 1 + 2 giây rồi ném lỗi timeout; trong lúc đó không bao giờ có quá 40 worker đứng chờ ngân hàng, lời gọi thứ 41 bị từ chối ngay và đi vào fallback; khi đã có ít nhất 20 lời gọi và một nửa trong số đó thất bại, cầu dao ngắt và trong 30 giây mọi lời gọi đi thẳng vào fallback mà không chạm tới mạng. Kết quả là 160 worker còn lại luôn rảnh cho `GET` và health check. Lưu ý thêm: vì Resilience4j dùng proxy, method có annotation phải được gọi từ **bean khác**, giống `@Transactional`.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** annotation là `io.github.resilience4j.bulkhead.annotation.Bulkhead` và `io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker`; property timeout của Boot nằm ở `HttpClientProperties` (prefix `spring.http.client`).
+
 **Virtual threads có giải quyết được không?** Từ Java 21 và Boot 3.2, bạn có thể bật `spring.threads.virtual.enabled=true`. **Virtual thread** là thread nhẹ do JVM quản lý, không ứng với một thread của hệ điều hành, nên tạo hàng triệu cái cũng được. Khi bật cờ này, Boot chỉ làm một việc: thay executor (bộ cấp thread) của Tomcat bằng một executor tạo virtual thread. Từ đó mỗi request chạy trên một virtual thread mới, tên dạng `tomcat-handler-N`, và cấu hình `threads.max` không còn tác dụng (javadoc của chính property này ghi rõ: "doesn't have an effect if virtual threads are enabled").
 
 **Nếu muốn nhìn trong mã nguồn** (nguyên văn, `spring-boot-autoconfigure` 3.5.16; để đối chiếu, không cần nhớ):
@@ -1453,7 +1729,7 @@ Virtual threads của Java 21 làm việc chờ I/O gần như miễn phí, vì 
 
 ---
 
-## 7. Thiết kế REST ở mức senior
+## 7. Thiết kế REST: HTTP method, idempotency, phân trang, status code, versioning
 
 **Interviewer muốn kiểm tra gì.** Không còn là "GET dùng để đọc". Câu hỏi thật là: "Thiết kế endpoint thanh toán sao cho client retry không bị trừ tiền hai lần", "API danh sách 50 triệu bản ghi phân trang thế nào", "chọn status code nào và vì sao". Họ muốn thấy bạn hiểu **idempotency** gắn với retry, và giải pháp phải đúng cả khi có request **song song**.
 
@@ -1471,7 +1747,7 @@ Khách bấm "Đặt lệnh mua 200 FPT". Request tới server, lệnh được 
 
 Bài toán ở 7.1 xoay quanh một câu hỏi: gửi lại cùng một request có an toàn không? Để trả lời, trước hết cần hai khái niệm mà chuẩn HTTP định nghĩa cho từng method.
 
-**Cần nhớ:** safe / idempotent, header `Idempotency-Key` + unique constraint ở DB, phân trang offset vs keyset (cursor), và status code theo ý "client nên làm gì tiếp" (201 + `Location`, 409, 422, 429 + `Retry-After`).
+**Cần nhớ:** safe / idempotent (bảng bảy HTTP method), header `Idempotency-Key` + unique constraint ở DB, phân trang offset vs keyset (cursor), status code theo ý "client nên làm gì tiếp" (201 + `Location`, 409, 422, 429 + `Retry-After`), và bốn cách versioning (path, query param, header, media type).
 
 **Safe và idempotent nghĩa là gì?**
 
@@ -1481,6 +1757,20 @@ Bài toán ở 7.1 xoay quanh một câu hỏi: gửi lại cùng một request 
 Lấy ví dụ: `PUT /orders/42 {status: CANCELLED}` gửi ba lần thì lệnh vẫn ở trạng thái CANCELLED, nên PUT là idempotent. `DELETE` lần thứ hai trả 404 thay vì 204, nhưng trạng thái server (lệnh đã bị xóa) vẫn y như sau lần đầu, nên DELETE cũng idempotent. GET dĩ nhiên idempotent. Còn POST thì không: gửi ba lần là ba lệnh. PATCH thì tùy nội dung: "đặt status thành X" là idempotent, "tăng số lượng thêm 1" thì không.
 
 Tính chất này quan trọng vì gateway, HTTP client và trình duyệt dựa vào nó để quyết định có **tự động gửi lại** khi lỗi mạng hay không. Với method idempotent, gửi lại là an toàn. Với POST, gửi lại mù quáng là tạo trùng.
+
+**Gom lại thành một bảng cho bảy HTTP method hay dùng.** Interviewer thường hỏi thẳng "method nào safe, method nào idempotent", nên nên thuộc bảng này. Cột cuối là annotation Spring tương ứng và status thường trả, lấy theo API đặt lệnh:
+
+| Method | Safe | Idempotent | Dùng để | Ví dụ với API lệnh | Spring | Status thường gặp |
+|---|---|---|---|---|---|---|
+| GET | Có | Có | Đọc resource | `GET /orders/42` | `@GetMapping` | 200, 404 |
+| HEAD | Có | Có | Như GET nhưng chỉ lấy header | `HEAD /orders/42` | tự có từ `@GetMapping` | 200 |
+| OPTIONS | Có | Có | Hỏi server hỗ trợ gì (CORS preflight) | `OPTIONS /orders` | Spring tự xử lý | 200 |
+| POST | Không | **Không** | Tạo resource mới, hoặc hành động | `POST /orders` | `@PostMapping` | 201 + `Location`, 202 |
+| PUT | Không | Có | Thay **toàn bộ** resource | `PUT /orders/42` | `@PutMapping` | 200, 204 |
+| PATCH | Không | Tùy nội dung | Sửa **một phần** | `PATCH /orders/42 {"price":121000}` | `@PatchMapping` | 200, 204 |
+| DELETE | Không | Có | Xóa | `DELETE /orders/42` | `@DeleteMapping` | 204, 404 |
+
+Hai hàng đáng để ý: POST là method duy nhất trong bảng **chắc chắn không** idempotent, nên nó là method cần Idempotency-Key ở phần ngay dưới; còn PATCH chỉ idempotent khi nội dung là "đặt giá trị", không phải "cộng thêm" (7.5 có câu hỏi riêng về PUT và PATCH).
 
 **Làm POST trở nên an toàn khi retry bằng Idempotency-Key.** Ý tưởng là để client đánh dấu "các lần gửi này là cùng một ý định". Client sinh một UUID cho mỗi **thao tác** (không phải cho mỗi lần gửi), gửi nó trong header `Idempotency-Key`, và khi retry thì dùng lại đúng key đó. Server ghi nhớ "key này đã ứng với kết quả nào", nên gặp lại key cũ thì trả lại kết quả cũ thay vì tạo mới.
 
@@ -1565,7 +1855,32 @@ Dù chọn kiểu nào, cũng cần ba biện pháp bảo vệ:
 | 429 + `Retry-After` | Rate limit | Client biết khi nào thử lại. |
 | 500 / 502 / 503 / 504 | Bug / downstream lỗi / quá tải / downstream timeout | Gateway và client chỉ retry nhóm này (và 429). |
 
-**Versioning API** (nói ngắn). Có hai cách chính. Đặt version trên URI path (`/api/v1/...`) là phổ biến nhất, vì gateway dễ route, cache dễ phân biệt, và thử bằng trình duyệt rất tiện. Đặt version trong header hoặc media type (`application/vnd.acme.v2+json`) thì "đúng tinh thần REST" hơn nhưng khó dùng hơn. Dù chọn cách nào, chỉ tăng version khi có thay đổi **phá vỡ tương thích**. Thêm một field optional thì không cần tăng, miễn là client được viết để bỏ qua field lạ (nguyên tắc **tolerant reader**). Spring Framework 7 (Boot 4) có sẵn API versioning; với Spring 6, bạn tự làm qua path hoặc qua điều kiện `headers`/`produces` trên mapping.
+**Versioning API: có những cách nào?** Câu hỏi "bạn version API thế nào" gần như luôn đi kèm "có mấy cách". **Có bốn cách đặt version, khác nhau ở chỗ version nằm ở đâu trong request:**
+
+1. **Trên URI path:** `/api/v1/orders`, `/api/v2/orders`. Phổ biến nhất, và API đặt lệnh trong file này đang dùng cách này.
+2. **Trong query param:** `/api/orders?version=2`.
+3. **Trong một header riêng:** `X-API-Version: 2`.
+4. **Trong media type của header `Accept`** (còn gọi là content negotiation): `Accept: application/vnd.acme.v2+json`.
+
+Với Spring 6.2 (Boot 3.5), cả bốn cách đều làm bằng điều kiện có sẵn của `@RequestMapping`, không cần thư viện thêm:
+
+```java
+@GetMapping("/api/v1/orders/{id}")                                       // 1. path
+public OrderV1 getV1(@PathVariable long id) { ... }
+
+@GetMapping(path = "/api/orders/{id}", params = "version=2")             // 2. query param
+public OrderV2 getByParam(@PathVariable long id) { ... }
+
+@GetMapping(path = "/api/orders/{id}", headers = "X-API-Version=2")      // 3. header riêng
+public OrderV2 getByHeader(@PathVariable long id) { ... }
+
+@GetMapping(path = "/api/orders/{id}", produces = "application/vnd.acme.v2+json")  // 4. media type
+public OrderV2 getByMediaType(@PathVariable long id) { ... }
+```
+
+Cả bốn dòng đều dựa vào cơ chế tìm handler ở mục 1: lúc khởi động, Spring lưu điều kiện khớp của từng method (path, `params`, `headers`, `produces`), và mỗi request chọn method có điều kiện khớp. Vì vậy hai method cùng path `/api/orders/{id}` vẫn cùng tồn tại được, miễn điều kiện phụ khác nhau.
+
+**Chọn cách nào và vì sao?** Path phổ biến nhất vì gateway route dễ, cache phân biệt được hai version theo URL, log nhìn là biết version, và thử bằng trình duyệt rất tiện; nhược điểm là URL của "cùng một resource" lại khác nhau giữa các version. Header và media type thì "đúng tinh thần REST" hơn (URL chỉ định danh resource), nhưng khó thử nhanh, và cache hay CDN phải được cấu hình `Vary` theo header đó, nếu không sẽ trả nhầm version. Query param nằm giữa, ít được dùng cho API công khai. Dù chọn cách nào, chỉ tăng version khi có thay đổi **phá vỡ tương thích** (xóa hoặc đổi tên field, đổi kiểu, đổi ý nghĩa). Thêm một field optional thì không cần tăng, miễn là client được viết để bỏ qua field lạ (nguyên tắc **tolerant reader**, và Jackson của Boot đã bỏ qua field lạ sẵn, xem 2.4). Spring Framework 7 (Boot 4) có thêm API versioning tích hợp sẵn; với Spring 6, bốn cách trên là cách làm chuẩn.
 
 ### 7.3. Vì sao thiết kế như vậy — trade-off
 
@@ -1625,6 +1940,16 @@ Mô hình hóa hành động thành một sub-resource hoặc một resource tr�
 **Hỏi: Có nên bọc mọi response trong `{"success": true, "data": ...}`?**
 Không nên. Và tuyệt đối không trả `200 {"success": false}` cho lỗi, vì khi đó hệ thống giám sát đếm theo status sẽ thấy 100% thành công, còn cache và cơ chế retry đều hiểu sai. Hãy dùng status code đúng, và ProblemDetail cho body lỗi.
 
+**Hỏi: Richardson Maturity Model là gì, API của bạn ở mức nào, có cần HATEOAS không?**
+Đây là thang bốn mức mà Leonard Richardson dùng để đo một API "REST tới đâu". **Có bốn mức:**
+
+0. **Một URL, một method cho mọi thứ:** mọi lời gọi là `POST /api` với tên thao tác trong body, kiểu SOAP hay JSON-RPC.
+1. **Có resource:** mỗi thứ có URL riêng (`/orders/42`), nhưng vẫn dùng một method (thường là POST) cho mọi việc.
+2. **Dùng đúng HTTP method và status code:** GET để đọc, POST để tạo và trả 201, DELETE để xóa... Đây là mức của gần như mọi "REST API" trong thực tế, kể cả API đặt lệnh trong file này.
+3. **HATEOAS** (Hypermedia As The Engine Of Application State): response kèm link tới các hành động tiếp theo được phép, ví dụ một lệnh trạng thái NEW có `"_links": {"cancel": {"href": "/orders/42/cancellation"}}`, còn lệnh đã khớp thì không có link đó. Client đi theo link thay vì tự ghép URL.
+
+Câu trả lời thực tế: phần lớn hệ thống dừng ở mức 2, vì mức 3 tăng kích thước response, và client (mobile, frontend) hầu như vẫn hard-code URL nên ít khi tận dụng được link. HATEOAS đáng cân nhắc cho API công khai, sống lâu, nơi server muốn đổi URL hay luồng nghiệp vụ mà không làm vỡ client. Spring có dự án Spring HATEOAS hỗ trợ việc này.
+
 ### 7.6. Trả lời mẫu
 
 **Bản 30 giây.** "GET, PUT, DELETE là idempotent nên retry an toàn, còn POST thì không. Với đặt lệnh hay thanh toán, tôi bắt client gửi `Idempotency-Key`, và lưu key trong một bảng có unique constraint, kèm hash của body và response. Retry thì trả lại response cũ; cùng key mà khác body thì 422; lần đầu còn đang xử lý thì 409. Chính unique constraint là thứ chặn được hai request song song. Với danh sách lớn, tôi dùng keyset thay cho offset, và luôn giới hạn size cùng whitelist các field được sort."
@@ -1657,7 +1982,53 @@ Team xây một gateway giá chứng khoán bằng WebFlux: nhận 20.000 kết 
 
 Ở MVC, mỗi request có một thread riêng, nên một request chậm chỉ làm hại chính nó. WebFlux hoạt động theo một mô hình hoàn toàn khác, và hiểu mô hình đó là hiểu vì sao 100ms JDBC có thể làm giật cả 20.000 stream.
 
-**Cần nhớ:** event loop (Reactor Netty, số loop = số core, tối thiểu 4), quy tắc "không được block trên event loop", BlockHound, Reactor `Context` thay cho `ThreadLocal`.
+**Cần nhớ:** event loop (Reactor Netty, số loop = số core, tối thiểu 4), quy tắc "không được block trên event loop", BlockHound, Reactor `Context` thay cho `ThreadLocal`, và hai kiểu viết endpoint: annotated controller và functional endpoint (`RouterFunction`).
+
+**Trước khi vào mô hình thread: code WebFlux trông thế nào?** Người chưa viết WebFlux thường nghĩ nó là một framework hoàn toàn khác. Thực ra phần lớn annotation giống hệt MVC; khác biệt là kiểu trả về (`Mono`/`Flux`, giải thích ở mục 9) và server chạy bên dưới. **Có hai cách viết endpoint trong WebFlux:**
+
+1. **Annotated controller**, giống MVC: vẫn `@RestController`, `@GetMapping`, `@PathVariable`, `@RequestBody`, `@Valid`, `@RestControllerAdvice`. Chỉ khác là method trả `Mono<T>` (0 hoặc 1 kết quả) hoặc `Flux<T>` (nhiều kết quả, có thể là stream).
+
+   ```java
+   @RestController
+   @RequestMapping("/api/v1/watchlist")
+   public class WatchlistController {
+       private final WatchlistRepository repo;   // repository reactive (R2DBC), trả Mono/Flux
+       private final PriceStream prices;
+
+       @GetMapping("/{userId}")
+       public Mono<Watchlist> get(@PathVariable long userId) {
+           return repo.findByUserId(userId);     // trả "công thức"; framework subscribe và ghi JSON khi có kết quả
+       }
+
+       @GetMapping(path = "/{userId}/prices", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+       public Flux<Price> stream(@PathVariable long userId) {
+           return prices.forUser(userId);        // SSE: mỗi phần tử Flux là một event đẩy xuống client
+       }
+   }
+   ```
+
+2. **Functional endpoint**: khai báo route bằng code thay vì annotation. Một bean `RouterFunction` nối URL với một hàm nhận `ServerRequest` và trả `Mono<ServerResponse>`.
+
+   ```java
+   @Configuration
+   public class WatchlistRoutes {
+       @Bean
+       RouterFunction<ServerResponse> watchlistRoutes(WatchlistRepository repo) {
+           return RouterFunctions.route()
+                   .GET("/api/v1/watchlist/{userId}", req -> {
+                       long userId = Long.parseLong(req.pathVariable("userId"));
+                       return repo.findByUserId(userId)
+                               .flatMap(w -> ServerResponse.ok().bodyValue(w))
+                               .switchIfEmpty(ServerResponse.notFound().build());
+                   })
+                   .build();
+       }
+   }
+   ```
+
+Hai cách cho cùng một kết quả và chạy trên cùng một hạ tầng. Annotated controller quen thuộc và hợp với đa số team đến từ MVC. Functional endpoint hợp khi muốn route được khai báo tường minh ở một chỗ, dễ test như một hàm thuần, và không phụ thuộc vào reflection trên annotation (Spring MVC từ 5.2 cũng có kiểu functional này, như mục 1.3 đã nhắc). Ở cả hai cách, method **không** tự chạy truy vấn: nó trả về một `Mono`/`Flux` mô tả việc cần làm, và framework subscribe vào đó. Chính vì code của bạn được chạy khi framework subscribe, trên thread của server, nên câu hỏi "server có bao nhiêu thread và code chạy trên thread nào" trở thành trung tâm của phần dưới.
+
+> 📎 **Để tra mã nguồn (không cần thuộc):** trong WebFlux, vai trò của `DispatcherServlet` do `DispatcherHandler` đảm nhận (cũng dùng `HandlerMapping` / `HandlerAdapter` / `HandlerResultHandler`); route functional được gọi qua `RouterFunctionMapping` và `HandlerFunctionAdapter`.
 
 **Event loop là gì và có bao nhiêu cái?** WebFlux mặc định chạy trên server Reactor Netty. Thay vì một thread cho mỗi request, Netty dùng một số rất ít thread gọi là **event loop**, mỗi thread phục vụ hàng nghìn kết nối cùng lúc. Số event loop bằng số core CPU, tối thiểu 4 (trừ khi bạn đặt system property để đổi). Máy 8 core có **8** event loop, tên `reactor-http-nio-1` tới `reactor-http-nio-8` (trên Linux, khi Netty dùng epoll native thì tên là `reactor-http-epoll-N`). Mỗi kết nối khi mở ra được **gắn cố định** vào một event loop và ở đó suốt đời. Nếu muốn nhìn công thức trong mã nguồn (nguyên văn, reactor-netty 1.2.18; để đối chiếu, không cần nhớ):
 
@@ -2191,6 +2562,30 @@ Boot bật cờ này mặc định (và in cảnh báo lúc khởi động). Khi
 **5. `RestTemplate`, `RestClient`, `WebClient` chọn cái nào?**
 `RestTemplate` đang ở chế độ bảo trì, không phát triển thêm. App MVC mới nên dùng `RestClient` (có từ Spring 6.1, API dạng fluent, blocking), có thể kết hợp với HTTP Interface (`@HttpExchange`) để khai báo client chỉ bằng một interface. App WebFlux dùng `WebClient` (non-blocking). Dù chọn cái nào, hãy tạo client từ builder do Boot inject để có sẵn metric `http.client.requests` và lan truyền trace, và luôn đặt timeout.
 
+Để dễ so sánh, **có bốn cách gọi HTTP sang service khác trong Spring 6.2**, dưới đây cùng gọi `GET /limits/{acc}` của ngân hàng ở mục 6:
+
+```java
+// 1. RestTemplate (Spring 3, bảo trì): blocking, API kiểu "một method cho mỗi kiểu gọi"
+Limit l1 = restTemplate.getForObject("/limits/{acc}", Limit.class, "001");
+
+// 2. RestClient (Spring 6.1+): blocking, API fluent; lựa chọn mặc định cho app MVC mới
+Limit l2 = restClient.get().uri("/limits/{acc}", "001").retrieve().body(Limit.class);
+
+// 3. WebClient (Spring 5+): non-blocking, trả Mono/Flux; lựa chọn cho WebFlux
+Mono<Limit> l3 = webClient.get().uri("/limits/{acc}", "001").retrieve().bodyToMono(Limit.class);
+
+// 4. HTTP Interface (Spring 6+): chỉ khai báo interface, Spring sinh cài đặt chạy trên RestClient hoặc WebClient
+@HttpExchange("/limits")
+public interface BankClient {
+    @GetExchange("/{acc}") Limit getLimit(@PathVariable String acc);
+}
+BankClient bank = HttpServiceProxyFactory.builderFor(RestClientAdapter.create(restClient)).build()
+        .createClient(BankClient.class);
+Limit l4 = bank.getLimit("001");
+```
+
+Ba dòng đầu làm cùng một việc, khác nhau ở kiểu API và ở chỗ có block thread hay không: dòng 1 và 2 giữ thread tới khi có response, dòng 3 trả ngay một `Mono` và request chỉ được gửi khi có người subscribe (mục 9). Cách 4 giống Refit hay typed `HttpClient` bên .NET, hoặc OpenFeign bên Spring Cloud: bạn mô tả API bằng annotation, và lời gọi `bank.getLimit("001")` đi qua `RestClient` bên dưới, nên vẫn hưởng timeout và metric đã cấu hình cho `RestClient`. Trong app MVC, gọi `WebClient` rồi `.block()` là hợp lệ, nhưng `RestClient` gọn hơn cho việc đó.
+
 **6. CORS preflight là gì, vì sao "đã cấu hình CORS mà vẫn lỗi"?**
 Trước những request "không đơn giản" (có header `Authorization`, có `Content-Type: application/json`, hay dùng method PUT/DELETE), trình duyệt tự gửi trước một request `OPTIONS`, gọi là **preflight**, để hỏi server có cho phép origin này gọi không. Ba lỗi hay gặp:
 
@@ -2242,8 +2637,8 @@ Với pipeline, dùng `StepVerifier.create(mono).expectNext(...).verifyComplete(
 12. Chọn Filter, Interceptor hay AOP cho: correlation id, `@TradingHoursOnly`, audit `OrderService.place()`. Giải thích bằng vị trí. → [mục 5](#5-filter-vs-handlerinterceptor-vs-aop)
 13. Dùng định luật Little tính số worker bận khi downstream chậm từ 50ms lên 2s, và mô tả timeline khi nó treo hẳn. → [mục 6](#6-thread-per-request-tomcat-thread-pool-và-cascading-failure)
 14. Bật virtual threads giải quyết được gì và chuyển nút cổ chai đi đâu? → [mục 6](#6-thread-per-request-tomcat-thread-pool-và-cascading-failure)
-15. Thiết kế Idempotency-Key cho đặt lệnh, kể cả khi hai request cùng key đến cùng lúc. → [mục 7](#7-thiết-kế-rest-ở-mức-senior)
-16. Vì sao offset pagination chậm khi đi sâu, và câu SQL keyset trông thế nào? → [mục 7](#7-thiết-kế-rest-ở-mức-senior)
+15. Thiết kế Idempotency-Key cho đặt lệnh, kể cả khi hai request cùng key đến cùng lúc. → [mục 7](#7-thiết-kế-rest-http-method-idempotency-phân-trang-status-code-versioning)
+16. Vì sao offset pagination chậm khi đi sâu, và câu SQL keyset trông thế nào? → [mục 7](#7-thiết-kế-rest-http-method-idempotency-phân-trang-status-code-versioning)
 17. Một endpoint gọi JPA 100ms trong app WebFlux 8 core: tính ảnh hưởng lên các kết nối khác. → [mục 8](#8-webflux-event-loop-và-quy-tắc-không-được-block)
 18. Vì sao `Mono.just(call()).retry(3)` không gọi lại, và vì sao `map` với hàm trả `Mono` làm request không bao giờ được gửi? → [mục 9](#9-mono-và-flux-lazy-subscribe-map-vs-flatmap)
 19. Giữa `fromCallable + publishOn(boundedElastic)` và `fromCallable + subscribeOn(boundedElastic)`, cái nào bọc JDBC đúng, vì sao? → [mục 10](#10-publishon-subscribeon-và-cách-bọc-code-blocking)
